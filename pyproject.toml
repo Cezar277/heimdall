@@ -55,7 +55,7 @@ dev = [
   "httpx2==2.14.0",
   # Dépendances des tests de contrats (#14/#15/#16), alignées sur tests/contracts/requirements.txt
   "jsonschema==4.26.0",
-  "PyYAML==6.0.3",
+  "PyYAML==6.0.4",
   "openapi-spec-validator==0.9.0",
 ]
 
