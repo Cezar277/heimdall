@@ -32,7 +32,7 @@ dependencies = [
   "pydantic-settings==2.15.0", # Settings via variables d'environnement (#25)
   "uvicorn==0.54.0",        # Serveur ASGI du Vault (#25), réseau privé + TLS uniquement
   "mcp==2.3.0",             # SDK officiel du serveur MCP stdio (#27)
-  "ollama==0.6.3",          # Client du LLM 100 % local, jamais d'appel Internet
+  "ollama==0.6.4",          # Client du LLM 100 % local, jamais d'appel Internet
   "cryptography==50.0.2",   # Chiffrement au repos du Vault — import confiné à heimdall/vault/crypto.py
   "argon2-cffi==25.1.0",    # Dérivation/hachage côté Vault — import confiné à heimdall/vault/crypto.py
   "httpx==0.28.1",          # Client HTTP (tests ASGI + futur client Vault avec verify obligatoire)
