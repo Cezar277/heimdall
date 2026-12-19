@@ -237,6 +237,30 @@ class AuditE03MaskingProofTests(unittest.TestCase):
                 self.assertTrue(masked.startswith(prefix))
                 self.assertTrue(masked.endswith(suffix))
 
+    def test_define_masks_concatenated_values(self) -> None:
+        line = """define('DB_PASSWORD', 'exemple' . formatter("suite)") . 'fin'); define(a, b);"""
+        value = """'exemple' . formatter("suite)") . 'fin'"""
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertNotIn(value, masked)
+        self.assertNotIn("exemple", masked)
+        self.assertNotIn("suite", masked)
+        self.assertTrue(masked.endswith("); define(a, b);"))
+
+    def test_define_masks_quoted_value_with_third_argument(self) -> None:
+        line = "define('DB_PASSWORD', 'exemple', true);"
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertNotIn("exemple", masked)
+        self.assertTrue(masked.endswith("', true);"))
+
+    def test_define_masks_a_truncated_sensitive_string(self) -> None:
+        line = "define('DB_PASSWORD', 'exemple)\ndefine(a, b);"
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertNotIn("exemple", masked)
+        self.assertTrue(masked.endswith("\ndefine(a, b);"))
+
     def test_define_ignores_benign_and_incomplete_calls(self) -> None:
         line = "define(a, b); define('a', 'b');\ndefine(a,\ndefine('a', '"
         self.assertEqual(masking.mask_text(line), (line, 0))

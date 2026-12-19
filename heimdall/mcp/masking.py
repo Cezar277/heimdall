@@ -169,12 +169,15 @@ _DEFINE_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
     r"(?P=keyquote)\s*,\s*"
 )
 _DEFINE_QUOTED_VALUE: Final[dict[str, re.Pattern[str]]] = {
-    "'": re.compile(r"(?P<value>(?:[^'\\\n]|\\.)*)'\s*\)"),
-    '"': re.compile(r'(?P<value>(?:[^"\\\n]|\\.)*)"\s*\)'),
+    "'": re.compile(r"(?P<value>(?:[^'\\\n]|\\.)*)'"),
+    '"': re.compile(r'(?P<value>(?:[^"\\\n]|\\.)*)"'),
 }
 # Une parenthèse précédée d'un nombre impair d'antislashs est échappée.
 _DEFINE_BARE_END: Final[re.Pattern[str]] = re.compile(r"(?<!\\)(?:\\\\)*\)|\n")
 _DEFINE_CLOSE: Final[re.Pattern[str]] = re.compile(r"\s*\)")
+_DEFINE_EXPRESSION_TOKEN: Final[re.Pattern[str]] = re.compile(
+    r"""\\[^\n]|'(?:[^'\\\n]|\\.)*'?|"(?:[^"\\\n]|\\.)*"?|[(),;\n]"""
+)
 
 # `.netrc` et directives espace-séparées : `machine github.com login bob
 # password S3cretP4ss`, `api_key …`, `secret …`, `token …`. Le nom n'est pas
@@ -672,6 +675,43 @@ def _xml_sensitive_spans(match: re.Match[str]) -> list[_Match]:
     return [_Match(start, start + len(value), _secret_type(key, value), len(value))]
 
 
+def _define_expression_end(text: str, start: int) -> int:
+    """Fin du deuxième argument après une première chaîne quotée."""
+    depth = 0
+    for token in _DEFINE_EXPRESSION_TOKEN.finditer(text, start):
+        pos = token.start()
+        char = text[pos]
+        if char == "\n" or (depth == 0 and char in "),;"):
+            return pos
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+    return len(text)
+
+
+def _define_quoted_span(text: str, start: int, quoted: re.Pattern[str]) -> tuple[int, int, int]:
+    # Le guillemet ouvrant d'un autre appel serait une borne pour ce motif.
+    match = quoted.match(text, start + 1)
+    if match is None:
+        # Une valeur tronquée à nom sensible reste à protéger.
+        newline = text.find("\n", start + 1)
+        end = len(text) if newline == -1 else newline
+        return start + 1, end, -1
+
+    close = _DEFINE_CLOSE.match(text, match.end())
+    if close is not None:
+        return match.start("value"), match.end("value"), close.end()
+
+    # Une concaténation peut contenir plusieurs fragments sensibles.
+    # Consommer son suffixe une seule fois.
+    consumed = _define_expression_end(text, match.end())
+    suffix = text[match.end() : consumed].rstrip()
+    if suffix:
+        return start, match.end() + len(suffix), consumed
+    return match.start("value"), match.end("value"), consumed
+
+
 def _define_spans(text: str) -> list[_Match]:
     """Masque les valeurs des appels define(...) en un temps linéaire."""
     spans: list[_Match] = []
@@ -685,14 +725,8 @@ def _define_spans(text: str) -> list[_Match]:
         first = text[start]
         quoted = _DEFINE_QUOTED_VALUE.get(first)
         if quoted is not None:
-            # Le premier guillemet non échappé termine la valeur. Le
-            # guillemet ouvrant d'un autre appel serait lui-même une borne.
-            match = quoted.match(text, start + 1)
-            if match is None:
-                continue
-            start, end = match.span("value")
-            value = match.group("value")
-            consumed = match.end()
+            start, end, consumed = _define_quoted_span(text, start, quoted)
+            value = text[start:end]
         else:
             if first in "),\\":
                 continue
@@ -711,6 +745,7 @@ def _define_spans(text: str) -> list[_Match]:
         key = prefix.group("key")
         if _looks_like_secret(key, value):
             spans.append(_Match(start, end, _secret_type(key, value), len(value)))
+            consumed = max(consumed, end)
     return spans
 
 
