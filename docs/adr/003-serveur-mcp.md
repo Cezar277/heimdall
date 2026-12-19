@@ -189,12 +189,14 @@ scanner ne produit pas.
 
 **Correctif V-06 (pentest)** : pour `define(...)`, le préfixe et la valeur
 sont lus séparément. Une valeur entre guillemets s'arrête au premier
-guillemet fermant non échappé sur sa ligne. Le lecteur de la suite de
-l'appel tient compte des commentaires PHP et des délimiteurs imbriqués.
-Pour une valeur sensible, le masquage couvre les fragments concaténés et
-les arguments supplémentaires inattendus. Le troisième argument booléen
-reste lisible lorsque le premier littéral suffit à déclencher le
-masquage. Chaque préfixe `define` reste candidat, y compris à l'intérieur
+guillemet fermant non échappé sur sa ligne. Le même lecteur analyse les
+valeurs nues et la suite des valeurs quotées. Il tient compte des
+commentaires, chaînes et délimiteurs imbriqués jusqu'à la parenthèse
+fermante de l'appel externe. Pour une valeur sensible, le masquage couvre
+les fragments concaténés et les arguments supplémentaires inattendus.
+Le troisième argument booléen après un littéral quoté reste lisible
+lorsque le premier littéral suffit à déclencher le masquage. Chaque
+préfixe `define` reste candidat, y compris à l'intérieur
 d'une expression déjà lue ou après un commentaire de bloc ouvert.
 Si le préfixe suivant interrompt la lecture d'une valeur quotée ou nue,
 le masquage couvre par précaution le reste de la zone déjà analysée.
@@ -207,11 +209,11 @@ ou fin de ligne (`+`, `?`, `??`, `&&`) et les littéraux qui
 s'étendent sur plusieurs lignes ne prolongent pas cette détection.
 Une chaîne quotée non fermée ou une valeur nue tronquée sous une clé
 explicitement sensible est masquée jusqu'à la fin de la ligne.
-Les préfixes des valeurs nues partagent la recherche de cette borne.
+Les préfixes imbriqués réutilisent la zone déjà analysée.
 La recherche des bornes est linéaire et le masquage précède la troncature.
 Le budget mesuré sur 64 Kio couvre aussi les appels sensibles répétés
-et les expressions imbriquées. La fusion des autres règles sur des
-entrées arbitraires est hors de ce périmètre de mesure.
+et les expressions imbriquées, nues comme quotées. La fusion des autres
+règles sur des entrées arbitraires est hors de ce périmètre de mesure.
 
 **Correctif E-03 (audit)** : les guillemets autour de la clé sont optionnels
 (`{"password": "…"}`, `'api_key': '…'`, dict Python), les valeurs quotées

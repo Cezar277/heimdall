@@ -342,6 +342,31 @@ class AuditE03MaskingProofTests(unittest.TestCase):
                         self.assertNotIn(extra, output)
                         self.assertNotIn("'exemple'", output)
 
+    def test_define_masks_entire_bare_concatenation(self) -> None:
+        first = "ILLUSTRATION_9876_ABC"
+        last = "EXEMPLE_0123456789_ABCDE"
+        for key, expression in (
+            ("'API_KEY'", f"foo(true) . define('SITE_NAME', '{first}', true) . '{last}'"),
+            ("'API_KEY'", f"getenv('NOM') . '{last}'"),
+            ("CONFIG", f"foo(y) . '{last}'"),
+            ("CONFIG", f"foo([')', 'exemple']) /* parenthèse ) */ . '{last}'"),
+        ):
+            with self.subTest(key=key, expression=expression):
+                prefix = f"define({key}, "
+                suffix = "); define(a, b);"
+                line = prefix + expression + suffix
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertTrue(masked.startswith(prefix))
+                self.assertTrue(masked.endswith(suffix))
+                self.assertRegex(
+                    masked.removeprefix(prefix).removesuffix(suffix),
+                    rf"\A<REDACTED:[^:]+:len={len(expression)}>\Z",
+                )
+                self.assertEqual(masking.mask_lines([line]), [masked])
+                self.assertNotIn(first, masked)
+                self.assertNotIn(last, masked)
+
     def test_define_multiline_continuation_scope(self) -> None:
         for continuation in (
             "+ 'annotation'",

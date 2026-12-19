@@ -172,12 +172,11 @@ _DEFINE_QUOTED_VALUE: Final[dict[str, re.Pattern[str]]] = {
     "'": re.compile(r"(?P<value>(?:[^'\\\n]|\\.)*)'"),
     '"': re.compile(r'(?P<value>(?:[^"\\\n]|\\.)*)"'),
 }
-# Une parenthèse précédée d'un nombre impair d'antislashs est échappée.
-_DEFINE_BARE_END: Final[re.Pattern[str]] = re.compile(r"(?<!\\)(?:\\\\)*\)|\n")
 _DEFINE_CLOSE: Final[re.Pattern[str]] = re.compile(r"\s*\)")
 _DEFINE_EXPRESSION_TOKEN: Final[re.Pattern[str]] = re.compile(
     r"(?P<comment>/\*(?:[^*]|\*(?!/))*(?:\*/|\Z)|(?://|\#(?!\[))[^\n]*)"
-    r"""|\\[^\n]|'(?:[^'\\\n]|\\.)*'?|"(?:[^"\\\n]|\\.)*"?|[\n\S]"""
+    r"""|\\[^\n]|'(?:[^'\\\n]|\\.)*'?|"(?:[^"\\\n]|\\.)*"?"""
+    r"""|[^\s\\'"./#()\[\]{},]+|[\n\S]"""
 )
 _DEFINE_CONTINUATION: Final[re.Pattern[str]] = re.compile(r"[^\S\n]*[.,)]")
 _DEFINE_BOOLEAN_ARGUMENT: Final[re.Pattern[str]] = re.compile(r",\s*(?:true|false)", re.I)
@@ -680,7 +679,7 @@ def _xml_sensitive_spans(match: re.Match[str]) -> list[_Match]:
 
 
 def _define_expression_end(text: str, start: int, limit: int) -> int:
-    """Fin de l'appel après une première chaîne quotée."""
+    """Fin de l'appel en tenant compte des délimiteurs de son expression."""
     closers: list[str] = []
     continues = False
     for token in _DEFINE_EXPRESSION_TOKEN.finditer(text, start, limit):
@@ -739,7 +738,7 @@ def _define_quoted_span(
 def _define_spans(text: str) -> list[_Match]:
     """Repère les valeurs sans relire un suffixe à chaque préfixe."""
     spans: list[_Match] = []
-    scanned = protected_end = bare_end = bare_close = -1
+    scanned = protected_end = -1
     prefixes = list(_DEFINE_ASSIGNMENT.finditer(text))
     for index, prefix in enumerate(prefixes):
         start = prefix.end()
@@ -755,25 +754,11 @@ def _define_spans(text: str) -> list[_Match]:
             if following < scanned:
                 limit = following
         limited = limit < len(text)
-        first = text[start]
-        quoted = _DEFINE_QUOTED_VALUE.get(first)
+        quoted = _DEFINE_QUOTED_VALUE.get(text[start])
         if quoted is not None:
             start, end, checked = _define_quoted_span(text, start, quoted, key, limit)
         else:
-            if first == ")":
-                continue
-            # Toutes les valeurs nues avant la même borne partagent la
-            # recherche, y compris si aucune parenthèse ne ferme la ligne.
-            if start > bare_end:
-                boundary = _DEFINE_BARE_END.search(text, start)
-                bare_end = boundary.end() - 1 if boundary is not None else len(text)
-                close = _DEFINE_CLOSE.match(text, bare_end)
-                bare_close = close.end() if close is not None else -1
-            checked = bare_end
-            truncated = bare_close == -1 and not explicit
-            if truncated and not (limited and limit <= checked):
-                continue
-            end = start + len(text[start : min(checked, limit)].rstrip())
+            end = checked = _define_expression_end(text, start, limit)
         scanned = max(scanned, checked)
         conservative = limited and checked >= limit
         if conservative:
@@ -781,6 +766,11 @@ def _define_spans(text: str) -> list[_Match]:
             # Protéger la zone déjà lue sans réévaluer chaque suffixe.
             start = max(prefix.end(), protected_end)
             end = scanned
+        elif quoted is None:
+            closed = checked < limit and text[checked] == ")"
+            if not (closed or explicit):
+                continue
+            end = start + len(text[start:end].rstrip())
         if end <= protected_end:
             continue
         value = text[start:end]
