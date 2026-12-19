@@ -746,23 +746,19 @@ def _define_spans(text: str) -> list[_Match]:
         if start == len(text):
             break
         key = prefix.group("key")
-        # Une clé explicite peut étendre la couverture au sein d'une
-        # expression qui avait été lue sans être masquée. Les autres
-        # recherches imbriquées s'arrêtent au prochain préfixe.
+        # Le prochain préfixe est une borne de lecture uniquement s'il est
+        # déjà dans la zone analysée. Il ne borne jamais le masquage.
         limit = len(text)
         explicit = _SECRET_KEY.search(key) is not None
-        if (
-            start < scanned
-            and (start < protected_end or not explicit)
-            and index + 1 < len(prefixes)
-        ):
-            limit = prefixes[index + 1].start()
+        if (start < protected_end or not explicit) and index + 1 < len(prefixes):
+            following = prefixes[index + 1].start()
+            if following < scanned:
+                limit = following
+        limited = limit < len(text)
         first = text[start]
         quoted = _DEFINE_QUOTED_VALUE.get(first)
         if quoted is not None:
             start, end, checked = _define_quoted_span(text, start, quoted, key, limit)
-            scanned = max(scanned, checked)
-            value = text[start:end]
         else:
             if first == ")":
                 continue
@@ -773,16 +769,24 @@ def _define_spans(text: str) -> list[_Match]:
                 bare_end = boundary.end() - 1 if boundary is not None else len(text)
                 close = _DEFINE_CLOSE.match(text, bare_end)
                 bare_close = close.end() if close is not None else -1
-            # Seules les clés explicites justifient d'inspecter un
-            # suffixe tronqué qui pourrait contenir plusieurs appels.
-            if bare_close == -1 and not explicit:
+            checked = bare_end
+            truncated = bare_close == -1 and not explicit
+            if truncated and not (limited and limit <= checked):
                 continue
-            value = text[start : min(bare_end, limit)].rstrip()
-            end = start + len(value)
-            scanned = max(scanned, bare_end)
-        if _looks_like_secret(key, value):
+            end = start + len(text[start : min(checked, limit)].rstrip())
+        scanned = max(scanned, checked)
+        conservative = limited and checked >= limit
+        if conservative:
+            # La lecture bornée n'a pas établi une fin d'expression.
+            # Protéger la zone déjà lue sans réévaluer chaque suffixe.
+            start = max(prefix.end(), protected_end)
+            end = scanned
+        if end <= protected_end:
+            continue
+        value = text[start:end]
+        if conservative or _looks_like_secret(key, value):
             spans.append(_Match(start, end, _secret_type(key, value), len(value)))
-            protected_end = max(protected_end, end)
+            protected_end = end
     return spans
 
 

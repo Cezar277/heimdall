@@ -196,6 +196,9 @@ les arguments supplémentaires inattendus. Le troisième argument booléen
 reste lisible lorsque le premier littéral suffit à déclencher le
 masquage. Chaque préfixe `define` reste candidat, y compris à l'intérieur
 d'une expression déjà lue ou après un commentaire de bloc ouvert.
+Si le préfixe suivant interrompt la lecture d'une valeur quotée ou nue,
+le masquage couvre par précaution le reste de la zone déjà analysée.
+Ce repli peut masquer davantage de texte sous une clé neutre.
 La fusion conserve les masques prioritaires et masque aussi les portions
 restantes des valeurs détectées par `define`.
 Les continuations en profondeur ou par concaténation sont prises en compte
@@ -206,9 +209,9 @@ Une chaîne quotée non fermée ou une valeur nue tronquée sous une clé
 explicitement sensible est masquée jusqu'à la fin de la ligne.
 Les préfixes des valeurs nues partagent la recherche de cette borne.
 La recherche des bornes est linéaire et le masquage précède la troncature.
-Le budget mesuré sur 64 Kio couvre aussi plusieurs milliers d'appels
-sensibles. Ce budget ne caractérise pas le coût de la fusion des autres
-règles sur des entrées arbitraires.
+Le budget mesuré sur 64 Kio couvre aussi les appels sensibles répétés
+et les expressions imbriquées. La fusion des autres règles sur des
+entrées arbitraires est hors de ce périmètre de mesure.
 
 **Correctif E-03 (audit)** : les guillemets autour de la clé sont optionnels
 (`{"password": "…"}`, `'api_key': '…'`, dict Python), les valeurs quotées

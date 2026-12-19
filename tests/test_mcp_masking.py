@@ -321,6 +321,49 @@ class AuditE03MaskingProofTests(unittest.TestCase):
         for value in ("premier", "fragment", "dernier"):
             self.assertNotIn(value, masked)
 
+    def test_bounded_nested_define_keeps_its_suffix_masked(self) -> None:
+        outer = "define(Z, 'x' . formatter(" + " " * 128 + "\n"
+        suffix = "EXEMPLE_0123456789_ABCDE"
+        for leading, nested, extra in (
+            ("'x'", "define(B, y)", None),
+            ("x", "define(B, y)", None),
+            ("'ILLUSTRATION_9876_ABC'", "define(API_KEY, 'exemple')", "ILLUSTRATION_9876_ABC"),
+        ):
+            with self.subTest(leading=leading, nested=nested):
+                line = outer + f"define(CONFIG, {leading} . {nested} . '{suffix}')));"
+                masked, redactions = masking.mask_text(line)
+                self.assertGreaterEqual(redactions, 1)
+                self.assertTrue(masked.startswith(outer))
+                lines = masking.mask_lines(line.split("\n"))
+                self.assertEqual(len(lines), 2)
+                for output in (masked, "\n".join(lines)):
+                    self.assertNotIn(suffix, output)
+                    if extra is not None:
+                        self.assertNotIn(extra, output)
+                        self.assertNotIn("'exemple'", output)
+
+    def test_define_multiline_continuation_scope(self) -> None:
+        for continuation in (
+            "+ 'annotation'",
+            "? 'annotation' : 'autre'",
+            "?? 'annotation'",
+            "&& 'annotation'",
+        ):
+            with self.subTest(continuation=continuation):
+                line = f"define(DB_PASSWORD, 'exemple'\n {continuation});"
+                masked, _ = masking.mask_text(line)
+                lines = masking.mask_lines(line.split("\n"))
+                self.assertNotIn("exemple", masked)
+                self.assertTrue(masked.endswith(f"\n {continuation});"))
+                self.assertEqual(lines[-1], f" {continuation});")
+
+        line = "define(DB_PASSWORD, 'exemple\nannotation');"
+        masked, _ = masking.mask_text(line)
+        lines = masking.mask_lines(line.split("\n"))
+        self.assertNotIn("exemple", masked)
+        self.assertEqual(lines[-1], "annotation');")
+        self.assertTrue(masked.endswith("\nannotation');"))
+
     def test_define_masks_unexpected_third_argument(self) -> None:
         for third in ("'suite'", "['a', 'suite']"):
             with self.subTest(third=third):
