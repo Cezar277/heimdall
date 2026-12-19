@@ -181,11 +181,42 @@ recopiée à la main avait laissé `pk_test_` masqué mais typé
 `generic_secret` (pas de fuite, tri LLM dégradé), et l'invariant
 `prefix_vocabulary_is_fully_mapped` ne le voyait pas puisqu'il ne parcourait
 que la liste de typage. `rk_test_` (clé restreinte Stripe en mode test)
-ajouté au même moment. Les motifs sont linéaires (aucun quantificateur
-imbriqué) : garde-fou temporel anti-ReDoS en test. Le scanner #22 est livré
+ajouté au même moment. Des tests de performance vérifient le coût du
+masquage des lignes longues. Le scanner #22 est livré
 avec ses propres signatures et exclusions ; `_looks_like_secret` reste un filet
 conservateur indépendant, car `mask_text` couvre aussi des champs que le
 scanner ne produit pas.
+
+**Correctif V-06 (pentest)** : pour `define(...)`, le préfixe et la valeur
+sont lus séparément. Une valeur entre guillemets s'arrête au premier
+guillemet fermant non échappé sur sa ligne. Le même lecteur analyse les
+valeurs nues et la suite des valeurs quotées. Il tient compte des
+commentaires, chaînes et délimiteurs imbriqués jusqu'à la parenthèse
+fermante de l'appel externe. Pour une valeur sensible, le masquage couvre
+les fragments concaténés et les arguments supplémentaires inattendus.
+Sous une clé neutre, l'heuristique évalue la longueur et l'entropie
+de l'expression entière, ponctuation comprise. Une concaténation bénigne
+peut donc être masquée et rendre une partie du contexte PHP illisible.
+Le troisième argument booléen après un littéral quoté reste lisible
+lorsque le premier littéral suffit à déclencher le masquage. Chaque
+préfixe `define` reste candidat, y compris à l'intérieur
+d'une expression déjà lue ou après un commentaire de bloc ouvert.
+Si le préfixe suivant interrompt la lecture d'une valeur quotée ou nue,
+le masquage couvre par précaution le reste de la zone déjà analysée.
+Ce repli peut masquer davantage de texte sous une clé neutre.
+La fusion conserve les masques prioritaires et masque aussi les portions
+restantes des valeurs détectées par `define`.
+Les continuations en profondeur ou par concaténation sont prises en compte
+dans le texte transmis au masqueur. Les autres opérateurs seuls en début
+ou fin de ligne (`+`, `?`, `??`, `&&`) et les littéraux qui
+s'étendent sur plusieurs lignes ne prolongent pas cette détection.
+Une chaîne quotée non fermée ou une valeur nue tronquée sous une clé
+explicitement sensible est masquée jusqu'à la fin de la ligne.
+Les préfixes imbriqués réutilisent la zone déjà analysée.
+La recherche des bornes est linéaire et le masquage précède la troncature.
+Le budget mesuré sur 64 Kio couvre aussi les appels sensibles répétés
+et les expressions imbriquées, nues comme quotées. La fusion des autres
+règles sur des entrées arbitraires est hors de ce périmètre de mesure.
 
 **Correctif E-03 (audit)** : les guillemets autour de la clé sont optionnels
 (`{"password": "…"}`, `'api_key': '…'`, dict Python), les valeurs quotées
@@ -284,8 +315,8 @@ ligne de toute façon) : supprimée, épinglée par
 `read_diff` comme dans `sanitize_file`, `mask_text` passe sur la ligne
 **complète**, la troncature à 2 000 caractères (`MAX_LINE_CHARS`) vient
 **après** — garantit qu'aucune valeur n'est sectionnée avant détection
-(coût CPU borné : 1 Mo par fichier, `max_bytes` par diff, regex linéaires
-sans ReDoS). L'ordre inverse était une régression de masquage **prouvée
+(limites d'entrée : 1 Mo par fichier, `max_bytes` par diff). L'ordre
+inverse était une régression de masquage **prouvée
 par exécution en revue** : la fenêtre `MAX_LINE_CHARS + 500` appliquée
 avant masquage faisait échouer `_QUOTED_ASSIGNMENT` sur toute valeur citée
 dont le guillemet fermant tombait au-delà (donc au-delà de ~2,5 Ko), et le

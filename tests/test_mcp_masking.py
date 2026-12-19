@@ -217,6 +217,239 @@ class AuditE03MaskingProofTests(unittest.TestCase):
                 self.assertEqual(redactions, 1)
                 self.assertNotIn(secret, masked)
 
+    def test_define_masks_only_the_value(self) -> None:
+        cases = (
+            ("define('DB_PASSWORD', '", "exemple", "');"),
+            ('define("API_KEY", "', "exemple", '");'),
+            ("define(TOKEN, ", "exemple", "  );"),
+            ("define('DB_PASSWORD', '", r"exemple\'(suite)", "');"),
+            ('define("API_KEY", "', r"exemple\"(suite)", '");'),
+            ("define(TOKEN, ", r"exemple\)suite", ");"),
+            ("define(DB_PASSWORD, ", r"\exemple", ");"),
+            ("define(DB_PASSWORD, ", ",exemple", ");"),
+        )
+        for prefix, value, suffix in cases:
+            with self.subTest(prefix=prefix, suffix=suffix):
+                masked, redactions = masking.mask_text(prefix + value + suffix)
+                self.assertEqual(redactions, 1)
+                self.assertRegex(
+                    masked.removeprefix(prefix).removesuffix(suffix),
+                    rf"\A<REDACTED:[^:]+:len={len(value)}>\Z",
+                )
+                self.assertTrue(masked.startswith(prefix))
+                self.assertTrue(masked.endswith(suffix))
+
+    def test_define_masks_concatenated_values(self) -> None:
+        for expression in (
+            """'exemple' . formatter("suite)") . 'fin'""",
+            "'exemple' /* commentaire, ici */ . 'suite'",
+            "'exemple' /* commentaire ) ici */ . 'suite'",
+            "'exemple' /* commentaire ; ici */ . 'suite'",
+            "'exemple' /* commentaire\n, ici */ . 'suite'",
+            "'exemple' // commentaire\n . 'suite'",
+            "'exemple' . # commentaire\n 'suite'",
+            "'exemple' . ['a', 'suite'][1]",
+            "'exemple' . $élément->{'suite, ici'}",
+        ):
+            with self.subTest(expression=expression):
+                line = f"define('DB_PASSWORD', {expression}); define(a, b);"
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertNotIn("exemple", masked)
+                self.assertNotIn("suite", masked)
+                self.assertTrue(masked.endswith("); define(a, b);"))
+                lines = masking.mask_lines(line.split("\n"))
+                self.assertEqual(len(lines), line.count("\n") + 1)
+                self.assertNotIn("suite", "\n".join(lines))
+
+    def test_define_masks_quoted_value_with_third_argument(self) -> None:
+        line = "define('DB_PASSWORD', 'exemple', true);"
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertNotIn("exemple", masked)
+        self.assertTrue(masked.endswith("', true);"))
+
+    def test_define_preserves_masking_with_boolean_flag_and_neutral_key(self) -> None:
+        # Forme nominale dont le masquage est déjà présent dans 0838ee2.
+        value = "AbCdEfGhIjKl"
+        line = f"define(SITE_NAME, '{value}', true);"
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertNotIn(value, masked)
+
+    def test_define_after_an_incomplete_expression_remains_a_candidate(self) -> None:
+        for key in ("SITE_NAME", "DB_PASSWORD"):
+            for opening in ("formatter(", "[", "$value->{", "/*"):
+                with self.subTest(key=key, opening=opening):
+                    outer = f"define('{key}', 'exemple' . {opening}" + " " * 128
+                    line = outer + "\ndefine('API_KEY', 'fragment');"
+                    masked, redactions = masking.mask_text(line)
+                    self.assertGreaterEqual(redactions, 1)
+                    self.assertNotIn("fragment", masked)
+                    if key == "SITE_NAME":
+                        self.assertTrue(masked.startswith(outer))
+                    else:
+                        self.assertNotIn("exemple", masked)
+                    masked_lines = masking.mask_lines(line.split("\n"))
+                    self.assertEqual(len(masked_lines), 2)
+                    self.assertNotIn("fragment", "\n".join(masked_lines))
+
+    def test_define_overlap_preserves_masking_of_all_fragments(self) -> None:
+        line = (
+            """define('DB_PASSWORD', "password = 'interieur'" . formatter(\n"""
+            "    define('API_KEY', 'fragment')\n"
+            ") . 'suite'); define(a, b);"
+        )
+        masked, redactions = masking.mask_text(line)
+        self.assertGreaterEqual(redactions, 2)
+        self.assertTrue(masked.endswith("); define(a, b);"))
+        masked_lines = masking.mask_lines(line.split("\n"))
+        self.assertEqual(len(masked_lines), 3)
+        for value in ("interieur", "fragment", "suite"):
+            with self.subTest(value=value):
+                self.assertNotIn(value, masked)
+                self.assertNotIn(value, "\n".join(masked_lines))
+
+    def test_nested_sensitive_expression_keeps_its_suffix_masked(self) -> None:
+        outer = "define(SITE_NAME, 'exemple' . formatter(" + " " * 256
+        line = (
+            outer + "\ndefine(DB_PASSWORD, 'premier' . formatter("
+            "define(API_KEY, 'fragment')) . 'dernier'));"
+        )
+        masked, _ = masking.mask_text(line)
+        self.assertTrue(masked.startswith(outer))
+        for value in ("premier", "fragment", "dernier"):
+            self.assertNotIn(value, masked)
+
+    def test_bounded_nested_define_keeps_its_suffix_masked(self) -> None:
+        outer = "define(Z, 'x' . formatter(" + " " * 128 + "\n"
+        suffix = "EXEMPLE_0123456789_ABCDE"
+        for leading, nested, extra in (
+            ("'x'", "define(B, y)", None),
+            ("x", "define(B, y)", None),
+            ("'ILLUSTRATION_9876_ABC'", "define(API_KEY, 'exemple')", "ILLUSTRATION_9876_ABC"),
+        ):
+            with self.subTest(leading=leading, nested=nested):
+                line = outer + f"define(CONFIG, {leading} . {nested} . '{suffix}')));"
+                masked, redactions = masking.mask_text(line)
+                self.assertGreaterEqual(redactions, 1)
+                self.assertTrue(masked.startswith(outer))
+                lines = masking.mask_lines(line.split("\n"))
+                self.assertEqual(len(lines), 2)
+                for output in (masked, "\n".join(lines)):
+                    self.assertNotIn(suffix, output)
+                    if extra is not None:
+                        self.assertNotIn(extra, output)
+                        self.assertNotIn("'exemple'", output)
+
+    def test_define_masks_entire_bare_concatenation(self) -> None:
+        first = "ILLUSTRATION_9876_ABC"
+        last = "EXEMPLE_0123456789_ABCDE"
+        for key, expression in (
+            ("'API_KEY'", f"foo(true) . define('SITE_NAME', '{first}', true) . '{last}'"),
+            ("'API_KEY'", f"getenv('NOM') . '{last}'"),
+            ("CONFIG", f"foo(y) . '{last}'"),
+            ("CONFIG", f"foo([')', 'exemple']) /* parenthèse ) */ . '{last}'"),
+        ):
+            with self.subTest(key=key, expression=expression):
+                prefix = f"define({key}, "
+                suffix = "); define(a, b);"
+                line = prefix + expression + suffix
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertTrue(masked.startswith(prefix))
+                self.assertTrue(masked.endswith(suffix))
+                self.assertRegex(
+                    masked.removeprefix(prefix).removesuffix(suffix),
+                    rf"\A<REDACTED:[^:]+:len={len(expression)}>\Z",
+                )
+                self.assertEqual(masking.mask_lines([line]), [masked])
+                self.assertNotIn(first, masked)
+                self.assertNotIn(last, masked)
+
+    def test_define_masks_neutral_bare_expressions_conservatively(self) -> None:
+        for key, expression in (
+            ("CONFIG", "foo(y) . define(B, x)"),
+            ("SITE_NAME", "foo(true) . 'exemple'"),
+        ):
+            with self.subTest(key=key):
+                line = f"define({key}, {expression});"
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertEqual(
+                    masked, f"define({key}, <REDACTED:generic_secret:len={len(expression)}>);"
+                )
+                self.assertEqual(masking.mask_lines([line]), [masked])
+
+    def test_define_masks_multiline_bare_concatenation(self) -> None:
+        prefix = "define('API_KEY', "
+        expression = "foo(true) . define('SITE_NAME', 'x', true) .\n    'exemple'"
+        suffix = "); define(a, b);"
+        line = prefix + expression + suffix
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertRegex(
+            masked.removeprefix(prefix).removesuffix(suffix),
+            rf"\A<REDACTED:[^:]+:len={len(expression)}>\Z",
+        )
+        self.assertEqual(
+            masking.mask_lines(line.split("\n")), [masked.removesuffix(suffix), suffix]
+        )
+
+    def test_define_multiline_continuation_scope(self) -> None:
+        for continuation in (
+            "+ 'annotation'",
+            "? 'annotation' : 'autre'",
+            "?? 'annotation'",
+            "&& 'annotation'",
+        ):
+            with self.subTest(continuation=continuation):
+                line = f"define(DB_PASSWORD, 'exemple'\n {continuation});"
+                masked, _ = masking.mask_text(line)
+                lines = masking.mask_lines(line.split("\n"))
+                self.assertNotIn("exemple", masked)
+                self.assertTrue(masked.endswith(f"\n {continuation});"))
+                self.assertEqual(lines[-1], f" {continuation});")
+
+        line = "define(DB_PASSWORD, 'exemple\nannotation');"
+        masked, _ = masking.mask_text(line)
+        lines = masking.mask_lines(line.split("\n"))
+        self.assertNotIn("exemple", masked)
+        self.assertEqual(lines[-1], "annotation');")
+        self.assertTrue(masked.endswith("\nannotation');"))
+
+    def test_define_masks_unexpected_third_argument(self) -> None:
+        for third in ("'suite'", "['a', 'suite']"):
+            with self.subTest(third=third):
+                line = f"define('DB_PASSWORD', 'exemple', {third}); define(a, b);"
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertNotIn("exemple", masked)
+                self.assertNotIn("suite", masked)
+                self.assertTrue(masked.endswith("); define(a, b);"))
+
+    def test_define_masks_a_truncated_sensitive_string(self) -> None:
+        line = "define('DB_PASSWORD', 'exemple)\ndefine(a, b);"
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertNotIn("exemple", masked)
+        self.assertTrue(masked.endswith("\ndefine(a, b);"))
+
+    def test_define_masks_a_truncated_sensitive_bare_value(self) -> None:
+        for following in ("", "\ndefine(a, b);"):
+            with self.subTest(following=following):
+                line = "define(DB_PASSWORD, exemple" + following
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertNotIn("exemple", masked)
+                self.assertEqual(
+                    masked, "define(DB_PASSWORD, <REDACTED:generic_secret:len=7>" + following
+                )
+
+    def test_define_ignores_benign_and_incomplete_calls(self) -> None:
+        line = "define(a, b); define('a', 'b');\ndefine(a,\ndefine('a', '"
+        self.assertEqual(masking.mask_text(line), (line, 0))
+
     def test_passphrase_without_digit_is_masked(self) -> None:
         """Un mot de passe multi-mots sans chiffre reste un secret."""
         for line in (

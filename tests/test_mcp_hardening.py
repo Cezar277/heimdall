@@ -271,7 +271,82 @@ class DiffParserFuzzTests(unittest.TestCase):
 
 
 class MaskingPerformanceTests(unittest.TestCase):
-    """Garde-fou anti-ReDoS : les motifs sont linéaires, prouvé par le temps."""
+    """Garde-fous temporels pour le masquage et la lecture de diff."""
+
+    def test_define_calls_on_a_64k_line_complete_in_time(self) -> None:
+        for call, prefix in (
+            ("define(a, b);", "define(a, "),
+            ("define('a', 'b');", "define('a', '"),
+        ):
+            with self.subTest(call=call):
+                line = (call * 3000 + prefix).ljust(65_536, "a")
+                started = time.process_time()
+                result = masking.mask_text(line)
+                elapsed = time.process_time() - started
+                self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s")
+                self.assertEqual(result, (line, 0))
+
+    def test_sensitive_define_values_on_a_64k_line_are_masked_in_time(self) -> None:
+        for leading, trailing in (
+            ("define(DB_PASSWORD, ", ");"),
+            ("define('DB_PASSWORD', '", "');"),
+            ("define('DB_PASSWORD', 'exemple' /* , */ . ['", "', 'a'][0]);"),
+        ):
+            with self.subTest(leading=leading):
+                value = "x" * (65_536 - len(leading) - len(trailing))
+                line = leading + value + trailing
+                started = time.process_time()
+                masked, count = masking.mask_text(line)
+                elapsed = time.process_time() - started
+                self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s CPU")
+                self.assertEqual(count, 1)
+                self.assertNotIn("x" * 100, masked)
+                self.assertTrue(masked.endswith(");"))
+
+    def test_mixed_assignments_on_a_64k_line_complete_in_time(self) -> None:
+        prefix = """enabled = "true"; region: 'eu'; mode => "dev"; """ * 1250
+        line = prefix.ljust(65_536)
+        started = time.process_time()
+        result = masking.mask_text(line)
+        elapsed = time.process_time() - started
+        self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s")
+        self.assertEqual(result, (line, 0))
+
+    def test_repeated_sensitive_define_calls_on_a_64k_line_are_masked_in_time(self) -> None:
+        call = "define(DB_PASSWORD, exemple);"
+        repeats = 65_536 // len(call)
+        line = (call * repeats).ljust(65_536)
+        started = time.process_time()
+        masked, count = masking.mask_text(line)
+        elapsed = time.process_time() - started
+        self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s CPU")
+        self.assertEqual(count, repeats)
+        self.assertNotIn("exemple", masked)
+
+    def test_nested_define_expressions_on_64k_are_masked_in_time(self) -> None:
+        value = "EXEMPLE_0123456789_ABCDE"
+        outer = "define(Z, 'x' . formatter(" + " " * 128 + "\n"
+        call = outer + f"define(CONFIG, 'x' . define(B, y) . '{value}')));\n"
+        repeats = 65_536 // len(call)
+        text = (call * repeats).ljust(65_536)
+        started = time.process_time()
+        masked, count = masking.mask_text(text)
+        elapsed = time.process_time() - started
+        self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s CPU")
+        self.assertEqual(count, repeats)
+        self.assertNotIn(value, masked)
+
+    def test_bare_define_expressions_on_64k_are_masked_in_time(self) -> None:
+        value = "EXEMPLE_0123456789_ABCDE"
+        call = f"define(API_KEY, formatter(true) . define(SITE_NAME, 'exemple', true) . '{value}');"
+        repeats = 65_536 // len(call)
+        line = (call * repeats).ljust(65_536)
+        started = time.process_time()
+        masked, count = masking.mask_text(line)
+        elapsed = time.process_time() - started
+        self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s CPU")
+        self.assertEqual(count, repeats)
+        self.assertNotIn(value, masked)
 
     def test_huge_minified_line_completes_in_time(self) -> None:
         """Anti-ReDoS : 120 Ko d'une traite, temps borné, inchangé."""
