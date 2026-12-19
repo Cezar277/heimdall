@@ -161,19 +161,20 @@ _XML_SENSITIVE_ELEMENT: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
-# `define('DB_PASSWORD', 'S3cr3tValue99')` (PHP/Ruby). Nom ET valeur peuvent
-# être nus (`define(DB_PASSWORD, S3cr3tValue99)`) : PHP les accepte comme
-# constantes, et la valeur reste un secret. Guillemets optionnels mais
-# symétriques ; le jugement final reste `_looks_like_secret`. Insensible à la
-# casse : les fonctions PHP le sont (`DEFINE(...)` est valide).
+# Préfixe de define(...) en PHP : nom nu ou entouré de guillemets symétriques.
+# La lecture de la valeur démarre après ce préfixe, sans y revenir.
 _DEFINE_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
     r"(?i)define\s*\(\s*(?P<keyquote>[\"']?)"
     r"(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})"
     r"(?P=keyquote)\s*,\s*"
-    r"(?P<valuequote>[\"']?)"
-    r"(?P<value>(?:[^\\\n]|\\.)*?)"
-    r"(?P=valuequote)\s*\)"
 )
+_DEFINE_QUOTED_VALUE: Final[dict[str, re.Pattern[str]]] = {
+    "'": re.compile(r"(?P<value>(?:[^'\\\n]|\\.)*)'\s*\)"),
+    '"': re.compile(r'(?P<value>(?:[^"\\\n]|\\.)*)"\s*\)'),
+}
+# Une parenthèse précédée d'un nombre impair d'antislashs est échappée.
+_DEFINE_BARE_END: Final[re.Pattern[str]] = re.compile(r"(?<!\\)(?:\\\\)*\)|\n")
+_DEFINE_CLOSE: Final[re.Pattern[str]] = re.compile(r"\s*\)")
 
 # `.netrc` et directives espace-séparées : `machine github.com login bob
 # password S3cretP4ss`, `api_key …`, `secret …`, `token …`. Le nom n'est pas
@@ -671,13 +672,46 @@ def _xml_sensitive_spans(match: re.Match[str]) -> list[_Match]:
     return [_Match(start, start + len(value), _secret_type(key, value), len(value))]
 
 
-def _define_spans(match: re.Match[str]) -> list[_Match]:
-    """`define('DB_PASSWORD', '…')` : seule la valeur est masquée."""
-    key = match.group("key")
-    value = match.group("value")
-    if not _looks_like_secret(key, value):
-        return []
-    return [_span_match(match, "value", _secret_type(key, value))]
+def _define_spans(text: str) -> list[_Match]:
+    """Masque les valeurs des appels define(...) en un temps linéaire."""
+    spans: list[_Match] = []
+    consumed = bare_end = bare_close = -1
+    for prefix in _DEFINE_ASSIGNMENT.finditer(text):
+        if prefix.start() < consumed:
+            continue
+        start = prefix.end()
+        if start == len(text):
+            break
+        first = text[start]
+        quoted = _DEFINE_QUOTED_VALUE.get(first)
+        if quoted is not None:
+            # Le premier guillemet non échappé termine la valeur. Le
+            # guillemet ouvrant d'un autre appel serait lui-même une borne.
+            match = quoted.match(text, start + 1)
+            if match is None:
+                continue
+            start, end = match.span("value")
+            value = match.group("value")
+            consumed = match.end()
+        else:
+            if first in "),\\":
+                continue
+            # Toutes les valeurs nues avant la même borne partagent la
+            # recherche, y compris si aucune parenthèse ne ferme la ligne.
+            if start > bare_end:
+                boundary = _DEFINE_BARE_END.search(text, start)
+                bare_end = boundary.end() - 1 if boundary is not None else len(text)
+                close = _DEFINE_CLOSE.match(text, bare_end)
+                bare_close = close.end() if close is not None else -1
+            if bare_close == -1:
+                continue
+            value = text[start:bare_end].rstrip()
+            end = start + len(value)
+            consumed = bare_close
+        key = prefix.group("key")
+        if _looks_like_secret(key, value):
+            spans.append(_Match(start, end, _secret_type(key, value), len(value)))
+    return spans
 
 
 def _netrc_spans(match: re.Match[str]) -> list[_Match]:
@@ -832,7 +866,7 @@ def _iter_matches(text: str) -> list[_Match]:
             for match in _XML_SENSITIVE_ELEMENT.finditer(text)
             for span in _xml_sensitive_spans(match)
         ],
-        [span for match in _DEFINE_ASSIGNMENT.finditer(text) for span in _define_spans(match)],
+        _define_spans(text),
         [
             span
             for match in _CLI_SECRET_OPTION.finditer(text)

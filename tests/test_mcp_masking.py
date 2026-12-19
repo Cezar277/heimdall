@@ -217,6 +217,30 @@ class AuditE03MaskingProofTests(unittest.TestCase):
                 self.assertEqual(redactions, 1)
                 self.assertNotIn(secret, masked)
 
+    def test_define_masks_only_the_value(self) -> None:
+        cases = (
+            ("define('DB_PASSWORD', '", "exemple", "');"),
+            ('define("API_KEY", "', "exemple", '");'),
+            ("define(TOKEN, ", "exemple", "  );"),
+            ("define('DB_PASSWORD', '", r"exemple\'(suite)", "');"),
+            ('define("API_KEY", "', r"exemple\"(suite)", '");'),
+            ("define(TOKEN, ", r"exemple\)suite", ");"),
+        )
+        for prefix, value, suffix in cases:
+            with self.subTest(prefix=prefix, suffix=suffix):
+                masked, redactions = masking.mask_text(prefix + value + suffix)
+                self.assertEqual(redactions, 1)
+                self.assertRegex(
+                    masked.removeprefix(prefix).removesuffix(suffix),
+                    rf"\A<REDACTED:[^:]+:len={len(value)}>\Z",
+                )
+                self.assertTrue(masked.startswith(prefix))
+                self.assertTrue(masked.endswith(suffix))
+
+    def test_define_ignores_benign_and_incomplete_calls(self) -> None:
+        line = "define(a, b); define('a', 'b');\ndefine(a,\ndefine('a', '"
+        self.assertEqual(masking.mask_text(line), (line, 0))
+
     def test_passphrase_without_digit_is_masked(self) -> None:
         """Un mot de passe multi-mots sans chiffre reste un secret."""
         for line in (
