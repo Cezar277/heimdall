@@ -35,7 +35,7 @@ test('le lockfile ne contient plus aucune version vulnérable de minimatch', () 
 
   const patched = packages['node_modules/minimatch-v11'];
   assert.equal(patched.name, 'minimatch');
-  assert.equal(patched.version, '11.0.3');
+  assert.equal(patched.version, '11.0.19');
 
   // spectral-core@1.24.0 déclare encore minimatch@^3.1.4 dans ses métadonnées ;
   // c'est l'override `$minimatch` qui garantit qu'aucune version 3.x n'est
@@ -85,7 +85,7 @@ test('npm ls ne remonte aucune version 3.x de minimatch', () => {
   assert.ok(shim, 'le shim minimatch local doit être présent');
 
   const patched = found.find((dep) => dep.name === 'minimatch-v11');
-  assert.equal(patched?.version, '11.0.3');
+  assert.equal(patched?.version, '11.0.19');
 
   for (const dep of found) {
     if (dep.name === 'minimatch' && dep.version) {
@@ -234,7 +234,7 @@ test('le contenu du shim vendor/ est figé (dépendance `file:` sans hash)', () 
     'vendor/minimatch-cjs/index.js':
       'cee833bcc6c2b44f02fe1c42cd5c4c037988dd60d11676aee3a5cfb88e674c08',
     'vendor/minimatch-cjs/package.json':
-      '855f40fe431ea1b95db09c4fafce2b4619ddcc317646ab566891249fdcc4c185',
+      '406ba4ccbaf9cd8ff6c8f10e6947d20b772384d115c40926eb38e47c7500e55b',
   };
 
   for (const [relative, digest] of Object.entries(expected)) {
