@@ -280,18 +280,35 @@ class MaskingPerformanceTests(unittest.TestCase):
         ):
             with self.subTest(call=call):
                 line = (call * 3000 + prefix).ljust(65_536, "a")
-                started = time.monotonic()
+                started = time.process_time()
                 result = masking.mask_text(line)
-                elapsed = time.monotonic() - started
+                elapsed = time.process_time() - started
                 self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s")
                 self.assertEqual(result, (line, 0))
+
+    def test_sensitive_define_values_on_a_64k_line_are_masked_in_time(self) -> None:
+        for leading, trailing in (
+            ("define(DB_PASSWORD, ", ");"),
+            ("define('DB_PASSWORD', '", "');"),
+            ("define('DB_PASSWORD', 'exemple' /* , */ . ['", "', 'a'][0]);"),
+        ):
+            with self.subTest(leading=leading):
+                value = "x" * (65_536 - len(leading) - len(trailing))
+                line = leading + value + trailing
+                started = time.process_time()
+                masked, count = masking.mask_text(line)
+                elapsed = time.process_time() - started
+                self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s CPU")
+                self.assertEqual(count, 1)
+                self.assertNotIn("x" * 100, masked)
+                self.assertTrue(masked.endswith(");"))
 
     def test_mixed_assignments_on_a_64k_line_complete_in_time(self) -> None:
         prefix = """enabled = "true"; region: 'eu'; mode => "dev"; """ * 1250
         line = prefix.ljust(65_536)
-        started = time.monotonic()
+        started = time.process_time()
         result = masking.mask_text(line)
-        elapsed = time.monotonic() - started
+        elapsed = time.process_time() - started
         self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s")
         self.assertEqual(result, (line, 0))
 

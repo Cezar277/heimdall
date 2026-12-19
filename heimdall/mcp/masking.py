@@ -176,8 +176,12 @@ _DEFINE_QUOTED_VALUE: Final[dict[str, re.Pattern[str]]] = {
 _DEFINE_BARE_END: Final[re.Pattern[str]] = re.compile(r"(?<!\\)(?:\\\\)*\)|\n")
 _DEFINE_CLOSE: Final[re.Pattern[str]] = re.compile(r"\s*\)")
 _DEFINE_EXPRESSION_TOKEN: Final[re.Pattern[str]] = re.compile(
-    r"""\\[^\n]|'(?:[^'\\\n]|\\.)*'?|"(?:[^"\\\n]|\\.)*"?|[(),;\n]"""
+    r"(?P<comment>/\*(?:[^*]|\*(?!/))*(?:\*/|\Z)|(?://|\#(?!\[))[^\n]*)"
+    r"""|\\[^\n]|'(?:[^'\\\n]|\\.)*'?|"(?:[^"\\\n]|\\.)*"?|[\n\S]"""
 )
+_DEFINE_CONTINUATION: Final[re.Pattern[str]] = re.compile(r"[^\S\n]*[.,)]")
+_DEFINE_BOOLEAN_ARGUMENT: Final[re.Pattern[str]] = re.compile(r",\s*(?:true|false)", re.I)
+_DEFINE_CLOSERS: Final[dict[str, str]] = {"(": ")", "[": "]", "{": "}"}
 
 # `.netrc` et directives espace-séparées : `machine github.com login bob
 # password S3cretP4ss`, `api_key …`, `secret …`, `token …`. Le nom n'est pas
@@ -676,17 +680,31 @@ def _xml_sensitive_spans(match: re.Match[str]) -> list[_Match]:
 
 
 def _define_expression_end(text: str, start: int) -> int:
-    """Fin du deuxième argument après une première chaîne quotée."""
-    depth = 0
+    """Fin de l'appel après une première chaîne quotée."""
+    closers: list[str] = []
+    continues = False
     for token in _DEFINE_EXPRESSION_TOKEN.finditer(text, start):
         pos = token.start()
         char = text[pos]
-        if char == "\n" or (depth == 0 and char in "),;"):
+        if token.start("comment") != -1:
+            continue
+        if char == "\n":
+            # Un commentaire de ligne peut précéder un fragment concaténé.
+            if not (closers or continues or _DEFINE_CONTINUATION.match(text, pos + 1)):
+                return pos
+            continue
+        # Le lexer consomme les chaînes, échappements et commentaires
+        # comme des jetons opaques. Seuls les délimiteurs isolés comptent.
+        if char in _DEFINE_CLOSERS:
+            closers.append(_DEFINE_CLOSERS[char])
+        elif closers and char == closers[-1]:
+            closers.pop()
+        elif not closers and char == ")":
             return pos
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
+        elif char in ")]}":
+            newline = text.find("\n", pos)
+            return len(text) if newline == -1 else newline
+        continues = char in ".,"
     return len(text)
 
 
@@ -703,11 +721,11 @@ def _define_quoted_span(text: str, start: int, quoted: re.Pattern[str]) -> tuple
     if close is not None:
         return match.start("value"), match.end("value"), close.end()
 
-    # Une concaténation peut contenir plusieurs fragments sensibles.
-    # Consommer son suffixe une seule fois.
+    # Une concaténation ou un argument supplémentaire peut contenir
+    # d'autres valeurs sensibles. Lire le suffixe une seule fois.
     consumed = _define_expression_end(text, match.end())
     suffix = text[match.end() : consumed].rstrip()
-    if suffix:
+    if suffix and not _DEFINE_BOOLEAN_ARGUMENT.fullmatch(suffix):
         return start, match.end() + len(suffix), consumed
     return match.start("value"), match.end("value"), consumed
 
@@ -722,13 +740,14 @@ def _define_spans(text: str) -> list[_Match]:
         start = prefix.end()
         if start == len(text):
             break
+        key = prefix.group("key")
         first = text[start]
         quoted = _DEFINE_QUOTED_VALUE.get(first)
         if quoted is not None:
             start, end, consumed = _define_quoted_span(text, start, quoted)
             value = text[start:end]
         else:
-            if first in "),\\":
+            if first == ")":
                 continue
             # Toutes les valeurs nues avant la même borne partagent la
             # recherche, y compris si aucune parenthèse ne ferme la ligne.
@@ -737,12 +756,13 @@ def _define_spans(text: str) -> list[_Match]:
                 bare_end = boundary.end() - 1 if boundary is not None else len(text)
                 close = _DEFINE_CLOSE.match(text, bare_end)
                 bare_close = close.end() if close is not None else -1
-            if bare_close == -1:
+            # Seules les clés explicites justifient d'inspecter un
+            # suffixe tronqué qui pourrait contenir plusieurs appels.
+            if bare_close == -1 and not _SECRET_KEY.search(key):
                 continue
             value = text[start:bare_end].rstrip()
             end = start + len(value)
             consumed = bare_close
-        key = prefix.group("key")
         if _looks_like_secret(key, value):
             spans.append(_Match(start, end, _secret_type(key, value), len(value)))
             consumed = max(consumed, end)

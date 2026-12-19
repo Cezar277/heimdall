@@ -189,13 +189,17 @@ scanner ne produit pas.
 
 **Correctif V-06 (pentest)** : pour `define(...)`, le préfixe et la valeur
 sont lus séparément. Une valeur entre guillemets s'arrête au premier
-guillemet fermant non échappé sur sa ligne. Si une expression suit le
-littéral, le masquage couvre l'argument entier, y compris les fragments
-concaténés. Une chaîne sensible sans guillemet fermant est masquée
-jusqu'à la fin de sa ligne. Les valeurs nues partagent la recherche de
-la parenthèse fermante ou de la fin de ligne. Le coût de cette règle
-est linéaire en la longueur du texte. La ligne complète passe au
-masquage avant troncature.
+guillemet fermant non échappé sur sa ligne. Le lecteur de la suite de
+l'appel tient compte des commentaires PHP et des délimiteurs imbriqués.
+Pour une valeur sensible, le masquage couvre les fragments concaténés et
+les arguments supplémentaires inattendus. Le troisième argument booléen
+reste lisible. Ce traitement prend en compte les continuations reconnues
+quand elles sont présentes dans le même texte transmis au masqueur.
+Un commentaire de bloc ouvert s'étend jusqu'à la fin de ce texte.
+Une chaîne quotée non fermée ou une valeur nue tronquée sous une clé
+explicitement sensible est masquée jusqu'à la fin de la ligne.
+Les préfixes des valeurs nues partagent la recherche de cette borne.
+Le coût de la règle est linéaire et le masquage précède la troncature.
 
 **Correctif E-03 (audit)** : les guillemets autour de la clé sont optionnels
 (`{"password": "…"}`, `'api_key': '…'`, dict Python), les valeurs quotées

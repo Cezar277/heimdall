@@ -225,6 +225,8 @@ class AuditE03MaskingProofTests(unittest.TestCase):
             ("define('DB_PASSWORD', '", r"exemple\'(suite)", "');"),
             ('define("API_KEY", "', r"exemple\"(suite)", '");'),
             ("define(TOKEN, ", r"exemple\)suite", ");"),
+            ("define(DB_PASSWORD, ", r"\exemple", ");"),
+            ("define(DB_PASSWORD, ", ",exemple", ");"),
         )
         for prefix, value, suffix in cases:
             with self.subTest(prefix=prefix, suffix=suffix):
@@ -238,14 +240,27 @@ class AuditE03MaskingProofTests(unittest.TestCase):
                 self.assertTrue(masked.endswith(suffix))
 
     def test_define_masks_concatenated_values(self) -> None:
-        line = """define('DB_PASSWORD', 'exemple' . formatter("suite)") . 'fin'); define(a, b);"""
-        value = """'exemple' . formatter("suite)") . 'fin'"""
-        masked, redactions = masking.mask_text(line)
-        self.assertEqual(redactions, 1)
-        self.assertNotIn(value, masked)
-        self.assertNotIn("exemple", masked)
-        self.assertNotIn("suite", masked)
-        self.assertTrue(masked.endswith("); define(a, b);"))
+        for expression in (
+            """'exemple' . formatter("suite)") . 'fin'""",
+            "'exemple' /* commentaire, ici */ . 'suite'",
+            "'exemple' /* commentaire ) ici */ . 'suite'",
+            "'exemple' /* commentaire ; ici */ . 'suite'",
+            "'exemple' /* commentaire\n, ici */ . 'suite'",
+            "'exemple' // commentaire\n . 'suite'",
+            "'exemple' . # commentaire\n 'suite'",
+            "'exemple' . ['a', 'suite'][1]",
+            "'exemple' . $élément->{'suite, ici'}",
+        ):
+            with self.subTest(expression=expression):
+                line = f"define('DB_PASSWORD', {expression}); define(a, b);"
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertNotIn("exemple", masked)
+                self.assertNotIn("suite", masked)
+                self.assertTrue(masked.endswith("); define(a, b);"))
+                lines = masking.mask_lines(line.split("\n"))
+                self.assertEqual(len(lines), line.count("\n") + 1)
+                self.assertNotIn("suite", "\n".join(lines))
 
     def test_define_masks_quoted_value_with_third_argument(self) -> None:
         line = "define('DB_PASSWORD', 'exemple', true);"
@@ -254,12 +269,33 @@ class AuditE03MaskingProofTests(unittest.TestCase):
         self.assertNotIn("exemple", masked)
         self.assertTrue(masked.endswith("', true);"))
 
+    def test_define_masks_unexpected_third_argument(self) -> None:
+        for third in ("'suite'", "['a', 'suite']"):
+            with self.subTest(third=third):
+                line = f"define('DB_PASSWORD', 'exemple', {third}); define(a, b);"
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertNotIn("exemple", masked)
+                self.assertNotIn("suite", masked)
+                self.assertTrue(masked.endswith("); define(a, b);"))
+
     def test_define_masks_a_truncated_sensitive_string(self) -> None:
         line = "define('DB_PASSWORD', 'exemple)\ndefine(a, b);"
         masked, redactions = masking.mask_text(line)
         self.assertEqual(redactions, 1)
         self.assertNotIn("exemple", masked)
         self.assertTrue(masked.endswith("\ndefine(a, b);"))
+
+    def test_define_masks_a_truncated_sensitive_bare_value(self) -> None:
+        for following in ("", "\ndefine(a, b);"):
+            with self.subTest(following=following):
+                line = "define(DB_PASSWORD, exemple" + following
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertNotIn("exemple", masked)
+                self.assertEqual(
+                    masked, "define(DB_PASSWORD, <REDACTED:generic_secret:len=7>" + following
+                )
 
     def test_define_ignores_benign_and_incomplete_calls(self) -> None:
         line = "define(a, b); define('a', 'b');\ndefine(a,\ndefine('a', '"
