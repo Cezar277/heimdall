@@ -679,18 +679,18 @@ def _xml_sensitive_spans(match: re.Match[str]) -> list[_Match]:
     return [_Match(start, start + len(value), _secret_type(key, value), len(value))]
 
 
-def _define_expression_end(text: str, start: int) -> int:
+def _define_expression_end(text: str, start: int, limit: int) -> int:
     """Fin de l'appel après une première chaîne quotée."""
     closers: list[str] = []
     continues = False
-    for token in _DEFINE_EXPRESSION_TOKEN.finditer(text, start):
+    for token in _DEFINE_EXPRESSION_TOKEN.finditer(text, start, limit):
         pos = token.start()
         char = text[pos]
         if token.start("comment") != -1:
             continue
         if char == "\n":
             # Un commentaire de ligne peut précéder un fragment concaténé.
-            if not (closers or continues or _DEFINE_CONTINUATION.match(text, pos + 1)):
+            if not (closers or continues or _DEFINE_CONTINUATION.match(text, pos + 1, limit)):
                 return pos
             continue
         # Le lexer consomme les chaînes, échappements et commentaires
@@ -702,49 +702,66 @@ def _define_expression_end(text: str, start: int) -> int:
         elif not closers and char == ")":
             return pos
         elif char in ")]}":
-            newline = text.find("\n", pos)
-            return len(text) if newline == -1 else newline
+            newline = text.find("\n", pos, limit)
+            return limit if newline == -1 else newline
         continues = char in ".,"
-    return len(text)
+    return limit
 
 
-def _define_quoted_span(text: str, start: int, quoted: re.Pattern[str]) -> tuple[int, int, int]:
+def _define_quoted_span(
+    text: str, start: int, quoted: re.Pattern[str], key: str, limit: int
+) -> tuple[int, int, int]:
     # Le guillemet ouvrant d'un autre appel serait une borne pour ce motif.
     match = quoted.match(text, start + 1)
     if match is None:
         # Une valeur tronquée à nom sensible reste à protéger.
-        newline = text.find("\n", start + 1)
-        end = len(text) if newline == -1 else newline
-        return start + 1, end, -1
+        newline = text.find("\n", start + 1, limit)
+        end = limit if newline == -1 else newline
+        return start + 1, end, end
 
-    close = _DEFINE_CLOSE.match(text, match.end())
+    literal_start, literal_end = match.span("value")
+    limit = max(limit, match.end())
+    close = _DEFINE_CLOSE.match(text, match.end(), limit)
     if close is not None:
-        return match.start("value"), match.end("value"), close.end()
+        return literal_start, literal_end, close.end()
 
     # Une concaténation ou un argument supplémentaire peut contenir
     # d'autres valeurs sensibles. Lire le suffixe une seule fois.
-    consumed = _define_expression_end(text, match.end())
-    suffix = text[match.end() : consumed].rstrip()
-    if suffix and not _DEFINE_BOOLEAN_ARGUMENT.fullmatch(suffix):
-        return start, match.end() + len(suffix), consumed
-    return match.start("value"), match.end("value"), consumed
+    scanned = _define_expression_end(text, match.end(), limit)
+    suffix = text[match.end() : scanned].rstrip()
+    if not suffix or (
+        _DEFINE_BOOLEAN_ARGUMENT.fullmatch(suffix) and _looks_like_secret(key, match.group("value"))
+    ):
+        return literal_start, literal_end, scanned
+    return start, match.end() + len(suffix), scanned
 
 
 def _define_spans(text: str) -> list[_Match]:
-    """Masque les valeurs des appels define(...) en un temps linéaire."""
+    """Repère les valeurs sans relire un suffixe à chaque préfixe."""
     spans: list[_Match] = []
-    consumed = bare_end = bare_close = -1
-    for prefix in _DEFINE_ASSIGNMENT.finditer(text):
-        if prefix.start() < consumed:
-            continue
+    scanned = protected_end = bare_end = bare_close = -1
+    prefixes = list(_DEFINE_ASSIGNMENT.finditer(text))
+    for index, prefix in enumerate(prefixes):
         start = prefix.end()
         if start == len(text):
             break
         key = prefix.group("key")
+        # Une clé explicite peut étendre la couverture au sein d'une
+        # expression qui avait été lue sans être masquée. Les autres
+        # recherches imbriquées s'arrêtent au prochain préfixe.
+        limit = len(text)
+        explicit = _SECRET_KEY.search(key) is not None
+        if (
+            start < scanned
+            and (start < protected_end or not explicit)
+            and index + 1 < len(prefixes)
+        ):
+            limit = prefixes[index + 1].start()
         first = text[start]
         quoted = _DEFINE_QUOTED_VALUE.get(first)
         if quoted is not None:
-            start, end, consumed = _define_quoted_span(text, start, quoted)
+            start, end, checked = _define_quoted_span(text, start, quoted, key, limit)
+            scanned = max(scanned, checked)
             value = text[start:end]
         else:
             if first == ")":
@@ -758,14 +775,14 @@ def _define_spans(text: str) -> list[_Match]:
                 bare_close = close.end() if close is not None else -1
             # Seules les clés explicites justifient d'inspecter un
             # suffixe tronqué qui pourrait contenir plusieurs appels.
-            if bare_close == -1 and not _SECRET_KEY.search(key):
+            if bare_close == -1 and not explicit:
                 continue
-            value = text[start:bare_end].rstrip()
+            value = text[start : min(bare_end, limit)].rstrip()
             end = start + len(value)
-            consumed = bare_close
+            scanned = max(scanned, bare_end)
         if _looks_like_secret(key, value):
             spans.append(_Match(start, end, _secret_type(key, value), len(value)))
-            consumed = max(consumed, end)
+            protected_end = max(protected_end, end)
     return spans
 
 
@@ -865,6 +882,34 @@ def _overlaps(candidate: _Match, kept: list[_Match]) -> bool:
     )
 
 
+def _uncovered_define_spans(defines: list[_Match], kept: list[_Match]) -> list[_Match]:
+    """Conserve les masques prioritaires et complète leur couverture."""
+    earlier = sorted(kept, key=lambda match: match.start)
+    remaining: list[_Match] = []
+    index = covered_end = 0
+    for candidate in defines:
+        start = max(candidate.start, covered_end)
+        end = candidate.end
+        if start >= end:
+            continue
+        while index < len(earlier):
+            mask = earlier[index]
+            if mask.start >= end:
+                break
+            if start < mask.start:
+                remaining.append(
+                    _Match(start, mask.start, candidate.secret_type, mask.start - start)
+                )
+            start = max(start, mask.end)
+            if start >= end:
+                break
+            index += 1
+        if start < end:
+            remaining.append(_Match(start, end, candidate.secret_type, end - start))
+        covered_end = end
+    return remaining
+
+
 def _iter_matches(text: str) -> list[_Match]:
     """Collecte les valeurs à masquer, sans se recouvrir.
 
@@ -874,9 +919,11 @@ def _iter_matches(text: str) -> list[_Match]:
     spécificité égale (impossible entre règles distinctes : leurs motifs
     ne commencent jamais au même point sauf inclusion, tranchée par
     l'ordre), l'ordre positionnel est conservé en sortie pour la
-    reconstruction du texte.
+    reconstruction du texte. Les spans de define complètent les intervalles
+    déjà masqués sans écarter les fragments sensibles qui restent découverts.
     """
     pem_context = bool(_PEM_HEADER.search(text) or _PEM_FOOTER.search(text))
+    defines = _define_spans(text)
     groups: list[list[_Match]] = [
         [
             _Match(match.start(), match.end(), "private_key", match.end() - match.start())
@@ -921,7 +968,7 @@ def _iter_matches(text: str) -> list[_Match]:
             for match in _XML_SENSITIVE_ELEMENT.finditer(text)
             for span in _xml_sensitive_spans(match)
         ],
-        _define_spans(text),
+        defines,
         [
             span
             for match in _CLI_SECRET_OPTION.finditer(text)
@@ -958,6 +1005,10 @@ def _iter_matches(text: str) -> list[_Match]:
     ]
     kept: list[_Match] = []
     for group in groups:
+        if group is defines:
+            if defines:
+                kept.extend(_uncovered_define_spans(defines, kept))
+            continue
         for candidate in group:
             if _overlaps(candidate, kept):
                 continue

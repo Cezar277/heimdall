@@ -269,6 +269,58 @@ class AuditE03MaskingProofTests(unittest.TestCase):
         self.assertNotIn("exemple", masked)
         self.assertTrue(masked.endswith("', true);"))
 
+    def test_define_preserves_masking_with_boolean_flag_and_neutral_key(self) -> None:
+        # Forme nominale dont le masquage est déjà présent dans 0838ee2.
+        value = "AbCdEfGhIjKl"
+        line = f"define(SITE_NAME, '{value}', true);"
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertNotIn(value, masked)
+
+    def test_define_after_an_incomplete_expression_remains_a_candidate(self) -> None:
+        for key in ("SITE_NAME", "DB_PASSWORD"):
+            for opening in ("formatter(", "[", "$value->{", "/*"):
+                with self.subTest(key=key, opening=opening):
+                    outer = f"define('{key}', 'exemple' . {opening}" + " " * 128
+                    line = outer + "\ndefine('API_KEY', 'fragment');"
+                    masked, redactions = masking.mask_text(line)
+                    self.assertGreaterEqual(redactions, 1)
+                    self.assertNotIn("fragment", masked)
+                    if key == "SITE_NAME":
+                        self.assertTrue(masked.startswith(outer))
+                    else:
+                        self.assertNotIn("exemple", masked)
+                    masked_lines = masking.mask_lines(line.split("\n"))
+                    self.assertEqual(len(masked_lines), 2)
+                    self.assertNotIn("fragment", "\n".join(masked_lines))
+
+    def test_define_overlap_preserves_masking_of_all_fragments(self) -> None:
+        line = (
+            """define('DB_PASSWORD', "password = 'interieur'" . formatter(\n"""
+            "    define('API_KEY', 'fragment')\n"
+            ") . 'suite'); define(a, b);"
+        )
+        masked, redactions = masking.mask_text(line)
+        self.assertGreaterEqual(redactions, 2)
+        self.assertTrue(masked.endswith("); define(a, b);"))
+        masked_lines = masking.mask_lines(line.split("\n"))
+        self.assertEqual(len(masked_lines), 3)
+        for value in ("interieur", "fragment", "suite"):
+            with self.subTest(value=value):
+                self.assertNotIn(value, masked)
+                self.assertNotIn(value, "\n".join(masked_lines))
+
+    def test_nested_sensitive_expression_keeps_its_suffix_masked(self) -> None:
+        outer = "define(SITE_NAME, 'exemple' . formatter(" + " " * 256
+        line = (
+            outer + "\ndefine(DB_PASSWORD, 'premier' . formatter("
+            "define(API_KEY, 'fragment')) . 'dernier'));"
+        )
+        masked, _ = masking.mask_text(line)
+        self.assertTrue(masked.startswith(outer))
+        for value in ("premier", "fragment", "dernier"):
+            self.assertNotIn(value, masked)
+
     def test_define_masks_unexpected_third_argument(self) -> None:
         for third in ("'suite'", "['a', 'suite']"):
             with self.subTest(third=third):

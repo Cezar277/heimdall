@@ -193,13 +193,22 @@ guillemet fermant non échappé sur sa ligne. Le lecteur de la suite de
 l'appel tient compte des commentaires PHP et des délimiteurs imbriqués.
 Pour une valeur sensible, le masquage couvre les fragments concaténés et
 les arguments supplémentaires inattendus. Le troisième argument booléen
-reste lisible. Ce traitement prend en compte les continuations reconnues
-quand elles sont présentes dans le même texte transmis au masqueur.
-Un commentaire de bloc ouvert s'étend jusqu'à la fin de ce texte.
+reste lisible lorsque le premier littéral suffit à déclencher le
+masquage. Chaque préfixe `define` reste candidat, y compris à l'intérieur
+d'une expression déjà lue ou après un commentaire de bloc ouvert.
+La fusion conserve les masques prioritaires et masque aussi les portions
+restantes des valeurs détectées par `define`.
+Les continuations en profondeur ou par concaténation sont prises en compte
+dans le texte transmis au masqueur. Les autres opérateurs seuls en début
+ou fin de ligne (`+`, `?`, `??`, `&&`) et les littéraux qui
+s'étendent sur plusieurs lignes ne prolongent pas cette détection.
 Une chaîne quotée non fermée ou une valeur nue tronquée sous une clé
 explicitement sensible est masquée jusqu'à la fin de la ligne.
 Les préfixes des valeurs nues partagent la recherche de cette borne.
-Le coût de la règle est linéaire et le masquage précède la troncature.
+La recherche des bornes est linéaire et le masquage précède la troncature.
+Le budget mesuré sur 64 Kio couvre aussi plusieurs milliers d'appels
+sensibles. Ce budget ne caractérise pas le coût de la fusion des autres
+règles sur des entrées arbitraires.
 
 **Correctif E-03 (audit)** : les guillemets autour de la clé sont optionnels
 (`{"password": "…"}`, `'api_key': '…'`, dict Python), les valeurs quotées

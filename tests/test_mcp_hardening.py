@@ -312,6 +312,17 @@ class MaskingPerformanceTests(unittest.TestCase):
         self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s")
         self.assertEqual(result, (line, 0))
 
+    def test_repeated_sensitive_define_calls_on_a_64k_line_are_masked_in_time(self) -> None:
+        call = "define(DB_PASSWORD, exemple);"
+        repeats = 65_536 // len(call)
+        line = (call * repeats).ljust(65_536)
+        started = time.process_time()
+        masked, count = masking.mask_text(line)
+        elapsed = time.process_time() - started
+        self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s CPU")
+        self.assertEqual(count, repeats)
+        self.assertNotIn("exemple", masked)
+
     def test_huge_minified_line_completes_in_time(self) -> None:
         """Anti-ReDoS : 120 Ko d'une traite, temps borné, inchangé."""
         line = "a" * 120_000
