@@ -9,6 +9,6 @@
     "node": "18 || 20 || >=22"
   },
   "dependencies": {
-    "minimatch-v11": "npm:minimatch@11.0.3"
+    "minimatch-v11": "npm:minimatch@11.0.19"
   }
 }

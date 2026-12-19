@@ -236,7 +236,7 @@ def test_lock_filelock_couvre_python_310_et_311_plus() -> None:
     assert all("python_version" in line for line in filelock_lines), filelock_lines
     for requirement in (
         'filelock==4.1.0 ; python_version < "3.11"',
-        'filelock==4.2.4 ; python_version >= "3.11"',
+        'filelock==4.7.0 ; python_version >= "3.11"',
     ):
         assert re.search(
             rf"^{re.escape(requirement)} \\\n(?:    --hash=sha256:[0-9a-f]{{64}} \\\n)+",
@@ -248,7 +248,7 @@ def test_lock_filelock_couvre_python_310_et_311_plus() -> None:
     # seule façon de reproduire ce lock depuis un pip-compile sous 3.10.
     script = (REPO / "scripts" / "regen_lock.py").read_text(encoding="utf-8")
     assert 'filelock==4.1.0 ; python_version < "3.11"' in script
-    assert 'filelock==4.2.4 ; python_version >= "3.11"' in script
+    assert 'filelock==4.7.0 ; python_version >= "3.11"' in script
 
 
 def test_gardes_abus_du_declencheur() -> None:

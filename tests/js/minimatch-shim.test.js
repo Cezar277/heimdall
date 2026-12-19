@@ -35,7 +35,7 @@ test('le lockfile ne contient plus aucune version vulnérable de minimatch', () 
 
   const patched = packages['node_modules/minimatch-v11'];
   assert.equal(patched.name, 'minimatch');
-  assert.equal(patched.version, '11.0.3');
+  assert.equal(patched.version, '11.0.19');
 
   // spectral-core@1.24.0 déclare encore minimatch@^3.1.4 dans ses métadonnées ;
   // c'est l'override `$minimatch` qui garantit qu'aucune version 3.x n'est
@@ -85,7 +85,7 @@ test('npm ls ne remonte aucune version 3.x de minimatch', () => {
   assert.ok(shim, 'le shim minimatch local doit être présent');
 
   const patched = found.find((dep) => dep.name === 'minimatch-v11');
-  assert.equal(patched?.version, '11.0.3');
+  assert.equal(patched?.version, '11.0.19');
 
   for (const dep of found) {
     if (dep.name === 'minimatch' && dep.version) {
@@ -123,23 +123,42 @@ test('les helpers filter/match/braceExpand appliquent la borne par défaut', () 
   assert.deepEqual(minimatch.match(['a', 'z'], simple), ['a']);
 });
 
+function assertOptimizationBounded(build, max) {
+  try {
+    const instance = build();
+    assert.ok(instance.set.length <= max, `globParts=${instance.set.length}`);
+  } catch (err) {
+    assert.ok(err instanceof RangeError, `erreur inattendue : ${err}`);
+    assert.match(err.message, /too many patterns/);
+  }
+}
+
 test('le préprocessing optimizationLevel 2 reste borné par défaut', () => {
   const pattern = '**/../a/b/'.repeat(200) + 'x';
 
-  const bounded = new minimatch.Minimatch(pattern, { optimizationLevel: 2 });
-  assert.equal(bounded.set.length, 1000);
-
-  const overridden = new minimatch.Minimatch(pattern, {
-    optimizationLevel: 2,
-    braceExpandMax: 50,
-  });
-  assert.equal(overridden.set.length, 50);
-
-  const combined = new minimatch.Minimatch(
-    '{a,b}'.repeat(20) + '/**/../a/b/x',
-    { optimizationLevel: 2 },
+  // minimatch >= 11.0.19 lève une RangeError fail-closed au lieu de tronquer.
+  assertOptimizationBounded(
+    () => new minimatch.Minimatch(pattern, { optimizationLevel: 2 }),
+    1000,
   );
-  assert.ok(combined.set.length <= 1000, `globParts=${combined.set.length}`);
+
+  assertOptimizationBounded(
+    () =>
+      new minimatch.Minimatch(pattern, {
+        optimizationLevel: 2,
+        braceExpandMax: 50,
+      }),
+    50,
+  );
+
+  assertOptimizationBounded(
+    () =>
+      new minimatch.Minimatch(
+        '{a,b}'.repeat(20) + '/**/../a/b/x',
+        { optimizationLevel: 2 },
+      ),
+    1000,
+  );
 });
 
 test('le shim n\'expose que des helpers bornés (allowlist explicite)', () => {
@@ -191,8 +210,8 @@ test('defaults() borne aussi ses sous-helpers', () => {
   assert.equal(typeof bounded, 'function');
   assert.equal(bounded('a', '{a,b}'), true);
   assert.ok(bounded.braceExpand(braces).length <= 1000);
-  assert.equal(
-    new bounded.Minimatch(pattern, { optimizationLevel: 2 }).set.length,
+  assertOptimizationBounded(
+    () => new bounded.Minimatch(pattern, { optimizationLevel: 2 }),
     1000,
   );
   assert.equal(typeof bounded.filter('*.yaml'), 'function');
@@ -200,8 +219,9 @@ test('defaults() borne aussi ses sous-helpers', () => {
   // defaults() imbriqué : la borne doit survivre à chaque étage.
   const nested = bounded.defaults({});
   assert.ok(nested.braceExpand(braces).length <= 1000);
-  assert.ok(
-    new nested.Minimatch(pattern, { optimizationLevel: 2 }).set.length <= 1000,
+  assertOptimizationBounded(
+    () => new nested.Minimatch(pattern, { optimizationLevel: 2 }),
+    1000,
   );
 });
 
@@ -213,11 +233,12 @@ test('braceExpandMax: undefined explicite ne désactive pas la borne', () => {
   assert.ok(
     minimatch.braceExpand(braces, { braceExpandMax: null }).length <= 1000,
   );
-  assert.equal(
-    new minimatch.Minimatch(pattern, {
-      optimizationLevel: 2,
-      braceExpandMax: undefined,
-    }).set.length,
+  assertOptimizationBounded(
+    () =>
+      new minimatch.Minimatch(pattern, {
+        optimizationLevel: 2,
+        braceExpandMax: undefined,
+      }),
     1000,
   );
   // Un appelant peut toujours relever explicitement la borne.
@@ -234,7 +255,7 @@ test('le contenu du shim vendor/ est figé (dépendance `file:` sans hash)', () 
     'vendor/minimatch-cjs/index.js':
       'cee833bcc6c2b44f02fe1c42cd5c4c037988dd60d11676aee3a5cfb88e674c08',
     'vendor/minimatch-cjs/package.json':
-      '855f40fe431ea1b95db09c4fafce2b4619ddcc317646ab566891249fdcc4c185',
+      '406ba4ccbaf9cd8ff6c8f10e6947d20b772384d115c40926eb38e47c7500e55b',
   };
 
   for (const [relative, digest] of Object.entries(expected)) {
