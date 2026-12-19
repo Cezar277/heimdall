@@ -367,6 +367,35 @@ class AuditE03MaskingProofTests(unittest.TestCase):
                 self.assertNotIn(first, masked)
                 self.assertNotIn(last, masked)
 
+    def test_define_masks_neutral_bare_expressions_conservatively(self) -> None:
+        for key, expression in (
+            ("CONFIG", "foo(y) . define(B, x)"),
+            ("SITE_NAME", "foo(true) . 'exemple'"),
+        ):
+            with self.subTest(key=key):
+                line = f"define({key}, {expression});"
+                masked, redactions = masking.mask_text(line)
+                self.assertEqual(redactions, 1)
+                self.assertEqual(
+                    masked, f"define({key}, <REDACTED:generic_secret:len={len(expression)}>);"
+                )
+                self.assertEqual(masking.mask_lines([line]), [masked])
+
+    def test_define_masks_multiline_bare_concatenation(self) -> None:
+        prefix = "define('API_KEY', "
+        expression = "foo(true) . define('SITE_NAME', 'x', true) .\n    'exemple'"
+        suffix = "); define(a, b);"
+        line = prefix + expression + suffix
+        masked, redactions = masking.mask_text(line)
+        self.assertEqual(redactions, 1)
+        self.assertRegex(
+            masked.removeprefix(prefix).removesuffix(suffix),
+            rf"\A<REDACTED:[^:]+:len={len(expression)}>\Z",
+        )
+        self.assertEqual(
+            masking.mask_lines(line.split("\n")), [masked.removesuffix(suffix), suffix]
+        )
+
     def test_define_multiline_continuation_scope(self) -> None:
         for continuation in (
             "+ 'annotation'",

@@ -194,6 +194,9 @@ valeurs nues et la suite des valeurs quotées. Il tient compte des
 commentaires, chaînes et délimiteurs imbriqués jusqu'à la parenthèse
 fermante de l'appel externe. Pour une valeur sensible, le masquage couvre
 les fragments concaténés et les arguments supplémentaires inattendus.
+Sous une clé neutre, l'heuristique évalue la longueur et l'entropie
+de l'expression entière, ponctuation comprise. Une concaténation bénigne
+peut donc être masquée et rendre une partie du contexte PHP illisible.
 Le troisième argument booléen après un littéral quoté reste lisible
 lorsque le premier littéral suffit à déclencher le masquage. Chaque
 préfixe `define` reste candidat, y compris à l'intérieur
