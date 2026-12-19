@@ -123,23 +123,42 @@ test('les helpers filter/match/braceExpand appliquent la borne par défaut', () 
   assert.deepEqual(minimatch.match(['a', 'z'], simple), ['a']);
 });
 
+function assertOptimizationBounded(build, max) {
+  try {
+    const instance = build();
+    assert.ok(instance.set.length <= max, `globParts=${instance.set.length}`);
+  } catch (err) {
+    assert.ok(err instanceof RangeError, `erreur inattendue : ${err}`);
+    assert.match(err.message, /too many patterns/);
+  }
+}
+
 test('le préprocessing optimizationLevel 2 reste borné par défaut', () => {
   const pattern = '**/../a/b/'.repeat(200) + 'x';
 
-  const bounded = new minimatch.Minimatch(pattern, { optimizationLevel: 2 });
-  assert.equal(bounded.set.length, 1000);
-
-  const overridden = new minimatch.Minimatch(pattern, {
-    optimizationLevel: 2,
-    braceExpandMax: 50,
-  });
-  assert.equal(overridden.set.length, 50);
-
-  const combined = new minimatch.Minimatch(
-    '{a,b}'.repeat(20) + '/**/../a/b/x',
-    { optimizationLevel: 2 },
+  // minimatch >= 11.0.19 lève une RangeError fail-closed au lieu de tronquer.
+  assertOptimizationBounded(
+    () => new minimatch.Minimatch(pattern, { optimizationLevel: 2 }),
+    1000,
   );
-  assert.ok(combined.set.length <= 1000, `globParts=${combined.set.length}`);
+
+  assertOptimizationBounded(
+    () =>
+      new minimatch.Minimatch(pattern, {
+        optimizationLevel: 2,
+        braceExpandMax: 50,
+      }),
+    50,
+  );
+
+  assertOptimizationBounded(
+    () =>
+      new minimatch.Minimatch(
+        '{a,b}'.repeat(20) + '/**/../a/b/x',
+        { optimizationLevel: 2 },
+      ),
+    1000,
+  );
 });
 
 test('le shim n\'expose que des helpers bornés (allowlist explicite)', () => {
@@ -191,8 +210,8 @@ test('defaults() borne aussi ses sous-helpers', () => {
   assert.equal(typeof bounded, 'function');
   assert.equal(bounded('a', '{a,b}'), true);
   assert.ok(bounded.braceExpand(braces).length <= 1000);
-  assert.equal(
-    new bounded.Minimatch(pattern, { optimizationLevel: 2 }).set.length,
+  assertOptimizationBounded(
+    () => new bounded.Minimatch(pattern, { optimizationLevel: 2 }),
     1000,
   );
   assert.equal(typeof bounded.filter('*.yaml'), 'function');
@@ -200,8 +219,9 @@ test('defaults() borne aussi ses sous-helpers', () => {
   // defaults() imbriqué : la borne doit survivre à chaque étage.
   const nested = bounded.defaults({});
   assert.ok(nested.braceExpand(braces).length <= 1000);
-  assert.ok(
-    new nested.Minimatch(pattern, { optimizationLevel: 2 }).set.length <= 1000,
+  assertOptimizationBounded(
+    () => new nested.Minimatch(pattern, { optimizationLevel: 2 }),
+    1000,
   );
 });
 
@@ -213,11 +233,12 @@ test('braceExpandMax: undefined explicite ne désactive pas la borne', () => {
   assert.ok(
     minimatch.braceExpand(braces, { braceExpandMax: null }).length <= 1000,
   );
-  assert.equal(
-    new minimatch.Minimatch(pattern, {
-      optimizationLevel: 2,
-      braceExpandMax: undefined,
-    }).set.length,
+  assertOptimizationBounded(
+    () =>
+      new minimatch.Minimatch(pattern, {
+        optimizationLevel: 2,
+        braceExpandMax: undefined,
+      }),
     1000,
   );
   // Un appelant peut toujours relever explicitement la borne.
