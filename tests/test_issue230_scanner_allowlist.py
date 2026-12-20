@@ -17,12 +17,14 @@ from heimdall.cli.fix import run_fix
 from heimdall.cli.main import app
 from heimdall.cli.review import Choice, ReviewOutcome, ReviewReport
 from heimdall.scanner.allowlist import (
+    Allowlist,
     AllowlistRule,
     _compile_safe_regex,
     _count_literal_chars,
     _escaped_literal,
     _split_alternatives,
 )
+from heimdall.scanner.entropy import shannon_entropy
 from heimdall.scanner.entropy_detection import EntropyConfig, find_line_matches
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.hashing import SnippetHasher
@@ -54,6 +56,10 @@ def _positives() -> list[tuple[str, str]]:
         ),
         ("Authorization: Bearer " + fake_token("", 18), "authorization"),
         ('PASSWORD="changeme"', "credential"),
+        (f'DB_PASS="{FAKE_PASSWORD}"', "credential"),
+        ('passphrase: "sample-phrase-for-tests-only-7"', "credential"),
+        (f'PRIVATE_KEY="{fake_token("", 15)}"', "credential"),
+        (f'credentials="{fake_token("", 15)}"', "credential"),
     ]
     values += [
         (f"opaque {_short_token(index, length)}", "high_entropy_base64")
@@ -66,6 +72,15 @@ def _positives() -> list[tuple[str, str]]:
 NEGATIVES = (
     'author = "fake-author"',
     'tokenizer = "wordpiece"',
+    'bypass = "enabled_mode"',
+    'compass = "north_direction"',
+    'passage = "open_mode"',
+    'passwordless = "always_enabled"',
+    'public_key = "ssh-ed25519 EXAMPLE"',
+    'primary_key = "user_id"',
+    'cache_key = "users:list"',
+    'credentials_path = "/etc/app/creds.json"',
+    'credentials = "/etc/app/creds.json"',
     "password: str",
     "password = None",
     "token = False",
@@ -102,6 +117,32 @@ def test_contextual_and_service_signatures_emit_no_raw_value(line: str, kind: st
     assert any(finding.type == kind for finding in findings)
     assert all(len(finding.snippet_hash) == 64 for finding in findings)
     assert FAKE_PASSWORD not in json.dumps([finding.as_dict() for finding in findings])
+
+
+def test_v02_allowlist_evaluates_the_complete_contextual_literal() -> None:
+    hasher = SnippetHasher(key=b"T" * 32)
+    allowlist = Allowlist(
+        [
+            AllowlistRule(
+                name="synthetic-context",
+                description="Valeur synthétique de ce fichier de test",
+                exact_keywords=(FAKE_PASSWORD,),
+                paths=("fixtures/config.txt",),
+                secret_types=("credential",),
+            )
+        ]
+    )
+    engine = SignatureEngine(hasher, allowlist=allowlist)
+    line = f'DB_PASS="{FAKE_PASSWORD}"'
+    assert not engine.analyser(FileTarget("fixtures/config.txt", line))
+    assert [trace.rule for trace in engine.traces] == ["synthetic-context"]
+
+    findings = engine.analyser(FileTarget("production/config.txt", line))
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.type == "credential"
+    assert finding.entropy == round(shannon_entropy(FAKE_PASSWORD.encode()), 4)
+    assert FAKE_PASSWORD not in json.dumps(finding.as_dict())
 
 
 def test_short_token_adjustment_can_be_disabled_or_tightened() -> None:
@@ -357,7 +398,8 @@ def test_short_tokens_without_three_classes_are_documented_residuals(value: str)
 
 
 def test_fix_applies_once_for_two_views_after_allowlist_filtering(
-    repo: GitRepo, monkeypatch: pytest.MonkeyPatch,
+    repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     value = "glpat-" + "A" * 32
     repo.write("config.py", f'DB_PASSWORD="{value}"\n')
@@ -388,7 +430,8 @@ def test_git_status_discovers_root_from_nested_directory_with_spaces(repo: GitRe
 
 
 def test_git_discovery_refuses_symlinked_metadata_before_execution(
-    repo: GitRepo, monkeypatch: pytest.MonkeyPatch,
+    repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     metadata = repo.root / ".git"
     saved = repo.root.parent / "saved-metadata"
