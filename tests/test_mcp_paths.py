@@ -19,6 +19,34 @@ from typing import Any
 from support import mcp_contract
 
 from heimdall.mcp.paths import PathEscape, confine, is_rel_path
+from heimdall.mcp.server import is_forbidden_path
+
+
+class ForbiddenCredentialPathTests(unittest.TestCase):
+    def test_v15_credential_paths_and_backups_are_forbidden(self) -> None:
+        for path in (
+            ".git-credentials",
+            "id_ecdsa",
+            "id_dsa",
+            "terraform.tfstate",
+            "terraform.tfstate.backup",
+            "infra/terraform.tfstate",
+            "infra/PROD.TFSTATE.OLD",
+            ".htpasswd",
+            ".vault-token",
+            "service-account.json",
+            ".dockercfg",
+            "config/SERVICE-ACCOUNT.BAK.JSON",
+            "config/.GIT-CREDENTIALS~",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(is_forbidden_path(path))
+
+    def test_public_keys_and_unrelated_paths_remain_allowed(self) -> None:
+        for path in ("README.md", "id_ecdsa.pub", "id_dsa.pub", "service-account-helper.py"):
+            with self.subTest(path=path):
+                self.assertFalse(is_forbidden_path(path))
+
 
 # Cas qui DOIVENT être refusés. Chaque entrée est une astuce distincte,
 # pas une variante cosmétique de la précédente.

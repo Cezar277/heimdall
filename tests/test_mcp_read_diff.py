@@ -87,6 +87,38 @@ class GitRepoTestCase(unittest.TestCase):
 
 
 class ReadDiffToolTests(GitRepoTestCase):
+    def test_forbidden_tracked_files_are_listed_without_content(self) -> None:
+        paths = (".env", "id_rsa", "nested/example.pem", ".git-credentials", "infra/prod.tfstate")
+        baseline = "première version de la fixture\n"
+        for path in paths:
+            self.write(path, baseline)
+        _git(self.repo, "add", "-f", "--", *paths)
+        _git(self.repo, "commit", "-qm", "fixtures suivies")
+        line = "contenu synthétique réservé au test"
+        for path in paths:
+            self.write(path, baseline + line + "\n")
+        self.write("README.md", "# exemple\nligne lisible\n")
+        self.stage(*paths, "README.md")
+
+        payload = self.call_read_diff()
+        self.assertEqual(mcp_contract.errors("ReadDiffResult", payload), [])
+        self.assertFalse(payload["truncated"])
+        files = {entry["file"]: entry for entry in payload["files"]}
+        self.assertEqual(set(files), {*paths, "README.md"})
+        for path in paths:
+            self.assertEqual(
+                files[path],
+                {
+                    "file": path,
+                    "binary": False,
+                    "redactions": 0,
+                    "added_lines": [],
+                    "omitted": "FORBIDDEN_PATH",
+                },
+            )
+        self.assertNotIn(line, json.dumps(payload, ensure_ascii=False))
+        self.assertEqual(files["README.md"]["added_lines"], [{"line": 2, "text": "ligne lisible"}])
+
     def test_added_lines_are_listed_with_line_numbers(self) -> None:
         """Fait quand (#74) : le diff indexé est lu sur un repo d'exemple."""
         self.write(

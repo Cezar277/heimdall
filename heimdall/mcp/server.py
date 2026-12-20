@@ -70,11 +70,14 @@ MAX_SANITIZE_LINES: Final[int] = 400
 MAX_FILE_BYTES: Final[int] = 1024 * 1024
 MAX_CONTENT_CHARS: Final[int] = 100_000
 
-# Fichiers de credentials refusés par `sanitize_file` (audit F-09), en plus de
+# Fichiers de credentials exclus de `sanitize_file` et de `read_diff`, en plus de
 # `.git/` et `.env*` : un faux positif de lecture coûte un fichier de contexte,
 # une lecture de `.netrc`/clé privée coûte un secret envoyé au LLM.
 _FORBIDDEN_FILENAMES: Final[frozenset[str]] = frozenset(
     {
+        ".dockercfg",
+        ".git-credentials",
+        ".htpasswd",
         ".netrc",
         "netrc",
         "_netrc",
@@ -83,9 +86,13 @@ _FORBIDDEN_FILENAMES: Final[frozenset[str]] = frozenset(
         ".npmrc",
         "npmrc",
         ".pypirc",
+        ".vault-token",
         "pypirc",
         "credentials",
         "credential",
+        "id_dsa",
+        "id_ecdsa",
+        "service-account.json",
     }
 )
 
@@ -146,8 +153,8 @@ _CREDENTIALS_VARIANTS: Final[tuple[str, ...]] = tuple(
     )
 )
 
-# Clés privées et trousseaux : le suffixe suffit, quelle que soit la casse.
-_FORBIDDEN_SUFFIXES: Final[tuple[str, ...]] = (".pem", ".key")
+# Clés privées et états Terraform, y compris les sauvegardes normalisées.
+_FORBIDDEN_SUFFIXES: Final[tuple[str, ...]] = (".pem", ".key", ".tfstate")
 
 # Préfixes de clés SSH : `id_rsa.pub` est public, mais le sur-blocage est
 # bénin et une clé privée sans suffixe ne doit pas passer par variante.
@@ -423,7 +430,7 @@ def _tools(root: Path) -> dict[str, Callable[..., str]]:
 
     @tool_handler
     def read_diff(max_bytes: int = DEFAULT_MAX_BYTES) -> str:
-        """Lignes ajoutées du diff indexé, valeurs masquées (contrat 4.1).
+        """Lignes ajoutées du diff indexé, avec omission des fichiers interdits.
 
         Aucun paramètre de chemin ni de racine : le LLM voit ce qui va être
         commité, il ne choisit pas le périmètre. La commande git est figée,
@@ -633,7 +640,10 @@ def _read_extract(absolute: Path, start_line: int, max_lines: int) -> tuple[list
             raise errors.ToolFailure("BINARY_FILE")
     finally:
         os.close(handle)
-    lines = _split_lines(data.decode("utf-8", errors="replace"))
+    text = data.decode("utf-8", errors="replace")
+    if masking.has_private_pem_header(text):
+        raise errors.ToolFailure("FORBIDDEN_PATH")
+    lines = _split_lines(text)
     total_lines = len(lines)
     if start_line > total_lines:
         return [], total_lines, False
@@ -683,6 +693,18 @@ def _masked_files(entries: list[gitdiff.DiffEntry]) -> tuple[list[dict[str, obje
     files: list[dict[str, object]] = []
     truncated = False
     for entry in entries:
+        truncated = truncated or entry.line_overflow
+        if is_forbidden_path(entry.path):
+            files.append(
+                {
+                    "file": entry.path,
+                    "binary": entry.binary,
+                    "redactions": 0,
+                    "added_lines": [],
+                    "omitted": "FORBIDDEN_PATH",
+                }
+            )
+            continue
         added: list[dict[str, object]] = []
         finals: list[str] = []
         masked_lines = masking.mask_lines([raw_text for _, raw_text in entry.lines])
@@ -691,8 +713,6 @@ def _masked_files(entries: list[gitdiff.DiffEntry]) -> tuple[list[dict[str, obje
             truncated = truncated or cut
             added.append({"line": number, "text": masked})
             finals.append(masked)
-        if entry.line_overflow:
-            truncated = True
         redactions = sum(line.count(masking.REDACTION_MARKER) for line in finals)
         files.append(
             {

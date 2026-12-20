@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from support import mcp_contract
-from support.fake_secrets import FAKE_GITHUB_TOKEN
+from support.fake_secrets import FAKE_GITHUB_TOKEN, fake_pem_body
 from support.mcp_client import call_tool, tool_payload
 
 from heimdall.mcp.paths import confine
@@ -286,6 +286,14 @@ class SanitizeFileToolTests(FileRepoTestCase):
             "pgpass",
             "id_rsa",
             "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            ".git-credentials",
+            ".htpasswd",
+            ".vault-token",
+            ".dockercfg",
+            "service-account.json",
+            "infra/terraform.tfstate.backup",
             "server.pem",
             "private.key",
             ".npmrc",
@@ -314,6 +322,25 @@ class SanitizeFileToolTests(FileRepoTestCase):
                 self.write(path, "mot-de-passe-factice\n")
                 payload = self.read({"path": path})
                 self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
+
+    def test_private_key_header_outside_the_window_is_forbidden(self) -> None:
+        body = fake_pem_body(lines=1)
+        for label in ("PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "OPENSSH PRIVATE KEY"):
+            with self.subTest(label=label):
+                self.write("config.txt", f"exemple\n-----BEGIN {label}-----\n{body}\n")
+                for start_line in (1, 3, 10):
+                    with self.subTest(start_line=start_line):
+                        payload = self.read(
+                            {"path": "config.txt", "start_line": start_line, "max_lines": 1}
+                        )
+                        self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
+                        self.assertEqual(mcp_contract.errors("SanitizeFileResult", payload), [])
+                        self.assertNotIn(body, str(payload))
+
+    def test_public_certificate_header_is_allowed_under_an_allowed_path(self) -> None:
+        certificate = "-----BEGIN CERTIFICATE-----\nexemple\n-----END CERTIFICATE-----"
+        self.write("config.txt", certificate + "\n")
+        self.assertEqual(self.read({"path": "config.txt"})["content"], certificate)
 
     def test_envelope_lookalike_is_overblocked(self) -> None:
         """`.envelope.py` n'est pas un `.env*` légitime à lire : le contrat

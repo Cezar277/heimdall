@@ -863,6 +863,19 @@ def _pem_body_spans(
     return spans
 
 
+def _is_private_pem_label(label: str) -> bool:
+    normalized = " ".join(label.split())
+    return f" {normalized}".endswith((" PRIVATE KEY", " PRIVATE KEY BLOCK"))
+
+
+def has_private_pem_header(text: str) -> bool:
+    """Reconnaît une ouverture de bloc de clé privée, même sans pied."""
+    return any(
+        marker.group("kind") == "BEGIN" and _is_private_pem_label(marker.group("label"))
+        for marker in _PEM_BOUNDARY.finditer(text)
+    )
+
+
 def _pem_spans(text: str) -> list[_Match]:
     """Masque les lignes de clé privée, même si une balise manque."""
     if "-----" not in text:
@@ -883,8 +896,7 @@ def _pem_spans(text: str) -> list[_Match]:
         previous_marker_end = boundary.end()
         if opened and line_start >= start and metadata_line:
             continue
-        label = " ".join(boundary.group("label").split())
-        private = f" {label}".endswith((" PRIVATE KEY", " PRIVATE KEY BLOCK"))
+        private = _is_private_pem_label(boundary.group("label"))
         ends_key = private and boundary.group("kind") == "END"
         if opened or ends_key:
             spans.extend(

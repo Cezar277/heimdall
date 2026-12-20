@@ -135,7 +135,7 @@
       }
     },
     "ReadDiffError": {
-      "description": "Echecs possibles de read_diff, et eux seuls. Pas de chemin en entree, pas de candidat: PATH_ESCAPE, NOT_FOUND, FORBIDDEN_PATH, BINARY_FILE, UNKNOWN_CANDIDATE et STALE_CANDIDATE sont impossibles ici et leur renvoi est une erreur du serveur.",
+      "description": "Echecs possibles de read_diff, et eux seuls. Pas de chemin en entree ni de candidat. FORBIDDEN_PATH signale uniquement une omission dans un DiffFile, jamais un echec global.",
       "type": "object",
       "additionalProperties": false,
       "required": ["code", "message"],
@@ -230,19 +230,27 @@
           "description": "true si git a classe le fichier en binaire. Les octets ne sont alors jamais convertis en texte.",
           "type": "boolean"
         },
+        "omitted": {
+          "description": "Le chemin est interdit. Seules les metadonnees du fichier sont renvoyees.",
+          "const": "FORBIDDEN_PATH"
+        },
         "redactions": {
           "description": "Nombre de valeurs masquees dans les lignes ajoutees de ce fichier. Compte par le programme pendant le masquage, avant serialisation.",
           "type": "integer",
           "minimum": 0
         },
         "added_lines": {
-          "description": "Lignes ajoutees, videes si binary vaut true.",
+          "description": "Lignes ajoutees, vides si binary vaut true ou si omitted est present.",
           "type": "array",
           "maxItems": 5000,
           "items": {"$ref": "#/$defs/AddedLine"}
         }
       },
       "allOf": [
+        {
+          "if": {"required": ["omitted"]},
+          "then": {"properties": {"redactions": {"const": 0}, "added_lines": {"maxItems": 0}}}
+        },
         {
           "if": {"properties": {"binary": {"const": true}}, "required": ["binary"]},
           "then": {"properties": {"added_lines": {"maxItems": 0}}}

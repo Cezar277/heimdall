@@ -10,6 +10,7 @@ import random
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
 from support import mcp_contract
 from support.fake_secrets import fake_pem_body, fake_token
@@ -226,6 +227,23 @@ class CaseInsensitiveForbiddenTests(unittest.TestCase):
         for path in (".gitignore", ".github/workflows/ci.yml", "git/notes.txt"):
             with self.subTest(path=path):
                 self.assertIn("content", self.read(path))
+
+
+def test_forbidden_diff_content_never_reaches_masking() -> None:
+    entry = gitdiff.DiffEntry(".git-credentials", False, ((1, "illustration interne"),))
+    with mock.patch.object(masking, "mask_lines") as mask_lines:
+        files, truncated = server._masked_files([entry])
+    mask_lines.assert_not_called()
+    assert not truncated
+    assert files == [
+        {
+            "file": ".git-credentials",
+            "binary": False,
+            "redactions": 0,
+            "added_lines": [],
+            "omitted": "FORBIDDEN_PATH",
+        }
+    ]
 
 
 class DiffParserFuzzTests(unittest.TestCase):
