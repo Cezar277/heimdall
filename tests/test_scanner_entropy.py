@@ -34,7 +34,7 @@ def synthetic_value(alphabet: str) -> str:
 @pytest.mark.parametrize("alphabet", ["hex", "base64"])
 def test_unknown_value_reaches_both_scanner_paths(tmp_path: Path, alphabet: str) -> None:
     value = synthetic_value(alphabet)
-    text = f'credential = "{value}"\n'
+    text = f'example_value = "{value}"\n'
     hasher = SnippetHasher(key=b"T" * 32)
     target = FileTarget("config.py", text)
     (tmp_path / target.path).write_text(text)
@@ -166,7 +166,7 @@ def test_labels_cannot_hide_unknown_candidates(tmp_path: Path, wrapper: str, alp
 
 def test_hex_fragment_offsets_and_hashes_do_not_include_non_hex_affixes(tmp_path: Path) -> None:
     value = synthetic_value("hex")
-    text = f'credential = "prefix-{value}-suffix"'
+    text = f'example_value = "prefix-{value}-suffix"'
     matches = tuple(find_entropy_matches(text))
     assert len(matches) == 1
     match = matches[0]
@@ -397,7 +397,7 @@ def test_short_inline_hex_fragments_are_a_documented_known_limit(
     value = synthetic_value("hex")
     fragmented = separator.join(value[index : index + 8] for index in range(0, len(value), 8))
     assert "".join(fragmented.split(separator)) == value
-    text = f'credential = "{fragmented}"'
+    text = f'example_value = "{fragmented}"'
     assert not tuple(find_entropy_matches(text))
     (tmp_path / "config.py").write_text(text)
     hasher = SnippetHasher(key=b"T" * 32)

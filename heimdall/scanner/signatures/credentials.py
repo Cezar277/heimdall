@@ -7,11 +7,30 @@ from heimdall.scanner.entropy import shannon_entropy
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.signatures.model import Rule, RuleMatch, make_rule
 
+_KEY_MATERIAL = r"(?:private|signing|encryption|master|access)[_-]?key"
+_PHRASE_NAME_COMPONENT = r"pass(?:phrase)?"
+_COMPONENT_PREFIX = r"(?:[A-Za-z0-9_.-]{0,48}[_.-])?"
 _NAME = (
-    r"(?i)(?<![A-Za-z0-9_])[\"']?(?P<key>[A-Za-z0-9_.-]{0,48}"
-    r"(?:password|passwd|pwd|secret|token(?!izer\b)|api[_-]?key|auth(?!or(?:s|ity|ities)?\b))"
-    r"[A-Za-z0-9_.-]{0,48})[\"']?[ \t]{0,32}[:=][ \t]{0,32}"
+    r"[A-Za-z0-9_.-]{0,48}"
+    r"(?:password(?!less)|passwd|pwd|secret|token(?!izer)|api[_-]?key"
+    r"|auth(?!or(?:s|ity|ities)?(?![A-Za-z0-9])))"
+    r"[A-Za-z0-9_.-]{0,48}"
+    rf"|{_COMPONENT_PREFIX}(?:{_PHRASE_NAME_COMPONENT}|{_KEY_MATERIAL})"
 )
+_FILE_KEY: Final[re.Pattern[str]] = re.compile(
+    rf"(?:^|[_.-])(?:{_PHRASE_NAME_COMPONENT}|{_KEY_MATERIAL}|credentials?)\Z", re.IGNORECASE
+)
+_PATH_COMPONENT = r"[A-Za-z0-9_.-][A-Za-z0-9_. -]*"
+_FILE_REFERENCE: Final[re.Pattern[str]] = re.compile(
+    r"(?:(?:\.\.?|~|\.config|\.ssh)[\\/]|[A-Za-z]:[\\/]"
+    r"|/(?:app|etc|home|mnt|opt|root|run|secrets|srv|tmp|usr|var|workspace)/)"
+    rf"(?:{_PATH_COMPONENT}[\\/])*{_PATH_COMPONENT}/?"
+    r"|\.env(?:\.[A-Za-z0-9_-]+)?"
+    rf"|/?(?:{_PATH_COMPONENT}[\\/])*{_PATH_COMPONENT}"
+    r"\.(?:env|ini|json|key|pem|pfx|toml|txt|ya?ml)",
+    re.IGNORECASE,
+)
+_FUNCTION_REFERENCE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
 _NON_VALUES: Final[frozenset[str]] = frozenset(
     {
         "none",
@@ -42,6 +61,7 @@ def _literal_value(value: str, *, quoted: bool) -> bool:
     ):
         return False
     try:
+        # La valeur capturée est le littéral entier, ponctuation comprise.
         encoded = value.encode("utf-8")
     except UnicodeEncodeError:
         raise ScanError("ligne d'analyse non conforme au contrat") from None
@@ -54,18 +74,29 @@ class LiteralRule(Rule):
     __slots__ = ()
 
     def matches(self, line: str) -> tuple[RuleMatch, ...]:
-        return tuple(
-            match
-            for match in super().matches(line)
-            if _literal_value(match.group("value"), quoted=not self.id.endswith("_unquoted"))
-        )
+        quoted = not self.id.endswith("_unquoted")
+        matches: list[RuleMatch] = []
+        for match in super().matches(line):
+            value = match.group("value")
+            if _FILE_KEY.search(match.group("key")) and (
+                _FILE_REFERENCE.fullmatch(value)
+                or (not quoted and _FUNCTION_REFERENCE.match(value))
+            ):
+                continue
+            if _literal_value(value, quoted=quoted):
+                matches.append(match)
+        return tuple(matches)
 
 
 def _assignment(quote: str, name: str) -> Rule:
     # Classes bornées, séparées par style de citation : aucun backreference
     # ni quantificateur imbriqué, et la ponctuation fait partie de la valeur.
     value = r"[^\s\"'`,;)}\]]{4,256}" if not quote else "[^" + quote + r"\r\n]{4,256}"
-    pattern = _NAME + re.escape(quote) + r"(?P<value>" + value + ")" + re.escape(quote)
+    names = _NAME + (rf"|{_COMPONENT_PREFIX}credentials?" if quote else "")
+    assignment = (
+        rf"""(?i)(?<![A-Za-z0-9_])["']?(?P<key>{names})["']?[ \t]{{0,32}}[:=][ \t]{{0,32}}"""
+    )
+    pattern = assignment + re.escape(quote) + r"(?P<value>" + value + ")" + re.escape(quote)
     if not quote:
         pattern += r"(?=$|[\s,;)}\]])"
     finding_type = "credential"

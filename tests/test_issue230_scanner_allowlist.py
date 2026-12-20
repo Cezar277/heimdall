@@ -17,12 +17,14 @@ from heimdall.cli.fix import run_fix
 from heimdall.cli.main import app
 from heimdall.cli.review import Choice, ReviewOutcome, ReviewReport
 from heimdall.scanner.allowlist import (
+    Allowlist,
     AllowlistRule,
     _compile_safe_regex,
     _count_literal_chars,
     _escaped_literal,
     _split_alternatives,
 )
+from heimdall.scanner.entropy import shannon_entropy
 from heimdall.scanner.entropy_detection import EntropyConfig, find_line_matches
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.hashing import SnippetHasher
@@ -33,6 +35,13 @@ from heimdall.scanner.signatures.service_tokens import PREFIXES
 from heimdall.vault.atomic import _get_git_toplevel, is_git_tracked
 
 FAKE_PASSWORD = "FAKE-only!42#local"  # noqa: S105 - marqueur synthétique explicite
+_V02_LITERALS = (
+    ("DB_PASS", FAKE_PASSWORD),
+    ("passphrase", "sample-phrase-for-tests-only-7"),
+    ("PRIVATE_KEY", fake_token("", 15)),
+    ("credentials", fake_token("", 15)),
+)
+_V02_POSITIVES = [(f'{name}="{value}"', "credential") for name, value in _V02_LITERALS]
 
 
 def _short_token(index: int, length: int) -> str:
@@ -54,6 +63,7 @@ def _positives() -> list[tuple[str, str]]:
         ),
         ("Authorization: Bearer " + fake_token("", 18), "authorization"),
         ('PASSWORD="changeme"', "credential"),
+        *_V02_POSITIVES,
     ]
     values += [
         (f"opaque {_short_token(index, length)}", "high_entropy_base64")
@@ -66,6 +76,15 @@ def _positives() -> list[tuple[str, str]]:
 NEGATIVES = (
     'author = "fake-author"',
     'tokenizer = "wordpiece"',
+    'bypass = "enabled_mode"',
+    'compass = "north_direction"',
+    'passage = "open_mode"',
+    'passwordless = "always_enabled"',
+    'public_key = "ssh-ed25519 EXAMPLE"',
+    'primary_key = "user_id"',
+    'cache_key = "users:list"',
+    'credentials_path = "/etc/app/creds.json"',
+    'credentials = "/etc/app/creds.json"',
     "password: str",
     "password = None",
     "token = False",
@@ -95,13 +114,50 @@ def test_synthetic_corpus_recall_and_precision() -> None:
     assert precision >= 0.95, false_positives
 
 
-@pytest.mark.parametrize("line,kind", _positives()[:15])
+@pytest.mark.parametrize("line,kind", _positives()[:15] + _V02_POSITIVES)
 def test_contextual_and_service_signatures_emit_no_raw_value(line: str, kind: str) -> None:
     hasher = SnippetHasher(key=b"T" * 32)
     findings = SignatureEngine(hasher).analyser(FileTarget("config.txt", line))
     assert any(finding.type == kind for finding in findings)
     assert all(len(finding.snippet_hash) == 64 for finding in findings)
-    assert FAKE_PASSWORD not in json.dumps([finding.as_dict() for finding in findings])
+    serialized = json.dumps([finding.as_dict() for finding in findings])
+    raw_values = [
+        match.value for match in find_signature_matches(line) if match.secret_type == kind
+    ]
+    assert raw_values
+    assert all(value not in serialized for value in raw_values)
+
+
+@pytest.mark.parametrize(("name", "value"), _V02_LITERALS)
+def test_v02_allowlist_evaluates_the_complete_contextual_literal(name: str, value: str) -> None:
+    hasher = SnippetHasher(key=b"T" * 32)
+    allowlist = Allowlist(
+        [
+            AllowlistRule(
+                name="synthetic-context",
+                description="Valeur synthétique de ce fichier de test",
+                exact_keywords=(value,),
+                paths=("fixtures/config.txt",),
+                secret_types=("credential",),
+            )
+        ]
+    )
+    engine = SignatureEngine(hasher, allowlist=allowlist)
+    line = f'{name}="{value}"'
+    assert not engine.analyser(FileTarget("fixtures/config.txt", line))
+    assert [trace.rule for trace in engine.traces] == ["synthetic-context"]
+
+    findings = engine.analyser(FileTarget("production/config.txt", line))
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding.type == "credential"
+    assert finding.entropy == round(shannon_entropy(value.encode()), 4)
+    assert value not in json.dumps(finding.as_dict())
+
+    variant = f'{name}="{value}!suite"'
+    assert [
+        finding.type for finding in engine.analyser(FileTarget("fixtures/config.txt", variant))
+    ] == ["credential"]
 
 
 def test_short_token_adjustment_can_be_disabled_or_tightened() -> None:
@@ -357,7 +413,8 @@ def test_short_tokens_without_three_classes_are_documented_residuals(value: str)
 
 
 def test_fix_applies_once_for_two_views_after_allowlist_filtering(
-    repo: GitRepo, monkeypatch: pytest.MonkeyPatch,
+    repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     value = "glpat-" + "A" * 32
     repo.write("config.py", f'DB_PASSWORD="{value}"\n')
@@ -388,7 +445,8 @@ def test_git_status_discovers_root_from_nested_directory_with_spaces(repo: GitRe
 
 
 def test_git_discovery_refuses_symlinked_metadata_before_execution(
-    repo: GitRepo, monkeypatch: pytest.MonkeyPatch,
+    repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     metadata = repo.root / ".git"
     saved = repo.root.parent / "saved-metadata"

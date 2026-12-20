@@ -1166,7 +1166,7 @@ def test_ci_scan_rejects_hex_secret_with_affixes(
 ) -> None:
     """Le mode CI local ne doit jamais rendre propre un secret hex affixé."""
     value = hashlib.sha256(b"heimdall-t23-synthetic-only").hexdigest()
-    git_repo.write("config.py", 'credential = "' + wrapper.format(value) + '"\n')
+    git_repo.write("config.py", 'example_value = "' + wrapper.format(value) + '"\n')
     git_repo.stage("config.py")
     options = ("--staged",) if staged else ()
     resultat = _run("scan", "--ci", *options, str(git_repo.root))

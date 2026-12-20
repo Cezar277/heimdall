@@ -24,6 +24,7 @@ from typing import Final
 
 import pytest
 from jsonschema import Draft202012Validator
+from support.fake_secrets import fake_token
 
 from heimdall.scanner import (
     DiffTarget,
@@ -36,6 +37,7 @@ from heimdall.scanner import (
 )
 from heimdall.scanner import signatures as registry
 from heimdall.scanner.entropy import shannon_entropy
+from heimdall.scanner.entropy_detection import find_line_matches
 from heimdall.scanner.hashing import (
     KEY_ENV,
     KEY_FILE_ENV,
@@ -91,6 +93,104 @@ def test_registry_has_one_file_per_family_and_unique_rules() -> None:
     assert rules_for_family("pem") == (registry.RULES[-1],)
     with pytest.raises(KeyError):
         rules_for_family("inconnue")
+
+
+@pytest.mark.parametrize(
+    ("name", "quote", "value"),
+    [
+        ("DB_PASS", '"', "FAKE!sample#42"),
+        ("smtp-pass", "'", "FAKE!mail#36"),
+        ("passphrase", '"', "sample-phrase-for-tests-only-7"),
+        ("PRIVATE_KEY", '"', fake_token("", 15)),
+        ("credentials", '"', fake_token("", 15)),
+        ("CLIENT_SECRET", '"', "FAKE!sample#42"),
+        ("signing_key", "'", fake_token("", 15)),
+        ("encryption-key", '"', fake_token("", 15)),
+        ("master_key", '"', fake_token("", 15)),
+        ("access_key", '"', fake_token("", 15)),
+    ],
+)
+def test_v02_contextual_signatures_capture_the_whole_literal(
+    name: str, quote: str, value: str
+) -> None:
+    line = f"{name}: {quote}{value}{quote}"
+    matches = find_signature_matches(line)
+    assert [(match.secret_type, match.value) for match in matches] == [("credential", value)]
+
+
+def test_v02_singular_credential_accepts_both_quote_styles() -> None:
+    value = fake_token("", 15)
+    for line in (f'{{"credential": "{value}"}}', f"credential: '{value}'"):
+        assert [(match.secret_type, match.value) for match in find_signature_matches(line)] == [
+            ("credential", value)
+        ]
+
+
+@pytest.mark.parametrize("quote", ['"', "'", ""])
+@pytest.mark.parametrize(
+    ("name", "path"),
+    [
+        ("DB_PASS", "/etc/app/creds.json"),
+        ("passphrase", "./app/creds.txt"),
+        ("private_key", "/app/keys/server.pem"),
+        ("credentials", "/secrets/creds.json"),
+        ("credentials", "/root/.config/gcloud/credentials.json"),
+        ("private_key", "/mnt/keys/current"),
+        ("credentials", ".env"),
+        ("private_key", ".ssh/id_rsa"),
+        ("passphrase", "creds.ini"),
+        ("signing_key", "/custom/keys/active.pem"),
+    ],
+)
+def test_v02_contextual_signatures_ignore_file_references(name: str, path: str, quote: str) -> None:
+    assert not tuple(find_line_matches(f"{name} = {quote}{path}{quote}"))
+
+
+def test_v02_file_filter_preserves_slashes_in_literals() -> None:
+    sample = fake_token("", 24)
+    value = f"/{sample[:12]}/{sample[12:]}"
+    assert [match.value for match in find_signature_matches(f'PRIVATE_KEY="{value}"')] == [value]
+
+
+def test_v02_contextual_signatures_scan_long_dotted_configuration() -> None:
+    statement = 'app.section.setting = "ordinary-mode"; '
+    prefix = statement * (HOSTILE_LENGTH // len(statement))
+    line = prefix + 'config.section.DB_PASS = "FAKE!sample#42"'
+    started = time.process_time()
+    matches = find_signature_matches(line)
+    assert time.process_time() - started < REDOS_BUDGET_SECONDS
+    assert [(match.secret_type, match.value) for match in matches] == [
+        ("credential", "FAKE!sample#42")
+    ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'bypass = "enabled_mode"',
+        'compass = "north_direction"',
+        'passage = "open_mode"',
+        'passwordless = "always_enabled"',
+        'tokenizer = "wordpiece"',
+        'author = "fake-author"',
+        'public_key = "ssh-ed25519 EXAMPLE"',
+        'primary_key = "user_id"',
+        'foreign_key = "record_id"',
+        'sort_key = "created_at"',
+        'cache_key = "users:list"',
+        'credentials_path = "/etc/app/creds.json"',
+        'credential_helper = "store"',
+        'credentials_file = "creds.json"',
+        'credentials = "/etc/app/creds.json"',
+        'credentials = "./app/creds.json"',
+        r'credentials = "C:\app\creds.json"',
+        'private_key = "keys/server.pem"',
+        "signing_key = load_signing_key()",
+        "credentials = ordinary_name",
+    ],
+)
+def test_v02_contextual_signatures_ignore_unrelated_assignments(line: str) -> None:
+    assert not tuple(find_line_matches(line))
 
 
 @pytest.mark.parametrize("rule", RULES, ids=lambda rule: rule.id)
@@ -618,7 +718,8 @@ def test_engine_joins_consecutive_diff_lines() -> None:
         lines=((12, "aws_secret_access_key ="), (13, f'"{secret}"')),
     )
     assert [(finding.line, finding.type) for finding in _findings(target)] == [
-        (12, "aws"), (12, "credential"),
+        (12, "aws"),
+        (12, "credential"),
     ]
 
 
@@ -945,7 +1046,8 @@ def test_ci_scan_with_an_exported_key_writes_no_file(
             FileTarget(path="config.json", text=f'"aws_secret_access_key": "{value}"')
         )
         assert [(finding.line, finding.type) for finding in findings] == [
-            (1, "aws"), (1, "credential"),
+            (1, "aws"),
+            (1, "credential"),
         ]
         # Aucun fichier créé : le répertoire est resté vide.
         assert list(xdg.iterdir()) == []

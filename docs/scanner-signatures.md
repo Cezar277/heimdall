@@ -51,6 +51,24 @@ citée, simplement citée ou non citée. Les nouveaux types sont `service_token`
 `url_credentials`, `authorization` et `credential` (Finding v1 inchangé).
 Voir [le périmètre E-02 et ses limites](t230-scanner-allowlist.md).
 
+**Pentest V-02 (#277)**. Les signatures d'affectation reconnaissent aussi
+`pass` et `passphrase` comme composants terminaux, notamment `DB_PASS`
+et `smtp-pass`, ainsi que les clés `private`, `signing`, `encryption`,
+`master` et `access` suivies de `key`. `client_secret` reste reconnu
+par le composant `secret`. `credential` et `credentials` exigent une
+valeur citée. Les familles `public_key`, `primary_key` et `cache_key`
+ne déclenchent pas cette signature contextuelle. Les références
+manifestes à des fichiers sont filtrées pour les nouveaux noms
+`pass`, `passphrase`, les clés ciblées et les identifiants. Le filtre
+reconnaît les chemins explicites vers des dossiers usuels, les
+extensions de configuration et les formes telles que `.env` et
+`.ssh/id_rsa`. Une valeur contenant une barre oblique peut rester un
+secret et suit alors le filtre d'entropie.
+
+Le seuil contextuel de 1,5 bit par octet s'applique à la valeur citée
+capturée en entier, avec sa ponctuation, dès quatre caractères. Les
+seuils du détecteur sans contexte continuent de s'appliquer séparément.
+
 ## Le contrat d'une règle
 
 Une règle est une dataclass figée avec exactement les champs suivants :
