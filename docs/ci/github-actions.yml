@@ -2,9 +2,8 @@
 # À copier dans .github/workflows/heimdall.yml du dépôt à protéger.
 #
 # Points non négociables :
-# - fetch-depth: 0 : le mode --diff compare l'ancêtre commun (trois points).
-#   Un clone superficiel n'a pas cet ancêtre : Heimdall refuse alors de
-#   rendre un verdict (code 2), jamais un faux vert.
+# - fetch-depth: 0 : le mode --diff parcourt tous les commits de REF..HEAD.
+#   Heimdall refuse les clones superficiels (code 2).
 # - --no-allowlist : en --ci, un heimdall.toml du dépôt ne peut pas
 #   s'auto-attester. Pour une allowlist d'équipe, utiliser --config vers un
 #   fichier HORS du dépôt scanné.
@@ -37,7 +36,7 @@ jobs:
           .heimdall-venv/bin/pip install \
             "heimdall @ git+https://github.com/Cezar277/heimdall@${HEIMDALL_REVISION}"
 
-      - name: Scanner le diff de la PR
+      - name: Scanner les commits de la PR
         shell: bash
         env:
           # Jamais d'interpolation GHA directe dans le script bash : un nom
@@ -49,4 +48,5 @@ jobs:
             --ci \
             --diff "origin/$BASE_REF" \
             --no-allowlist \
+            --strict \
             --json | tee heimdall-scan.json

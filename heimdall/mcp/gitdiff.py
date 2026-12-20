@@ -820,6 +820,73 @@ class GitAccess:
         )
         return parse_staged_raw(raw)
 
+    def commits_in_range(
+        self,
+        base: str,
+        head: str,
+        *,
+        max_commits: int,
+        timeout: float = GIT_TIMEOUT_SECONDS,
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """Liste base..head avec leurs parents, les ancêtres avant les descendants."""
+        base_sha = _checked_object(base)
+        head_sha = _checked_object(head)
+        raw = self._read_capped(
+            (
+                "rev-list",
+                "--topo-order",
+                "--reverse",
+                "--parents",
+                f"--max-count={max_commits + 1}",
+                f"{base_sha}..{head_sha}",
+                "--",
+            ),
+            MAX_STAGED_RAW_BYTES,
+            timeout=timeout,
+        )
+        entries = raw.splitlines()
+        if len(entries) > max_commits:
+            raise ToolFailure("INTERNAL")
+        commits = []
+        for entry in entries:
+            try:
+                commit, *parents = entry.decode("ascii").split()
+            except (UnicodeDecodeError, ValueError):
+                raise ToolFailure("INTERNAL") from None
+            commits.append((_checked_object(commit), tuple(map(_checked_object, parents))))
+        return commits
+
+    def require_full_history(self, *, timeout: float = GIT_TIMEOUT_SECONDS) -> None:
+        raw = self._read_capped(("rev-parse", "--is-shallow-repository"), 16, timeout=timeout)
+        if raw.strip() != b"false":
+            raise ToolFailure("INTERNAL")
+
+    def commit_changes(
+        self,
+        commit: str,
+        first_parent: str | None,
+        *,
+        timeout: float = GIT_TIMEOUT_SECONDS,
+    ) -> list[StagedChange]:
+        """Énumère les blobs modifiés, y compris à la racine et dans une fusion."""
+        sha = _checked_object(commit)
+        revisions = (sha,) if first_parent is None else (_checked_object(first_parent), sha)
+        raw = self._read_capped(
+            (
+                "diff-tree",
+                "-r",
+                "--root",
+                "--no-commit-id",
+                "--ignore-submodules=none",
+                *DIFF_RAW_ARGUMENTS[1:],
+                *revisions,
+                "--",
+            ),
+            MAX_STAGED_RAW_BYTES,
+            timeout=timeout,
+        )
+        return parse_staged_raw(raw)
+
     def _read_capped(
         self,
         arguments: Sequence[str],

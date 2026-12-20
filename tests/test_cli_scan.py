@@ -47,6 +47,7 @@ from heimdall.scanner.allowlist import Allowlist
 from heimdall.scanner.detect import MAX_FILE_BYTES
 from heimdall.scanner.detect import Scanner as TreeScanner
 from heimdall.scanner.errors import ScanError
+from heimdall.scanner.finding import Finding
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import FileTarget
 from heimdall.scanner.signature_engine import SignatureEngine
@@ -344,6 +345,17 @@ def test_scan_report_refuses_an_invalid_git_ignored_count() -> None:
     for invalid in (-1, True, 1.0, "1"):
         with pytest.raises(ScanError):
             ScanReport(scope="working-tree", findings=(), git_ignored=invalid)  # type: ignore[arg-type]
+
+
+def test_scan_report_requires_matching_commit_shas_for_diff_findings() -> None:
+    finding = Finding(
+        file="sample.py", line=1, type="aws", entropy=2.0, snippet_hash="a" * 64, source="regex"
+    )
+    for commits in ((), ("a" * 40, "b" * 40), ("not-a-sha",)):
+        with pytest.raises(ScanError):
+            ScanReport(scope="diff", findings=(finding,), finding_commits=commits)
+    with pytest.raises(ScanError):
+        ScanReport(scope="staged", findings=(finding,), finding_commits=("a" * 40,))
 
 
 def test_scan_broken_stderr_still_exits_two(
@@ -2097,6 +2109,8 @@ def test_scan_schema_refuses_invalid_documents() -> None:
         dict(base, vcs_ignored="1"),
         dict(base, git_ignored=-1),
         dict(base, git_ignored="1"),
+        dict(base, finding_commits=[]),
+        dict(base, scope="diff", finding_commits=["not-a-sha"]),
     ):
         assert not validator.is_valid(invalide), invalide
     # `count` cohérent avec `findings` : inexprimable en JSON Schema pur,

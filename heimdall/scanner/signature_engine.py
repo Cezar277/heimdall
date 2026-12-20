@@ -136,6 +136,12 @@ class SignatureEngine:
         """Traces déterministes des rejets par l'allowlist (#24)."""
         return tuple(self._traces)
 
+    def take_traces(self) -> tuple[AllowlistTrace, ...]:
+        """Transfère les traces accumulées depuis le dernier relevé."""
+        traces = self.traces
+        self._traces.clear()
+        return traces
+
     def analyser(self, cible: ScanTarget) -> list[Finding]:
         """Analyse la cible et rend un Finding par candidat distinct."""
         findings: list[Finding] = []

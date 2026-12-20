@@ -37,11 +37,12 @@ import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import time
 import unicodedata
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
@@ -77,7 +78,7 @@ Scope = Literal["working-tree", "staged", "diff"]
 SCOPE_TREE: Final[Scope] = "working-tree"
 #: Périmètre « index git ».
 SCOPE_STAGED: Final[Scope] = "staged"
-#: Périmètre « plage de commits » (#37) : merge-base(base, HEAD) → HEAD.
+#: Périmètre « plage de commits » (#278) : base..HEAD.
 SCOPE_DIFF: Final[Scope] = "diff"
 
 #: Version du contrat de sortie JSON (``--json``).
@@ -87,6 +88,9 @@ JSON_SCHEMA: Final[str] = "heimdall.scan.v1"
 #: scan est **refusé** (code 2) : un résultat tronqué ne vaut pas verdict
 #: propre.
 MAX_STAGED_FILES: Final[int] = 1000
+#: Limites de parcours, y compris les changements dédupliqués.
+MAX_DIFF_COMMITS: Final[int] = 1000
+MAX_DIFF_CHANGES: Final[int] = 10_000
 #: Plafond du volume total de blobs indexés lus (octets).
 MAX_STAGED_BYTES: Final[int] = 32 * 1024 * 1024
 #: Plafond du nombre de Findings rendus en une passe `--staged`. Les bornes
@@ -130,7 +134,7 @@ logger = logging.getLogger("heimdall.cli.scan")
 _SCOPE_LABELS: Final[dict[Scope, str]] = {
     SCOPE_TREE: "arbre de travail (base VCS et entrées .gitignore non suivies écartées)",
     SCOPE_STAGED: "index git (blobs ajoutés ou modifiés, aucune exclusion de chemin)",
-    SCOPE_DIFF: "plage de commits (merge-base...HEAD, blobs ajoutés ou modifiés)",
+    SCOPE_DIFF: "plage de commits (base..HEAD, blobs ajoutés ou modifiés)",
 }
 
 #: Rappel du contrat de codes de sortie, affiché à l'humain.
@@ -169,6 +173,7 @@ class ScanReport:
     #: (``--diff HEAD``) ou un périmètre sans contenu.
     scanned_files: int | None = None
     skipped: tuple[ScanSkip, ...] = ()
+    finding_commits: tuple[str, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -188,6 +193,15 @@ class ScanReport:
             type(self.scanned_files) is not int or self.scanned_files < 0
         ):
             raise ScanError(_MSG_INVALID_SCOPE)
+        if self.scope != SCOPE_DIFF and self.finding_commits:
+            raise ScanError(_MSG_INVALID_SCOPE)
+        if self.scope == SCOPE_DIFF:
+            if len(self.finding_commits) != len(self.findings) or any(
+                not isinstance(commit, str)
+                or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) is None
+                for commit in self.finding_commits
+            ):
+                raise ScanError(_MSG_INVALID_SCOPE)
 
     @property
     def ignored_count(self) -> int:
@@ -685,6 +699,33 @@ def _check_skip_budget(skipped: Sequence[ScanSkip]) -> None:
         raise ScanError(_MSG_TOO_MANY_FINDINGS)
 
 
+def _scan_blob(  # noqa: PLR0913 - accès, bornes et politique de contenu explicites
+    access: GitAccess,
+    change: StagedChange,
+    size: int,
+    deadline: float,
+    scanner: TargetScanner,
+    *,
+    strict: bool,
+    skipped: list[ScanSkip],
+) -> list[Finding]:
+    if size > MAX_FILE_BYTES:
+        skip_file(change.path, "too_large", strict=strict, skipped=skipped)
+        return []
+    data = access.blob_bytes(change.blob, timeout=_call_timeout(deadline))
+    if len(data) != size:
+        raise ScanError(_MSG_BLOB_CHANGED)
+    if len(data) > MAX_FILE_BYTES:
+        raise ScanError(_MSG_TOO_LARGE)
+    text = decode_text(data, strict=strict)
+    if text is None:
+        skip_file(change.path, "binary", strict=strict, skipped=skipped)
+        return []
+    text = prepare_text(text, change.path, strict=strict, skipped=skipped)
+    _check_skip_budget(skipped)
+    return scanner.scan(FileTarget(path=change.path, text=text))
+
+
 def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicites
     access: GitAccess,
     changes: Sequence[StagedChange],
@@ -693,7 +734,8 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
     *,
     strict: bool = True,
     skipped: list[ScanSkip] | None = None,
-) -> tuple[list[Finding], tuple[AllowlistTrace, ...]]:
+    commit_by_change: Mapping[StagedChange, str] | None = None,
+) -> tuple[list[Finding], tuple[AllowlistTrace, ...], tuple[str, ...], int]:
     """Scanne les blobs d'une liste de changements (index ou plage de commits).
 
     Mutualise les bornes et le moteur entre ``--staged`` (#29) et ``--diff``
@@ -714,13 +756,20 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
         strict=strict,
     )
     moteur = TargetScanner(engine)
-    findings: list[Finding] = []
-    total = 0
+    located: list[tuple[Finding, str]] = []
+    traces: list[AllowlistTrace] = []
+    diff = commit_by_change is not None
+    by_blob = diff and not any(rule.paths for rule in allowlist.rules)
+    groups: dict[str | StagedChange, list[StagedChange]] = {}
     for change in changes:
-        size = access.blob_size(
-            change.blob,
-            timeout=_call_timeout(deadline),
-        )
+        groups.setdefault(change.blob if by_blob else change, []).append(change)
+    if diff and len(groups) > MAX_STAGED_FILES:
+        raise ScanError(_MSG_TOO_MANY_FILES)
+
+    total = scanned = 0
+    for paths in groups.values():
+        change = paths[0]
+        size = access.blob_size(change.blob, timeout=_call_timeout(deadline))
         # Plancher explicite : même si un `GitAccess` dérivé rendait une
         # taille négative, `total` ne doit jamais reculer (la borne de
         # volume serait sinon contournable). Zéro reste valide : un blob
@@ -730,56 +779,41 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
         total += size
         if total > MAX_STAGED_BYTES:
             raise ScanError(_MSG_TOO_LARGE)
-        if size > MAX_FILE_BYTES:
-            skip_file(change.path, "too_large", strict=strict, skipped=skipped)
-            _check_skip_budget(skipped)
-            continue
-        data = access.blob_bytes(
-            change.blob,
-            timeout=_call_timeout(deadline),
+        exclusions: list[ScanSkip] = []
+        findings = _scan_blob(
+            access, change, size, deadline, moteur, strict=strict, skipped=exclusions
         )
-        # La taille annoncée par `cat-file -s` est un oracle, pas une
-        # garantie : le contenu relu doit faire exactement cette taille.
-        # Un écart (store incohérent, objet remplacé) refuserait sinon un
-        # scan partiel ou ferait lire un blob au-delà de la borne 1 Mio.
-        if len(data) != size:
-            raise ScanError(_MSG_BLOB_CHANGED)
-        if len(data) > MAX_FILE_BYTES:
-            raise ScanError(_MSG_TOO_LARGE)
-        text = decode_text(data, strict=strict)
-        # Le texte n'est jamais retenu : chaque blob est lu, décodé, scanné
-        # puis oublié avant le suivant — au plus un blob (1 Mio) vit en
-        # mémoire, pas les 32 Mio du périmètre. `text`, `data` et `target`
-        # sont réassignés à chaque tour ; rien ne les accumule.
-        if text is None:
-            # Aucun texte à analyser : couverture partielle explicite, ou
-            # refus strict. Le contenu binaire n'est jamais déclaré propre.
-            skip_file(change.path, "binary", strict=strict, skipped=skipped)
-            _check_skip_budget(skipped)
-            continue
-        text = prepare_text(text, change.path, strict=strict, skipped=skipped)
-        _check_skip_budget(skipped)
-        # `FileTarget` valide le chemin (contrat #14) : un chemin que le
-        # contrat ne sait pas représenter est une erreur, pas un fichier
-        # ignoré en silence.
-        target = FileTarget(path=change.path, text=text)
-        # Cible par cible, pas `scan_all` : le plafond Findings est vérifié
-        # par candidat dans le moteur (un seul blob dense ne fait jamais
-        # gonfler la liste), et ici entre cibles (l'accumulation sur tout
-        # le périmètre reste bornée). L'ordre de sortie reste celui de
-        # `scan_all` (même clé de tri ci-dessous).
-        findings.extend(moteur.scan(target))
-        if len(findings) > MAX_STAGED_FINDINGS:
+        blob_traces = engine.take_traces()
+        scanned += int(not exclusions)
+        if (
+            len(located) + len(paths) * len(findings) > MAX_STAGED_FINDINGS
+            or len(skipped) + len(paths) * len(exclusions) > MAX_STAGED_FINDINGS
+            or (diff and len(traces) + len(paths) * len(blob_traces) > MAX_STAGED_FINDINGS)
+        ):
             raise ScanError(_MSG_TOO_MANY_FINDINGS)
-    findings.sort(
-        key=lambda finding: (
-            finding.file,
-            finding.line,
-            finding.type,
-            finding.snippet_hash,
+        # Le moteur ne conserve que des empreintes. Copier les résultats
+        # pour les autres chemins du blob ne relit pas le contenu.
+        for location in paths:
+            commit = commit_by_change[location] if commit_by_change is not None else ""
+            if location == change:
+                located.extend((item, commit) for item in findings)
+                skipped.extend(exclusions)
+                traces.extend(blob_traces)
+            else:
+                located.extend((replace(item, file=location.path), commit) for item in findings)
+                skipped.extend(replace(item, file=location.path) for item in exclusions)
+                traces.extend(replace(item, file=location.path) for item in blob_traces)
+    located.sort(
+        key=lambda item: (
+            item[0].file,
+            item[0].line,
+            item[0].type,
+            item[0].snippet_hash,
         )
     )
-    return findings, tuple(engine.traces)
+    findings = [finding for finding, _ in located]
+    commits = tuple(commit for _, commit in located) if commit_by_change is not None else ()
+    return findings, tuple(traces), commits, scanned
 
 
 def _collect_staged(
@@ -839,7 +873,7 @@ def _collect_staged(
         )
     )
     skipped: list[ScanSkip] = []
-    findings, traces = _scan_changes(
+    findings, traces, _, _ = _scan_changes(
         access, changes, allowlist, deadline, strict=strict, skipped=skipped
     )
     if set(access.staged_changes(timeout=_call_timeout(deadline))) != set(changes):
@@ -869,36 +903,14 @@ def _collect_diff(
     custom_allowlist: Allowlist | None = None,
     strict: bool = True,
 ) -> ScanReport:
-    """Scanne les blobs ajoutés ou modifiés entre ``base...HEAD`` (#37).
-
-    Comparaison à **trois points** : ``git diff base...HEAD`` part de
-    l'ancêtre commun, donc seuls les changements apportés par la branche
-    courante sont jugés. Un secret présent sur la branche cible mais absent
-    de la branche courante n'est pas dans le diff ; un secret supprimé par
-    la branche courante n'a plus de blob à scanner. Le mode est strictement
-    headless : ``collect`` exige ``ci=True``, aucun LLM n'est appelé.
-
-    La base est validée puis résolue en SHA avant tout appel git ; ``HEAD``
-    est également figé en SHA. Après l'analyse, ``HEAD`` est re-résolu : s'il
-    a bougé, le verdict est refusé (code 2). La plage elle-même est immuable
-    (deux SHA), donc aucune relecture de diff n'est nécessaire. Les bornes
-    de volume, de Findings et de durée sont celles de ``--staged``
-    (:data:`MAX_STAGED_FILES`, :data:`MAX_STAGED_BYTES`,
-    :data:`MAX_STAGED_FINDINGS`, :data:`MAX_STAGED_SECONDS`).
-
-    Un clone superficiel sans ancêtre commun fait échouer git : le scan
-    rend 2, jamais 0. Les modèles CI de ``docs/ci/`` imposent
-    ``fetch-depth: 0`` / ``GIT_DEPTH: 0`` pour l'éviter.
-    """
+    """Scanne les blobs ajoutés ou modifiés par chaque commit de base..HEAD."""
     deadline = time.monotonic() + MAX_STAGED_SECONDS
     access = GitAccess(root)
     if not access.is_repository(timeout=_call_timeout(deadline)):
         raise ScanError(_MSG_NOT_A_REPO)
     base_sha = access.resolve_commit(base, timeout=_call_timeout(deadline))
     head_sha = access.resolve_commit("HEAD", timeout=_call_timeout(deadline))
-    changes = access.diff_changes(base_sha, head_sha, timeout=_call_timeout(deadline))
-    if len(changes) > MAX_STAGED_FILES:
-        raise ScanError(_MSG_TOO_MANY_FILES)
+    access.require_full_history(timeout=_call_timeout(deadline))
 
     # Le mode diff est un mode CI : la configuration du dépôt scanné ne peut
     # jamais s'auto-attester. Un `--config` externe reste autorisé. En CI, la
@@ -909,7 +921,7 @@ def _collect_diff(
         ci=True,
         config=config,
         custom_allowlist=custom_allowlist,
-        staged_changes=changes,
+        staged_changes=(),
         timeout=_call_timeout(deadline),
         is_staged_scan=False,
     )
@@ -922,14 +934,25 @@ def _collect_diff(
             allow_external=True,
         )
     )
+    commits = access.commits_in_range(
+        base_sha, head_sha, max_commits=MAX_DIFF_COMMITS, timeout=_call_timeout(deadline)
+    )
+    by_change = _diff_blobs(access, commits, deadline)
     skipped: list[ScanSkip] = []
-    findings, traces = _scan_changes(
-        access, changes, allowlist, deadline, strict=strict, skipped=skipped
+    findings, traces, finding_commits, scanned = _scan_changes(
+        access,
+        tuple(by_change),
+        allowlist,
+        deadline,
+        strict=strict,
+        skipped=skipped,
+        commit_by_change=by_change,
     )
     if access.resolve_commit("HEAD", timeout=_call_timeout(deadline)) != head_sha:
         # HEAD a bougé pendant l'analyse : le diff figé ne décrit plus le
         # commit courant. Refus, pas de verdict périmé.
         raise ScanError(_MSG_INDEX_CHANGED)
+    access.require_full_history(timeout=_call_timeout(deadline))
     _call_timeout(deadline)
     _verify_root_unchanged(access, root)
     return ScanReport(
@@ -937,9 +960,40 @@ def _collect_diff(
         findings=tuple(findings),
         traces=traces,
         config_hash=allowlist.sha256,
-        scanned_files=len(changes) - len({item.file for item in skipped}),
+        scanned_files=scanned,
         skipped=tuple(skipped),
+        finding_commits=finding_commits,
     )
+
+
+def _diff_blobs(
+    access: GitAccess,
+    commits: Sequence[tuple[str, tuple[str, ...]]],
+    deadline: float,
+) -> dict[StagedChange, str]:
+    by_change: dict[StagedChange, str] = {}
+    total = 0
+    for commit, parents in commits:
+        first = parents[0] if parents else None
+        changes = access.commit_changes(commit, first, timeout=_call_timeout(deadline))
+        total += len(changes)
+        # Un blob hérité à l'identique de l'un des parents n'est pas une
+        # modification de la fusion elle-même. Les parents hors base sont
+        # parcourus séparément, y compris les commits des branches fusionnées.
+        for parent in parents[1:]:
+            if not changes:
+                break
+            other = access.commit_changes(commit, parent, timeout=_call_timeout(deadline))
+            total += len(other)
+            if total > MAX_DIFF_CHANGES:
+                raise ScanError(_MSG_TOO_MANY_FILES)
+            other_changes = set(other)
+            changes = [change for change in changes if change in other_changes]
+        if total > MAX_DIFF_CHANGES:
+            raise ScanError(_MSG_TOO_MANY_FILES)
+        for change in changes:
+            by_change.setdefault(change, commit)
+    return by_change
 
 
 def render_json(report: ScanReport) -> str:
@@ -953,7 +1007,7 @@ def render_json(report: ScanReport) -> str:
     par ``.gitignore`` (``git_ignored``, toujours 0 en ``--staged``,
     ``--diff`` et avec ``--no-gitignore``). Aucun secret n'est inclus.
     """
-    payload = {
+    payload: dict[str, object] = {
         "schema": JSON_SCHEMA,
         "scope": report.scope,
         "count": len(report.findings),
@@ -967,6 +1021,8 @@ def render_json(report: ScanReport) -> str:
         "skipped_count": len({item.file for item in report.skipped}),
         "skipped": [item.as_dict() for item in report.skipped],
     }
+    if report.scope == SCOPE_DIFF:
+        payload["finding_commits"] = report.finding_commits
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -1017,12 +1073,13 @@ def render_text(report: ScanReport) -> str:
         )
     else:
         lines.append(f"{len(report.findings)} secret(s) détecté(s) :")
-        for finding in report.findings:
+        for index, finding in enumerate(report.findings):
+            commit = f"  commit={report.finding_commits[index]}" if report.finding_commits else ""
             lines.append(
                 f"  {_visible(finding.file)}:{finding.line}  type={finding.type}  "
                 f"entropie={finding.entropy}  "
                 f"empreinte={finding.snippet_hash[:_HASH_PREFIX]}…  "
-                f"source={finding.source}"
+                f"source={finding.source}{commit}"
             )
     if not report.traces:
         lines.append("Allowlist : 0 finding(s) ignoré(s).")
@@ -1032,7 +1089,10 @@ def render_text(report: ScanReport) -> str:
             lines.append(f"  {_visible(trace.file)}:{trace.line}  règle={trace.rule}")
     # L'élagage VCS est une politique, pas un résultat : l'afficher évite de
     # lire un « aucun secret » comme une couverture de l'historique.
-    lines.append(f"Base VCS : {report.vcs_ignored} base(s) élaguée(s) (historique non parcouru).")
+    if report.scope != SCOPE_DIFF:
+        lines.append(
+            f"Base VCS : {report.vcs_ignored} base(s) élaguée(s) (historique non parcouru)."
+        )
     # Les exclusions .gitignore sont aussi une politique : un fichier non
     # suivi et ignoré n'a pas été lu. Le compteur évite de lire un « aucun
     # secret » comme une couverture de ces entrées.

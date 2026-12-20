@@ -325,6 +325,48 @@ def test_t84_t85_t86_samm_permalinks_integrity_and_header_sync() -> None:
         )
 
 
+def test_t278_samm_permalinks_and_repin_procedure() -> None:
+    texte = (REPO / "docs" / "t278-samm.md").read_text(encoding="utf-8")
+    assert "scripts/repin_samm.py --sha <sha-final> --fiche docs/t278-samm.md" in texte
+    assert "scripts/repin_samm.py --check --fiche docs/t278-samm.md" in texte
+    attendus = {
+        "heimdall/cli/scan.py": {"_collect_diff", "_diff_blobs", "_scan_changes"},
+        "heimdall/mcp/gitdiff.py": {"commits_in_range", "require_full_history"},
+        "tests/test_cli_scan_diff.py": {
+            "test_scan_diff_reports_a_secret_from_an_intermediate_commit",
+            "test_scan_diff_follows_a_merged_branch_and_scans_merge_changes",
+            "test_scan_diff_does_not_report_a_blob_inherited_from_the_target",
+            "test_scan_diff_reads_each_blob_once_across_commits_and_paths",
+            "test_scan_diff_reports_a_copied_or_renamed_secret_at_each_path",
+            "test_scan_diff_preserves_external_allowlist_path_scope",
+            "test_scan_diff_shallow_clone_exits_two",
+            "test_git_access_refuses_commit_1001",
+            "test_diff_blobs_checks_the_budget_and_stops_when_merge_candidates_are_exhausted",
+            "test_scan_diff_reports_content_exclusions",
+        },
+    }
+    liens = repin.extraire(texte)
+    assert len(liens) == sum(map(len, attendus.values()))
+    shas = {lien.sha for lien in liens}
+    assert len(shas) == 1
+    (sha,) = shas
+    assert repin.revision_connue(sha, REPO), f"révision inconnue : {sha} — re-pinner la fiche"
+    for lien in liens:
+        assert (lien.owner, lien.repo) == DEPOT_ATTENDU, lien.complet
+        code, contenu = repin._git("cat-file", "-p", f"{sha}:{lien.path}", cwd=REPO)
+        assert code == 0, lien.complet
+        ancre = re.fullmatch(r"#L([1-9][0-9]*)", lien.ancre)
+        assert ancre is not None, lien.complet
+        lignes = contenu.splitlines()
+        numero = int(ancre[1])
+        assert numero <= len(lignes), lien.complet
+        definition = re.match(r"\s*def (\w+)\(", lignes[numero - 1])
+        assert definition is not None, lien.complet
+        assert definition[1] in attendus.get(lien.path, set()), lien.complet
+        attendus[lien.path].remove(definition[1])
+    assert not any(attendus.values())
+
+
 FICHE_T31 = REPO / "docs" / "t31-samm.md"
 
 
