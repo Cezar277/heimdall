@@ -8,7 +8,91 @@ non quotée, balise XML, `define`, `.netrc`, `-u user:pass` et `--password`.
 
 import unittest
 
+from support.fake_secrets import fake_pem_body
+
 from heimdall.mcp import masking
+
+
+class PemMaskingTests(unittest.TestCase):
+    def test_private_armor_labels_and_short_lines(self) -> None:
+        body = fake_pem_body(1, width=6) + "=="
+        for label in (
+            "PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ):
+            with self.subTest(label=label):
+                lines = [f"-----BEGIN {label}-----", body, f"-----END {label}-----"]
+                expected = [f"<REDACTED:private_key:len={len(line)}>" for line in lines]
+                self.assertEqual(masking.mask_lines(lines), expected)
+                self.assertEqual(masking.mask_text("\r\n".join(lines)), ("\r\n".join(expected), 3))
+
+    def test_private_armor_truncated_on_either_side(self) -> None:
+        body = [*fake_pem_body(2).splitlines(), "", fake_pem_body(1, width=6) + "=="]
+        expected = [f"<REDACTED:private_key:len={len(line)}>" if line else "" for line in body]
+        prose = "note: conserver cette ligne"
+        begin = "-----BEGIN PRIVATE KEY-----"
+        end = "-----END PRIVATE KEY-----"
+        for lines, result in (
+            ([begin, *body, prose], [f"<REDACTED:private_key:len={len(begin)}>", *expected, prose]),
+            ([prose, *body, end], [prose, *expected, f"<REDACTED:private_key:len={len(end)}>"]),
+        ):
+            with self.subTest(boundary=lines[0]):
+                self.assertEqual(masking.mask_lines(lines), result)
+                self.assertEqual(masking.mask_text("\n".join(lines))[0], "\n".join(result))
+
+    def test_pgp_metadata_does_not_close_the_private_block(self) -> None:
+        lines = [
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+            "Comment: exemple -----BEGIN CERTIFICATE-----",
+            fake_pem_body(1, width=8),
+            "-----END PGP PRIVATE KEY BLOCK-----",
+        ]
+        self.assertEqual(
+            masking.mask_lines(lines),
+            [f"<REDACTED:private_key:len={len(line)}>" for line in lines],
+        )
+
+    def test_public_certificate_is_not_treated_as_private_armor(self) -> None:
+        body = fake_pem_body(1, width=12)
+        certificate = ["-----BEGIN CERTIFICATE-----", body, "-----END CERTIFICATE-----"]
+        preceding = "-----BEGIN PRIVATE KEY-----"
+        lines = [preceding, body, *certificate]
+        self.assertEqual(
+            masking.mask_lines(lines),
+            [
+                f"<REDACTED:private_key:len={len(preceding)}>",
+                f"<REDACTED:private_key:len={len(body)}>",
+                *certificate,
+            ],
+        )
+
+    def test_slashes_in_bare_dense_tokens_and_paths(self) -> None:
+        token = fake_pem_body(2).splitlines()[1]
+        self.assertIn("/", token)
+        self.assertEqual(
+            masking.mask_text(token), (f"<REDACTED:generic_secret:len={len(token)}>", 1)
+        )
+        for line in (
+            "/home/user/very/long/project/src/module.py",
+            "/usr/local/share/example/toolkit/data/config",
+            "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z",
+            "import './Source/Module/Transport/HttpClient.ts'",
+            "https://example.com/a/b/c",
+            "https://example.com/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(masking.mask_text(line), (line, 0))
+
+    def test_long_slash_sequence_preserves_preexisting_segment_masking(self) -> None:
+        token = fake_pem_body(1).replace("/", "+")
+        masked, count = masking.mask_text("/".join([token] * 10))
+        self.assertEqual(count, 10)
+        self.assertNotIn(token, masked)
 
 
 class AuditE03MaskingProofTests(unittest.TestCase):
