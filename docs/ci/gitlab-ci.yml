@@ -1,9 +1,8 @@
 # Modèle de pipeline GitLab CI pour Heimdall (#37).
 # À inclure dans .gitlab-ci.yml du dépôt à protéger.
 #
-# GIT_DEPTH: "0" est indispensable : le mode --diff compare l'ancêtre commun
-# (trois points). Un clone superficiel n'a pas cet ancêtre : Heimdall refuse
-# alors de rendre un verdict (code 2), jamais un faux vert.
+# GIT_DEPTH: "0" est indispensable : le mode --diff parcourt tous les commits
+# de REF..HEAD. Heimdall refuse les clones superficiels (code 2).
 #
 # --no-allowlist : en --ci, un heimdall.toml du dépôt ne peut pas
 # s'auto-attester. Pour une allowlist d'équipe, utiliser --config vers un
@@ -25,7 +24,7 @@ heimdall:
     - git fetch --no-tags origin -- "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
     # Redirection + exit explicite : pas de pipefail inter-lignes, pas de
     # `tee` qui masquerait l'exit 1/2 de Heimdall.
-    - .heimdall-venv/bin/heimdall scan --ci --diff "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" --no-allowlist --json > heimdall-scan.json; code=$?; cat heimdall-scan.json; exit $code
+    - .heimdall-venv/bin/heimdall scan --ci --diff "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" --no-allowlist --strict --json > heimdall-scan.json; code=$?; cat heimdall-scan.json; exit $code
   artifacts:
     when: always
     paths:

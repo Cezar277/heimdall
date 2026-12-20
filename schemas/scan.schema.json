@@ -44,7 +44,7 @@
         "staged",
         "diff"
       ],
-      "description": "Périmètre analysé : arbre de travail (base VCS et entrées `.gitignore` non suivies écartées), blobs ajoutés ou modifiés de l'index, ou blobs ajoutés ou modifiés entre l'ancêtre commun d'une référence et HEAD (mode `--ci --diff`, trois points), sans aucune exclusion de chemin."
+      "description": "Périmètre analysé : arbre de travail (base VCS et entrées `.gitignore` non suivies écartées), blobs ajoutés ou modifiés de l'index, ou blobs ajoutés ou modifiés dans chaque commit de REF..HEAD (mode `--ci --diff`)."
     },
     "count": {
       "type": "integer",
@@ -57,6 +57,12 @@
         "$ref": "finding.schema.json"
       },
       "description": "Un Finding v1 par candidat, triés (fichier, ligne, type, empreinte)."
+    },
+    "finding_commits": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {"type": "string", "pattern": "^[0-9a-f]{40}(?:[0-9a-f]{24})?$"},
+      "description": "En mode diff uniquement, SHA du commit analysé pour chaque Finding dans le même ordre. Si présent, la longueur doit être égale à count."
     },
     "ignored_count": {
       "type": "integer",
@@ -116,6 +122,10 @@
     }
   },
   "allOf": [
+    {
+      "if": {"required": ["finding_commits"]},
+      "then": {"properties": {"scope": {"const": "diff"}}}
+    },
     {
       "if": {
         "properties": {"complete": {"const": false}},

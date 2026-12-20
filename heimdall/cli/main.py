@@ -172,8 +172,7 @@ def scan(  # noqa: PLR0913, PLR0917
         "--diff",
         metavar="REF",
         help=(
-            "Analyse les blobs ajoutés ou modifiés entre REF et HEAD "
-            "(merge-base, trois points). Exige --ci."
+            "Analyse les blobs ajoutés ou modifiés dans chaque commit de REF..HEAD. Exige --ci."
         ),
     ),
     staged: bool = typer.Option(
@@ -202,9 +201,8 @@ def scan(  # noqa: PLR0913, PLR0917
     rapport ; ``--strict`` les refuse. ``--no-gitignore`` inclut les non-suivis ignorés.
     Avec ``--staged``, ce sont les blobs **ajoutés ou modifiés** dans l'index
     git qui sont analysés, sans aucune exclusion de chemin. Avec
-    ``--ci --diff REF``, ce sont les blobs **ajoutés ou modifiés** entre
-    l'ancêtre commun de ``REF`` et ``HEAD`` et ``HEAD`` (trois points) :
-    seuls les changements de la branche courante sont jugés.
+    ``--ci --diff REF``, ce sont les blobs **ajoutés ou modifiés** dans
+    chaque commit de ``REF..HEAD``, y compris les versions intermédiaires.
 
     L'allowlist déterministe écarte les cas évidents sans passer par
     le LLM et émet une trace pour chaque rejet (règle, fichier, ligne).
@@ -255,13 +253,16 @@ def scan(  # noqa: PLR0913, PLR0917
             # l'empreinte sha256 de config.
             hash_info = f" (config sha256:{report.config_hash})" if report.config_hash else ""
             scanned = report.scanned_files if report.scanned_files is not None else 0
+            history = (
+                "historique de la plage parcouru" if diff is not None else "historique non parcouru"
+            )
             typer.echo(
                 f"heimdall scan : périmètre {report.scope}, "
                 f"{scanned} fichier(s) analysé(s), "
                 f"{len(report.findings)} secret(s) détecté(s), "
                 f"{report.ignored_count} ignoré(s) par l'allowlist{hash_info}, "
                 f"{report.vcs_ignored} base(s) VCS élaguée(s) "
-                "(historique non parcouru), "
+                f"({history}), "
                 f"{report.git_ignored} entrée(s) ignorée(s) par .gitignore. "
                 f"{len(report.skipped)} exclusion(s) de contenu, "
                 f"{len({item.file for item in report.skipped})} fichier(s) concerné(s) ; "

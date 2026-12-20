@@ -31,6 +31,7 @@ def test_github_template_fetches_full_history_and_scans_the_diff() -> None:
     assert "--diff" in script
     assert "origin/$BASE_REF" in script
     assert "--no-allowlist" in script
+    assert "--strict" in script
     assert "${{" not in script
     scan_step = job["steps"][-1]
     assert scan_step["env"]["BASE_REF"] == "${{ github.base_ref }}"
@@ -50,6 +51,7 @@ def test_gitlab_template_fetches_full_history_and_scans_the_diff() -> None:
     assert "CI_MERGE_REQUEST_TARGET_BRANCH_NAME" in script
     assert 'git fetch --no-tags origin -- "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"' in script
     assert "--no-allowlist" in script
+    assert "--strict" in script
     assert "> heimdall-scan.json; code=$?; cat heimdall-scan.json; exit $code" in script
     assert "| tee" not in script
     assert "set -o pipefail" not in script
