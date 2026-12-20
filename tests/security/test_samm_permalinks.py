@@ -403,3 +403,48 @@ def test_t31_samm_permalinks_integrity_and_header_sync() -> None:
         assert symbol in target_line, (
             f"Dérive de ligne à {rel_path}:{line_no} — attendu '{symbol}', trouvé : {target_line!r}"
         )
+
+
+def test_t276_samm_permalinks_and_repin_procedure() -> None:
+    texte = (REPO / "docs" / "t276-samm.md").read_text(encoding="utf-8")
+    assert "scripts/repin_samm.py --sha <sha-final> --fiche docs/t276-samm.md" in texte
+    assert "scripts/repin_samm.py --check --fiche docs/t276-samm.md" in texte
+
+    attendus = {
+        ("heimdall/mcp/server.py", "is_forbidden_path"),
+        ("heimdall/mcp/server.py", "_read_extract"),
+        ("heimdall/mcp/server.py", "_masked_files"),
+        ("heimdall/mcp/masking.py", "has_private_pem_header"),
+        ("tests/test_mcp_paths.py", "test_v15_credential_paths_and_backups_are_forbidden"),
+        (
+            "tests/test_mcp_sanitize_file.py",
+            "test_private_key_header_outside_the_window_is_forbidden",
+        ),
+        ("tests/test_mcp_read_diff.py", "test_forbidden_tracked_files_are_listed_without_content"),
+        (
+            "tests/test_mcp_read_diff.py",
+            "test_punctuated_private_pem_labels_are_masked_under_allowed_paths",
+        ),
+        ("tests/test_mcp_hardening.py", "test_forbidden_diff_content_never_reaches_masking"),
+    }
+    liens = repin.extraire(texte)
+    assert len(liens) == len(attendus)
+    shas = {lien.sha for lien in liens}
+    assert len(shas) == 1, "les preuves doivent pointer sur le même commit"
+    sha = shas.pop()
+    assert repin.revision_connue(sha, REPO), f"révision inconnue : {sha} — re-pinner la fiche"
+
+    preuves = set()
+    for lien in liens:
+        assert (lien.owner, lien.repo) == DEPOT_ATTENDU, lien.complet
+        code, contenu = repin._git("cat-file", "-p", f"{sha}:{lien.path}", cwd=REPO)
+        assert code == 0, f"fichier absent : {lien.complet}"
+        ancre = re.fullmatch(r"#L([1-9][0-9]*)", lien.ancre)
+        assert ancre is not None, lien.complet
+        lignes = contenu.splitlines()
+        numero = int(ancre[1])
+        assert numero <= len(lignes), lien.complet
+        definition = re.match(r"\s*def ([A-Za-z_][A-Za-z_0-9]*)\(", lignes[numero - 1])
+        assert definition is not None, lien.complet
+        preuves.add((lien.path, definition[1]))
+    assert preuves == attendus
