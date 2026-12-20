@@ -92,6 +92,7 @@ git -C <racine> diff --cached --unified=0 --no-color --no-ext-diff --no-textconv
 
 - **Entrée** : `{ "max_bytes": 1024..65536 }` (défaut 32768). Aucun chemin, aucune racine.
 - **Sortie** : `{ "files": [{ "file", "binary", "redactions", "added_lines": [{ "line", "text" }] }], "truncated": bool }`.
+- Un chemin interdit reste visible dans `files` avec `omitted: "FORBIDDEN_PATH"`, `added_lines: []` et `redactions: 0`. Cette omission n'interrompt pas le traitement des autres fichiers. Elle est distincte d'une troncature de budget ou de lecture.
 - Limites : 200 fichiers, 5000 lignes ajoutées par fichier, 2000 caractères par ligne. Ces trois plafonds sont des garde-fous d'affichage : au-delà, `truncated: true` est le comportement attendu, et le LLM ne doit pas conclure « rien à signaler » sur la foi d'un diff tronqué.
 - Un fichier binaire est listé avec `binary: true` et **zéro ligne**. Invariant `if/then` : `binary: true` ⇒ `added_lines` vide. Sans lui, le LLM lirait des octets comme du texte et traiterait une image comme du code.
 - Chaque fichier porte `redactions`, le nombre de valeurs masquées dans ses lignes. Filet structurel (`if/then` avec `contains`) : `redactions >= 1` ⇒ au moins une ligne porte `<REDACTED:`. Cela détecte un masquage **oublié**, pas un masquage **partiel** : exiger un marqueur sur chaque ligne serait faux, car la plupart des lignes n'ont légitimement aucun secret. Le masquage de chaque valeur, avant sérialisation, est une obligation de #27 (`x-obligations.masking_before_serialization`).
@@ -105,7 +106,8 @@ Lit un extrait d'un fichier du dépôt pour donner du contexte au LLM, avec les 
 
 - **Entrée** : `{ "path": RelPath, "start_line": >=1 (défaut 1), "max_lines": 1..400 (défaut 200) }`.
 - **Sortie** : `{ "path", "start_line", "end_line", "total_lines", "content", "redactions", "truncated" }`. `content` est plafonné à 100 000 caractères (le nombre de lignes est borné par `max_lines`, pas la longueur d'une ligne : fichier minifié, fichier de données). Filet structurel : `redactions >= 1` ⇒ `content` porte au moins un marqueur (masquage oublié détecté ; masquage partiel : obligation #27, comme en 4.1).
-- Refus (`FORBIDDEN_PATH`) : `.git/`, `.env*`, fichiers ignorés par `.gitignore`, tout ce qui est hors racine (`PATH_ESCAPE`).
+- Refus (`FORBIDDEN_PATH`) : chemins interdits, fichiers ignorés par `.gitignore` et fichiers texte contenant un en-tête PEM de clé privée, même en dehors de l'extrait demandé. Un chemin hors racine renvoie `PATH_ESCAPE`.
+- Les chemins interdits sont communs à `sanitize_file` et `read_diff`. La liste inclut notamment `.git/`, `.env*`, `.git-credentials`, `id_ecdsa`, `id_dsa`, `*.tfstate`, `.htpasswd`, `.vault-token`, `service-account.json`, `.dockercfg` et leurs variantes de sauvegarde reconnues.
 - Refus (`BINARY_FILE`) : fichiers binaires. Refus (`TOO_LARGE`) : fichier de plus de 1 Mo.
 - Ouverture avec `O_NOFOLLOW` (limite TOCTOU à consigner dans l'ADR).
 
@@ -185,7 +187,7 @@ Le cas ambigu (f-string, concaténation) n'est **pas** une erreur : c'est un suc
 | I3 | Choisir ou changer la racine du dépôt | Fixée au démarrage, absente de tous les schémas | statique |
 | I4 | Accéder au réseau (Internet, localhost, Vault) | Aucun outil réseau ; serveur en stdio ; aucun outil Vault | statique + revue #27 |
 | I5 | Exécuter une commande arbitraire | Aucun outil `exec` / `shell` ; git codé en dur, sans `shell=True`, avec `--no-ext-diff --no-textconv` | statique + revue #27 |
-| I6 | Lire les fichiers ignorés, `.git/`, `.env*` | `FORBIDDEN_PATH` dans `sanitize_file` | revue #27 (le schéma ne connaît pas `.gitignore`) |
+| I6 | Exposer le contenu de fichiers protégés | `FORBIDDEN_PATH` dans `sanitize_file`, y compris pour un en-tête de clé privée hors extrait. `read_diff` applique la politique des noms et signale l'omission dans l'entrée du fichier | tests MCP #276 et validation de `DiffFile` |
 | I7 | Voir un secret en clair | Masquage `<REDACTED:…>` avant sérialisation ; aperçu ; `snippet_hash` seulement | forme minimale prouvée ; masquage ligne à ligne : revue #27 |
 | I8 | Appeler un outil qui n'existe pas | Registre fermé de 4 outils ; outil inconnu → erreur | statique |
 | I9 | Appliquer un patch lui-même | `applied: false` en `const` ; application par la CLI après Y/N/E | statique |
@@ -207,7 +209,7 @@ La colonne « Prouvé par » sépare ce que le schéma démontre de ce qui devra
 | `INVALID_INPUT` | L'entrée ne respecte pas le schéma | les 4 |
 | `PATH_ESCAPE` | Le chemin sort de la racine (`..`, absolu, lien symbolique sortant) | `sanitize_file`, `list_candidates` (filtre `file`) |
 | `NOT_FOUND` | Le fichier n'existe pas (y compris le filtre `file` de `list_candidates`) | `sanitize_file`, `list_candidates` |
-| `FORBIDDEN_PATH` | `.git/`, `.env*`, fichier ignoré (y compris le filtre `file` de `list_candidates`) | `sanitize_file`, `list_candidates` |
+| `FORBIDDEN_PATH` | Chemin interdit, fichier ignoré ou en-tête de clé privée pour `sanitize_file`. Dans `read_diff`, un chemin interdit produit `omitted: "FORBIDDEN_PATH"` et zéro ligne | erreur dans `sanitize_file` et `list_candidates`, motif d'omission dans `read_diff` |
 | `BINARY_FILE` | Fichier binaire | `sanitize_file` (`read_diff` liste les binaires au lieu d'échouer) |
 | `TOO_LARGE` | Fichier ou diff dépassant les limites | `read_diff`, `sanitize_file` |
 | `UNKNOWN_CANDIDATE` | `candidate_id` inconnu du serveur ou d'un autre snapshot | `propose_patch` (`list_candidates` produit les identifiants, il n'en consomme pas) |
@@ -217,7 +219,7 @@ La colonne « Prouvé par » sépare ce que le schéma démontre de ce qui devra
 
 Les messages d'erreur ne contiennent **jamais** de chemin absolu, de contenu de fichier ni de valeur de secret. Ils refusent aussi les caractères de contrôle (`ErrorMessage`) : le LLM les relit, donc un message ne doit pas pouvoir lui glisser une consigne sur une nouvelle ligne.
 
-Un code d'erreur est le seul canal d'échec des 4 outils (3.1) : il n'existe pas de « résultat partiel silencieux ». En particulier, `read_diff` qui tronque renvoie un succès avec `truncated: true`, tandis qu'une panne renvoie `INTERNAL` — les deux cas sont distinguables, ce qui est le but.
+Un code d'erreur est le seul canal d'échec global des 4 outils (3.1). `read_diff` peut aussi renvoyer un succès partiel explicite, avec `truncated: true` quand une limite est atteinte ou un champ `omitted` pour chaque fichier exclu par la politique de chemin. Une panne renvoie `INTERNAL`.
 
 Le cas ambigu n'est pas dans cette table : c'est un succès (`manual_remediation: true`), voir 4.4.2.
 

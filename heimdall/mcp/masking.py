@@ -269,10 +269,13 @@ _URL_USERINFO: Final[re.Pattern[str]] = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]{1,16}://)(?P<value>[^/@\s]{1,256})@"
 )
 
-# Toutes les balises bornent un bloc, mais seules celles des clés privées
-# déclenchent un masquage de type private_key.
+# RFC 7468 §3 : les tirets ne font pas partie de labelchar. Un tiret isolé
+# sépare deux groupes, ce qui distingue le label des cinq tirets de fermeture.
+# Les espaces multiples restent acceptés par tolérance.
+_PEM_LABEL_CHAR: Final[str] = r"[\x21-\x2c\x2e-\x7e]"
 _PEM_BOUNDARY: Final[re.Pattern[str]] = re.compile(
-    r"-----(?P<kind>BEGIN|END) +(?P<label>[A-Z0-9]+(?: +[A-Z0-9]+)*)-----"
+    rf"-----(?P<kind>BEGIN|END) +"
+    rf"(?P<label>(?:{_PEM_LABEL_CHAR}+(?:(?: +|-){_PEM_LABEL_CHAR}+)*)?)-----"
 )
 _PEM_METADATA: Final[re.Pattern[str]] = re.compile(
     r"(?:Proc-Type|DEK-Info|Version|Comment|Charset|MessageID|Hash):", re.IGNORECASE
@@ -863,6 +866,19 @@ def _pem_body_spans(
     return spans
 
 
+def _is_private_pem_label(label: str) -> bool:
+    normalized = " ".join(label.upper().replace("-", " ").split())
+    return f" {normalized}".endswith((" PRIVATE KEY", " PRIVATE KEY BLOCK"))
+
+
+def has_private_pem_header(text: str) -> bool:
+    """Reconnaît une ouverture de bloc de clé privée, même sans pied."""
+    return any(
+        marker.group("kind") == "BEGIN" and _is_private_pem_label(marker.group("label"))
+        for marker in _PEM_BOUNDARY.finditer(text)
+    )
+
+
 def _pem_spans(text: str) -> list[_Match]:
     """Masque les lignes de clé privée, même si une balise manque."""
     if "-----" not in text:
@@ -883,8 +899,7 @@ def _pem_spans(text: str) -> list[_Match]:
         previous_marker_end = boundary.end()
         if opened and line_start >= start and metadata_line:
             continue
-        label = " ".join(boundary.group("label").split())
-        private = f" {label}".endswith((" PRIVATE KEY", " PRIVATE KEY BLOCK"))
+        private = _is_private_pem_label(boundary.group("label"))
         ends_key = private and boundary.group("kind") == "END"
         if opened or ends_key:
             spans.extend(

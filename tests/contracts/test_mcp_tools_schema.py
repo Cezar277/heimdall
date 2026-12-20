@@ -130,6 +130,9 @@ VALID = [
     ("ReadDiffOutput", {"files": [{"file": "a/logo.png", "binary": True, "redactions": 0,
                                    "added_lines": []}],
                         "truncated": False}),
+    ("ReadDiffOutput", {"files": [{"file": ".env", "binary": False, "redactions": 0,
+                                   "added_lines": [], "omitted": "FORBIDDEN_PATH"}],
+                        "truncated": False}),
     # formes d'echec, acceptees par le wrapper de resultat PROPRE A L'OUTIL
     ("ReadDiffResult", {"files": [], "truncated": False}),
     ("ReadDiffResult", {"error": {"code": "NOT_A_GIT_REPO", "message": "Racine non versionnee."}}),
@@ -268,6 +271,11 @@ INVALID = [
 
 # Invariants conditionnels: (nom $defs, payload qui doit etre REJETE, motif attendu)
 CONDITIONAL_INVALID = [
+    ("DiffFile", {"file": ".env", "binary": False, "redactions": 0,
+                  "added_lines": [{"line": 1, "text": "exemple"}], "omitted": "FORBIDDEN_PATH"},
+     "maxItems"),
+    ("DiffFile", {"file": ".env", "binary": False, "redactions": 1,
+                  "added_lines": [], "omitted": "FORBIDDEN_PATH"}, "const"),
     # fichier binaire avec des lignes: le LLM pourrait le lire comme du code
     ("DiffFile", {"file": "logo.png", "binary": True, "redactions": 0,
                   "added_lines": [{"line": 1, "text": "x"}]},

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from support import mcp_contract
-from support.fake_secrets import FAKE_GITHUB_TOKEN
+from support.fake_secrets import FAKE_GITHUB_TOKEN, fake_pem_body
 from support.mcp_client import call_tool, tool_payload
 
 from heimdall.mcp.paths import confine
@@ -286,6 +286,14 @@ class SanitizeFileToolTests(FileRepoTestCase):
             "pgpass",
             "id_rsa",
             "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            ".git-credentials",
+            ".htpasswd",
+            ".vault-token",
+            ".dockercfg",
+            "service-account.json",
+            "infra/terraform.tfstate.backup",
             "server.pem",
             "private.key",
             ".npmrc",
@@ -314,6 +322,39 @@ class SanitizeFileToolTests(FileRepoTestCase):
                 self.write(path, "mot-de-passe-factice\n")
                 payload = self.read({"path": path})
                 self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
+
+    def test_private_key_header_outside_the_window_is_forbidden(self) -> None:
+        body = fake_pem_body(lines=2, width=24)
+        for label in (
+            "PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+            "X9.42 DH PRIVATE KEY",
+            "FOO-BAR PRIVATE KEY",
+            "EXAMPLE-PRIVATE-KEY",
+        ):
+            with self.subTest(label=label):
+                self.write("config.txt", f"exemple\n-----BEGIN {label}-----\n{body}\n")
+                for start_line in (1, 2, 3, 10):
+                    with self.subTest(start_line=start_line):
+                        payload = self.read(
+                            {"path": "config.txt", "start_line": start_line, "max_lines": 1}
+                        )
+                        self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
+                        self.assertEqual(mcp_contract.errors("SanitizeFileResult", payload), [])
+                        for line in body.splitlines():
+                            self.assertNotIn(line, str(payload))
+
+    def test_public_pem_headers_are_allowed_under_an_allowed_path(self) -> None:
+        for label in ("CERTIFICATE", "PUBLIC KEY", "X9.42 DH PUBLIC KEY"):
+            with self.subTest(label=label):
+                block = f"-----BEGIN {label}-----\nexemple\n-----END {label}-----"
+                self.write("config.txt", block + "\n")
+                self.assertEqual(self.read({"path": "config.txt"})["content"], block)
 
     def test_envelope_lookalike_is_overblocked(self) -> None:
         """`.envelope.py` n'est pas un `.env*` légitime à lire : le contrat
