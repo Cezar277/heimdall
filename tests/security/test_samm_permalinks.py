@@ -341,6 +341,7 @@ def test_t278_samm_permalinks_and_repin_procedure() -> None:
             "test_scan_diff_preserves_external_allowlist_path_scope",
             "test_scan_diff_shallow_clone_exits_two",
             "test_git_access_refuses_commit_1001",
+            "test_diff_blobs_checks_the_budget_and_stops_when_merge_candidates_are_exhausted",
             "test_scan_diff_reports_content_exclusions",
         },
     }
