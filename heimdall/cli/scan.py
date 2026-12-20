@@ -42,7 +42,7 @@ import stat
 import time
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
@@ -193,15 +193,15 @@ class ScanReport:
             type(self.scanned_files) is not int or self.scanned_files < 0
         ):
             raise ScanError(_MSG_INVALID_SCOPE)
-        if self.finding_commits and (
-            self.scope != SCOPE_DIFF
-            or len(self.finding_commits) != len(self.findings)
-            or any(
-                re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) is None
-                for commit in self.finding_commits
-            )
-        ):
+        if self.scope != SCOPE_DIFF and self.finding_commits:
             raise ScanError(_MSG_INVALID_SCOPE)
+        if self.scope == SCOPE_DIFF:
+            if len(self.finding_commits) != len(self.findings) or any(
+                not isinstance(commit, str)
+                or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit) is None
+                for commit in self.finding_commits
+            ):
+                raise ScanError(_MSG_INVALID_SCOPE)
 
     @property
     def ignored_count(self) -> int:
@@ -699,6 +699,33 @@ def _check_skip_budget(skipped: Sequence[ScanSkip]) -> None:
         raise ScanError(_MSG_TOO_MANY_FINDINGS)
 
 
+def _scan_blob(  # noqa: PLR0913 - accès, bornes et politique de contenu explicites
+    access: GitAccess,
+    change: StagedChange,
+    size: int,
+    deadline: float,
+    scanner: TargetScanner,
+    *,
+    strict: bool,
+    skipped: list[ScanSkip],
+) -> list[Finding]:
+    if size > MAX_FILE_BYTES:
+        skip_file(change.path, "too_large", strict=strict, skipped=skipped)
+        return []
+    data = access.blob_bytes(change.blob, timeout=_call_timeout(deadline))
+    if len(data) != size:
+        raise ScanError(_MSG_BLOB_CHANGED)
+    if len(data) > MAX_FILE_BYTES:
+        raise ScanError(_MSG_TOO_LARGE)
+    text = decode_text(data, strict=strict)
+    if text is None:
+        skip_file(change.path, "binary", strict=strict, skipped=skipped)
+        return []
+    text = prepare_text(text, change.path, strict=strict, skipped=skipped)
+    _check_skip_budget(skipped)
+    return scanner.scan(FileTarget(path=change.path, text=text))
+
+
 def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicites
     access: GitAccess,
     changes: Sequence[StagedChange],
@@ -730,12 +757,19 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
     )
     moteur = TargetScanner(engine)
     located: list[tuple[Finding, str]] = []
-    total = scanned = 0
+    traces: list[AllowlistTrace] = []
+    diff = commit_by_change is not None
+    by_blob = diff and not any(rule.paths for rule in allowlist.rules)
+    groups: dict[str | StagedChange, list[StagedChange]] = {}
     for change in changes:
-        size = access.blob_size(
-            change.blob,
-            timeout=_call_timeout(deadline),
-        )
+        groups.setdefault(change.blob if by_blob else change, []).append(change)
+    if diff and len(groups) > MAX_STAGED_FILES:
+        raise ScanError(_MSG_TOO_MANY_FILES)
+
+    total = scanned = 0
+    for paths in groups.values():
+        change = paths[0]
+        size = access.blob_size(change.blob, timeout=_call_timeout(deadline))
         # Plancher explicite : même si un `GitAccess` dérivé rendait une
         # taille négative, `total` ne doit jamais reculer (la borne de
         # volume serait sinon contournable). Zéro reste valide : un blob
@@ -745,50 +779,30 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
         total += size
         if total > MAX_STAGED_BYTES:
             raise ScanError(_MSG_TOO_LARGE)
-        if size > MAX_FILE_BYTES:
-            skip_file(change.path, "too_large", strict=strict, skipped=skipped)
-            _check_skip_budget(skipped)
-            continue
-        data = access.blob_bytes(
-            change.blob,
-            timeout=_call_timeout(deadline),
+        exclusions: list[ScanSkip] = []
+        findings = _scan_blob(
+            access, change, size, deadline, moteur, strict=strict, skipped=exclusions
         )
-        # La taille annoncée par `cat-file -s` est un oracle, pas une
-        # garantie : le contenu relu doit faire exactement cette taille.
-        # Un écart (store incohérent, objet remplacé) refuserait sinon un
-        # scan partiel ou ferait lire un blob au-delà de la borne 1 Mio.
-        if len(data) != size:
-            raise ScanError(_MSG_BLOB_CHANGED)
-        if len(data) > MAX_FILE_BYTES:
-            raise ScanError(_MSG_TOO_LARGE)
-        text = decode_text(data, strict=strict)
-        # Le texte n'est jamais retenu : chaque blob est lu, décodé, scanné
-        # puis oublié avant le suivant — au plus un blob (1 Mio) vit en
-        # mémoire, pas les 32 Mio du périmètre. `text`, `data` et `target`
-        # sont réassignés à chaque tour ; rien ne les accumule.
-        if text is None:
-            # Aucun texte à analyser : couverture partielle explicite, ou
-            # refus strict. Le contenu binaire n'est jamais déclaré propre.
-            skip_file(change.path, "binary", strict=strict, skipped=skipped)
-            _check_skip_budget(skipped)
-            continue
-        previous_skips = len(skipped)
-        text = prepare_text(text, change.path, strict=strict, skipped=skipped)
-        _check_skip_budget(skipped)
-        # `FileTarget` valide le chemin (contrat #14) : un chemin que le
-        # contrat ne sait pas représenter est une erreur, pas un fichier
-        # ignoré en silence.
-        target = FileTarget(path=change.path, text=text)
-        # Cible par cible, pas `scan_all` : le plafond Findings est vérifié
-        # par candidat dans le moteur (un seul blob dense ne fait jamais
-        # gonfler la liste), et ici entre cibles (l'accumulation sur tout
-        # le périmètre reste bornée). L'ordre de sortie reste celui de
-        # `scan_all` (même clé de tri ci-dessous).
-        commit = commit_by_change[change] if commit_by_change is not None else ""
-        located.extend((finding, commit) for finding in moteur.scan(target))
-        scanned += int(len(skipped) == previous_skips)
-        if len(located) > MAX_STAGED_FINDINGS:
+        blob_traces = engine.take_traces()
+        scanned += int(not exclusions)
+        if (
+            len(located) + len(paths) * len(findings) > MAX_STAGED_FINDINGS
+            or len(skipped) + len(paths) * len(exclusions) > MAX_STAGED_FINDINGS
+            or (diff and len(traces) + len(paths) * len(blob_traces) > MAX_STAGED_FINDINGS)
+        ):
             raise ScanError(_MSG_TOO_MANY_FINDINGS)
+        # Le moteur ne conserve que des empreintes. Copier les résultats
+        # pour les autres chemins du blob ne relit pas le contenu.
+        for location in paths:
+            commit = commit_by_change[location] if commit_by_change is not None else ""
+            if location == change:
+                located.extend((item, commit) for item in findings)
+                skipped.extend(exclusions)
+                traces.extend(blob_traces)
+            else:
+                located.extend((replace(item, file=location.path), commit) for item in findings)
+                skipped.extend(replace(item, file=location.path) for item in exclusions)
+                traces.extend(replace(item, file=location.path) for item in blob_traces)
     located.sort(
         key=lambda item: (
             item[0].file,
@@ -799,7 +813,7 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
     )
     findings = [finding for finding, _ in located]
     commits = tuple(commit for _, commit in located) if commit_by_change is not None else ()
-    return findings, tuple(engine.traces), commits, scanned
+    return findings, tuple(traces), commits, scanned
 
 
 def _collect_staged(
@@ -923,7 +937,7 @@ def _collect_diff(
     commits = access.commits_in_range(
         base_sha, head_sha, max_commits=MAX_DIFF_COMMITS, timeout=_call_timeout(deadline)
     )
-    by_change = _diff_blobs(access, commits, allowlist, deadline)
+    by_change = _diff_blobs(access, commits, deadline)
     skipped: list[ScanSkip] = []
     findings, traces, finding_commits, scanned = _scan_changes(
         access,
@@ -954,29 +968,31 @@ def _collect_diff(
 
 def _diff_blobs(
     access: GitAccess,
-    commits: Sequence[tuple[str, str | None]],
-    allowlist: Allowlist,
+    commits: Sequence[tuple[str, tuple[str, ...]]],
     deadline: float,
 ) -> dict[StagedChange, str]:
-    # En l'absence de règle liée à un chemin, un résultat par SHA suffit.
-    # Une règle externe liée à un chemin doit être évaluée pour chaque
-    # emplacement : une exception ciblée ne couvre pas une copie ailleurs.
-    path_sensitive = any(rule.paths for rule in allowlist.rules)
-    seen: set[tuple[str, str]] = set()
     by_change: dict[StagedChange, str] = {}
     total = 0
-    for commit, parent in commits:
-        changes = access.commit_changes(commit, parent, timeout=_call_timeout(deadline))
+    for commit, parents in commits:
+        first = parents[0] if parents else None
+        changes = access.commit_changes(commit, first, timeout=_call_timeout(deadline))
         total += len(changes)
+        # Un blob hérité à l'identique de l'un des parents n'est pas une
+        # modification de la fusion elle-même. Les parents hors base sont
+        # parcourus séparément, y compris les commits des branches fusionnées.
+        for parent in parents[1:]:
+            if not changes:
+                break
+            other = access.commit_changes(commit, parent, timeout=_call_timeout(deadline))
+            total += len(other)
+            if total > MAX_DIFF_CHANGES:
+                raise ScanError(_MSG_TOO_MANY_FILES)
+            other_changes = set(other)
+            changes = [change for change in changes if change in other_changes]
         if total > MAX_DIFF_CHANGES:
             raise ScanError(_MSG_TOO_MANY_FILES)
         for change in changes:
-            key = (change.blob, change.path if path_sensitive else "")
-            if key not in seen:
-                seen.add(key)
-                by_change[change] = commit
-                if len(by_change) > MAX_STAGED_FILES:
-                    raise ScanError(_MSG_TOO_MANY_FILES)
+            by_change.setdefault(change, commit)
     return by_change
 
 

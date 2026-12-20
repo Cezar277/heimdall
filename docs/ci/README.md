@@ -13,8 +13,9 @@ heimdall scan --ci --diff "origin/<branche-cible>" --no-allowlist --strict --jso
 
 ## Ce que fait le mode `--ci --diff REF`
 
-- **Différentiel** : chaque commit de `REF..HEAD` est comparé à son premier
-  parent, ou à un arbre vide pour un commit racine. Le parcours suit les
+- **Différentiel** : chaque commit de `REF..HEAD` est comparé à ses parents,
+  ou à un arbre vide pour un commit racine. Une fusion ne signale que
+  les blobs modifiés par rapport à tous ses parents. Le parcours suit les
   branches fusionnées et détecte aussi un secret retiré dans un commit suivant.
 - **Headless** : aucun dialogue, aucun LLM, aucun réseau. Le verdict est le
   code de sortie : `0` propre, `1` secret(s) détecté(s), `2` erreur

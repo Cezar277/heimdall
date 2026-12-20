@@ -250,6 +250,22 @@ def test_scan_diff_follows_a_merged_branch_and_scans_merge_changes(git_repo: Git
     assert document["finding_commits"] == [merge_commit, side_commit]
 
 
+def test_scan_diff_does_not_report_a_blob_inherited_from_the_target(git_repo: GitRepo) -> None:
+    _base_and_feature(git_repo)
+    git_repo.write("feature.py", "x = 2\n")
+    _commit(git_repo, "feature change")
+    git_repo.git("checkout", "-q", "main")
+    git_repo.write("target.py", f'AWS = "{FAKE_AWS_KEY}"\n')
+    _commit(git_repo, "target change")
+    git_repo.git("update-ref", "refs/remotes/origin/main", "main")
+    git_repo.git("checkout", "-q", "feature")
+    git_repo.git("merge", "--no-ff", "--no-edit", "main")
+
+    result = _run("scan", "--ci", "--diff", "origin/main", "--json", str(git_repo.root))
+    assert result.exit_code == EXIT_CLEAN
+    assert json.loads(result.stdout)["findings"] == []
+
+
 def test_scan_diff_scans_a_root_commit_in_the_range(git_repo: GitRepo) -> None:
     _base_and_feature(git_repo)
     git_repo.git("checkout", "-q", "--orphan", "new-history")
@@ -306,6 +322,45 @@ def test_scan_diff_preserves_external_allowlist_path_scope(git_repo: GitRepo) ->
     assert document["count"] == document["ignored_count"] == 1
     assert document["findings"][0]["file"] == "app.py"
     assert document["traces"][0]["file"] == "fixture.py"
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_scan_diff_reports_a_copied_or_renamed_secret_at_each_path(
+    git_repo: GitRepo, rename: bool
+) -> None:
+    _base_and_feature(git_repo)
+    content = f'AWS = "{FAKE_AWS_KEY}"\n'
+    git_repo.write("first.py", content)
+    _commit(git_repo, "first path")
+    first = git_repo.git_output("rev-parse", "HEAD").strip()
+    if rename:
+        git_repo.git("mv", "first.py", "second.py")
+    else:
+        git_repo.write("second.py", content)
+    _commit(git_repo, "second path")
+    second = git_repo.git_output("rev-parse", "HEAD").strip()
+
+    result = _run("scan", "--ci", "--diff", "origin/main", "--json", str(git_repo.root))
+    assert result.exit_code == EXIT_FINDINGS
+    document = json.loads(result.stdout)
+    assert [finding["file"] for finding in document["findings"]] == ["first.py", "second.py"]
+    assert document["finding_commits"] == [first, second]
+    assert "1 fichier(s) analysé(s)" in result.stderr
+
+
+def test_scan_diff_reports_sha256_commits() -> None:
+    repo = GitRepo("heimdall-diff-sha256-", object_format="sha256")
+    try:
+        _base_and_feature(repo)
+        repo.write("fixture.py", f'AWS = "{FAKE_AWS_KEY}"\n')
+        _commit(repo, "fixture")
+        sha = repo.git_output("rev-parse", "HEAD").strip()
+        result = _run("scan", "--ci", "--diff", "origin/main", "--json", str(repo.root))
+        assert result.exit_code == EXIT_FINDINGS
+        assert len(sha) == 64
+        assert json.loads(result.stdout)["finding_commits"] == [sha]
+    finally:
+        repo.close()
 
 
 def test_scan_diff_clean_branch_exits_zero(git_repo: GitRepo) -> None:
@@ -615,18 +670,64 @@ def test_scan_diff_refuses_truncated_history(
     assert result.exit_code == EXIT_ERROR
 
 
-def test_scan_diff_refuses_oversized_blob_without_strict_flag(
-    git_repo: GitRepo, monkeypatch: pytest.MonkeyPatch
+def test_git_access_refuses_commit_1001(git_repo: GitRepo) -> None:
+    _base_and_feature(git_repo)
+    assert GIT is not None
+    base = git_repo.git_output("rev-parse", "HEAD").strip()
+    parent = base
+    commands = []
+    for index in range(1, 1002):
+        commands.append(
+            f"commit refs/heads/generated\nmark :{index}\n"
+            "committer Test <test@example.invalid> 1700000000 +0000\n"
+            f"data 1\nx\nfrom {parent}\n\n"
+        )
+        parent = f":{index}"
+    commands.append("reset refs/heads/at-limit\nfrom :1000\n\n")
+    imported = subprocess.run(  # noqa: S603 - argv figé, aucun shell
+        [GIT, "-C", str(git_repo.root), "fast-import", "--quiet"],
+        input="".join(commands),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert imported.returncode == 0, imported.stderr
+    access = GitAccess(git_repo.root)
+    limit = scan_module.MAX_DIFF_COMMITS
+    head = access.resolve_commit("at-limit")
+    assert len(access.commits_in_range(base, head, max_commits=limit)) == limit
+    with pytest.raises(ToolFailure):
+        access.commits_in_range(base, access.resolve_commit("generated"), max_commits=limit)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    ("reason", "tolerant_exit"), [("too_large", EXIT_ERROR), ("binary", EXIT_FINDINGS)]
+)
+def test_scan_diff_reports_content_exclusions(
+    git_repo: GitRepo,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    tolerant_exit: int,
+    strict: bool,
 ) -> None:
     _base_and_feature(git_repo)
     git_repo.write("fixture.py", f'AWS = "{FAKE_AWS_KEY}"\n')
-    git_repo.write("large.py", "# example\n" * 10)
+    if reason == "too_large":
+        git_repo.write("excluded.dat", "# example\n" * 10)
+        monkeypatch.setattr(scan_module, "MAX_FILE_BYTES", 64)
+    else:
+        git_repo.write_bytes("excluded.dat", b"\x00")
     _commit(git_repo, "fixtures")
-    monkeypatch.setattr(scan_module, "MAX_FILE_BYTES", 64)
 
-    result = _run("scan", "--ci", "--diff", "origin/main", "--json", str(git_repo.root))
-    assert result.exit_code == EXIT_ERROR
+    args = ("scan", "--ci", "--diff", "origin/main", "--json", str(git_repo.root))
+    result = _run(*args, "--strict") if strict else _run(*args)
+    assert result.exit_code == (EXIT_ERROR if strict else tolerant_exit)
+    if strict:
+        assert not result.stdout
+        return
     document = json.loads(result.stdout)
     assert not document["complete"]
     assert document["count"] == 1
-    assert document["skipped"] == [{"file": "large.py", "reason": "too_large", "line": None}]
+    assert document["skipped"] == [{"file": "excluded.dat", "reason": reason, "line": None}]

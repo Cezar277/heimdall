@@ -177,14 +177,18 @@ séparateur `--` est accepté par le git de CI et figé par un test e2e
 (`tests/test_mcp_units.py`).
 
 En mode `--ci --diff REF`, Git énumère les commits accessibles depuis
-`HEAD` et absents de l'historique de `REF`. Heimdall compare chaque
-commit à son premier parent, ou à un arbre vide pour un commit racine.
-Le parcours suit toutes les branches d'une fusion et analyse les blobs
-entiers. Un secret commité puis retiré d'une ligne, ou d'un fichier
+`HEAD` et absents de l'historique de `REF`. Heimdall compare un commit
+ordinaire à son parent, un commit racine à un arbre vide et un commit de
+fusion à chacun de ses parents. Une fusion ne signale que les blobs
+modifiés par rapport à tous ses parents. Les commits des branches
+fusionnées dans la plage sont parcourus séparément. Un secret commité puis
+retiré d'une ligne, ou d'un fichier
 supprimé ensuite, reste détecté dans le commit qui contenait le blob.
-Un même SHA de blob est scanné une fois et associé au premier commit
-rencontré. Quand une allowlist externe contient des règles de chemin, le
-même blob est aussi évalué aux autres chemins pour respecter leur portée.
+Un même SHA de blob est scanné une fois. Le rapport indique chaque chemin
+observé et le premier commit dans lequel le blob a été ajouté ou modifié
+à ce chemin, y compris les chemins historiques après un renommage.
+Quand une allowlist externe contient des règles de chemin, le même blob
+est évalué à chaque chemin pour respecter leur portée.
 
 `REF` et `HEAD` sont résolus en SHA. Un `HEAD` qui bouge pendant
 l'analyse, un clone superficiel ou une référence absente entraîne le
@@ -244,7 +248,8 @@ taille négative est également refusée ; zéro reste valide (blob vide, aucun
 candidat).
 
 En `--diff`, la plage est aussi limitée à 1 000 commits et à 10 000
-changements de blobs avant déduplication. Dépasser l'une de ces bornes,
+changements de blobs cumulés dans les comparaisons aux parents.
+Dépasser l'une de ces bornes,
 le budget de 1 000 blobs à analyser ou les limites de taille fait
 échouer le scan avec le code 2. Sans `--strict`, un blob de plus de
 1 Mio figure parmi les exclusions d'un rapport partiel, même si d'autres

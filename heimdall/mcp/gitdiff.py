@@ -827,8 +827,8 @@ class GitAccess:
         *,
         max_commits: int,
         timeout: float = GIT_TIMEOUT_SECONDS,
-    ) -> list[tuple[str, str | None]]:
-        """Liste base..head, parents avant enfants, avec le premier parent."""
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """Liste base..head avec leurs parents, les ancêtres avant les descendants."""
         base_sha = _checked_object(base)
         head_sha = _checked_object(head)
         raw = self._read_capped(
@@ -853,9 +853,7 @@ class GitAccess:
                 commit, *parents = entry.decode("ascii").split()
             except (UnicodeDecodeError, ValueError):
                 raise ToolFailure("INTERNAL") from None
-            commits.append(
-                (_checked_object(commit), _checked_object(parents[0]) if parents else None)
-            )
+            commits.append((_checked_object(commit), tuple(map(_checked_object, parents))))
         return commits
 
     def require_full_history(self, *, timeout: float = GIT_TIMEOUT_SECONDS) -> None:
