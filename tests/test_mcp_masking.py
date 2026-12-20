@@ -60,16 +60,38 @@ class PemMaskingTests(unittest.TestCase):
     def test_public_certificate_is_not_treated_as_private_armor(self) -> None:
         body = fake_pem_body(1, width=12)
         certificate = ["-----BEGIN CERTIFICATE-----", body, "-----END CERTIFICATE-----"]
-        preceding = "-----BEGIN PRIVATE KEY-----"
-        lines = [preceding, body, *certificate]
-        self.assertEqual(
-            masking.mask_lines(lines),
-            [
-                f"<REDACTED:private_key:len={len(preceding)}>",
-                f"<REDACTED:private_key:len={len(body)}>",
-                *certificate,
-            ],
-        )
+        self.assertEqual(masking.mask_lines(certificate), certificate)
+
+    def test_public_armor_does_not_close_private_key(self) -> None:
+        begin = "-----BEGIN PRIVATE KEY-----"
+        end = "-----END PRIVATE KEY-----"
+        public_begin = "-----BEGIN CERTIFICATE-----"
+        public_end = "-----END CERTIFICATE-----"
+        first, middle, last = fake_pem_body(lines=3, width=12).splitlines()
+        for leading in ([begin, first, public_begin], [begin + public_begin, first]):
+            for trailing in ([], [end]):
+                with self.subTest(same_line=len(leading) == 2, complete=bool(trailing)):
+                    lines = [*leading, middle, public_end, last, *trailing]
+                    masked, _ = masking.mask_text("\n".join(lines))
+                    masked_lines = masking.mask_lines(lines)
+                    self.assertEqual(len(masked_lines), len(lines))
+                    for output in (masked, "\n".join(masked_lines)):
+                        for item in (first, middle, last, public_begin, public_end):
+                            self.assertNotIn(item, output)
+
+    def test_orphan_footer_only_masks_the_contiguous_suffix(self) -> None:
+        first, last = fake_pem_body(lines=2, width=12).splitlines()
+        prose = "note: conserver cette ligne"
+        footer = "-----END PRIVATE KEY-----"
+        lines = [first, prose, last, footer]
+        expected = [
+            first,
+            prose,
+            f"<REDACTED:private_key:len={len(last)}>",
+            f"<REDACTED:private_key:len={len(footer)}>",
+        ]
+        self.assertEqual(masking.mask_lines(lines), expected)
+        self.assertEqual(masking.mask_text("\n".join(lines)), ("\n".join(expected), 2))
 
     def test_slashes_in_bare_dense_tokens_and_paths(self) -> None:
         token = fake_pem_body(2).splitlines()[1]
@@ -80,6 +102,7 @@ class PemMaskingTests(unittest.TestCase):
         for line in (
             "/home/user/very/long/project/src/module.py",
             "/usr/local/share/example/toolkit/data/config",
+            "/Home/User/Projects/MyApp/src/Component",
             "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z",
             "import './Source/Module/Transport/HttpClient.ts'",
             "https://example.com/a/b/c",
@@ -87,6 +110,18 @@ class PemMaskingTests(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 self.assertEqual(masking.mask_text(line), (line, 0))
+
+    def test_lowercase_slash_tokens_and_low_entropy_legacy_token(self) -> None:
+        segments = [
+            line.replace("/", "").replace("+", "").lower()[:18]
+            for line in fake_pem_body(3).splitlines()
+        ]
+        token = "/".join(segments)
+        self.assertEqual(
+            masking.mask_text(token), (f"<REDACTED:generic_secret:len={len(token)}>", 1)
+        )
+        low_entropy = "a" * 40
+        self.assertEqual(masking.mask_text(low_entropy), (low_entropy, 0))
 
     def test_long_slash_sequence_preserves_preexisting_segment_masking(self) -> None:
         token = fake_pem_body(1).replace("/", "+")

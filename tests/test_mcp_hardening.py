@@ -299,6 +299,17 @@ class MaskingPerformanceTests(unittest.TestCase):
                     [f"<REDACTED:private_key:len={len(line)}>" for line in body_lines],
                 )
 
+    def test_many_dense_slash_tokens_are_masked_in_time(self) -> None:
+        token = fake_pem_body(2).splitlines()[1]
+        repetitions = 10_000
+        text = "\n".join([token] * repetitions)
+        started = time.process_time()
+        masked, count = masking.mask_text(text)
+        elapsed = time.process_time() - started
+        self.assertLess(elapsed, 1.5, f"masquage des jetons trop lent : {elapsed:.3f}s CPU")
+        self.assertEqual(count, repetitions)
+        self.assertNotIn(token, masked)
+
     def test_define_calls_on_a_64k_line_complete_in_time(self) -> None:
         for call, prefix in (
             ("define(a, b);", "define(a, "),

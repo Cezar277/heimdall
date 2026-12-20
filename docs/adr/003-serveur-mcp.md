@@ -192,10 +192,14 @@ sont masqués ligne par ligne avant sérialisation, avec le type
 `private_key` pour les balises, les métadonnées et le corps. Avec une
 seule balise visible, le masqueur protège les lignes contiguës de
 base64 et de métadonnées du côté du corps, même si elles sont courtes.
-Les balises de certificat public délimitent des blocs séparés et
-n'activent pas ce masquage. Un extrait sans aucune balise reste soumis
-aux règles génériques. La règle des jetons denses accepte `/` tout en
-conservant le découpage historique pour les chemins et URL reconnus.
+Une balise publique à l'intérieur d'un bloc privé fait partie du
+contenu masqué. Seule une balise de fin privée ferme ce bloc. Les
+certificats publics seuls et les extraits sans balise privée relèvent
+des règles génériques. La règle des jetons denses accepte `/` et
+conserve le découpage historique pour les URL et les chemins identifiés
+par leur préfixe ou leur extension, sans distinction de casse.
+La fusion conserve la priorité des règles avec une recherche de
+recouvrement logarithmique par candidat.
 
 **Correctif V-06 (pentest)** : pour `define(...)`, le préfixe et la valeur
 sont lus séparément. Une valeur entre guillemets s'arrête au premier

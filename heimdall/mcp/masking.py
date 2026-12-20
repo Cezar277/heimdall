@@ -14,7 +14,6 @@ historique de conversation Ollama.
 
 import math
 import re
-from bisect import bisect_right
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -333,6 +332,10 @@ _BARE_DENSE_TOKEN: Final[re.Pattern[str]] = re.compile(
 )
 _BARE_DENSE_LEGACY_TOKEN: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_~+.=-])[A-Za-z0-9_~+.=]{32,512}(?![A-Za-z0-9_~+.=-])"
+)
+_DENSE_PATH: Final[re.Pattern[str]] = re.compile(
+    r"(?:/|\.\.?/)(?:[A-Za-z0-9._]+/)+[A-Za-z0-9._]+/?"
+    r"|(?:[A-Za-z0-9._]+/)+[A-Za-z0-9_]+\.[A-Za-z0-9_]{1,8}"
 )
 
 # Une valeur qui n'est qu'une référence d'environnement n'est pas un secret.
@@ -882,15 +885,16 @@ def _pem_spans(text: str) -> list[_Match]:
                 _pem_body_spans(
                     text[start : boundary.start()],
                     start,
-                    complete=opened and ends_key,
+                    complete=opened,
                     from_end=ends_key and not opened,
                 )
             )
-        if private:
+        if opened or private:
             spans.append(
                 _Match(boundary.start(), boundary.end(), "private_key", len(boundary.group()))
             )
-        opened = private and not ends_key
+        if private:
+            opened = not ends_key
         start = boundary.end()
     if opened:
         spans.extend(_pem_body_spans(text[start:], start, complete=False))
@@ -904,19 +908,8 @@ def _bare_dense_matches(text: str) -> list[_Match]:
         value = candidate.group()
         if "/" not in value:
             continue
-        path_like = (
-            "." in value
-            or (
-                value.islower()
-                and (value.startswith("/") or "/" in value.partition("/")[2])
-                and "+" not in value
-                and "=" not in value
-            )
-            or (
-                value.startswith("//")
-                and candidate.start() > 0
-                and text[candidate.start() - 1] == ":"
-            )
+        path_like = _DENSE_PATH.fullmatch(value) is not None or (
+            value.startswith("//") and candidate.start() > 0 and text[candidate.start() - 1] == ":"
         )
         if not path_like and shannon_entropy(value) >= MIN_BARE_DENSE_BITS:
             slash_tokens.append(
@@ -943,11 +936,30 @@ def _span_match(match: re.Match[str], group: str, secret_type: str) -> _Match:
     return _Match(match.start(group), match.end(group), secret_type, len(match.group(group)))
 
 
-def _overlaps(candidate: _Match, kept: list[_Match]) -> bool:
-    """True si le candidat recouvre un masquage déjà retenu."""
-    return any(
-        candidate.start < kept_item.end and kept_item.start < candidate.end for kept_item in kept
-    )
+class _MaskCoverage:
+    """Arbre de Fenwick des fins maximales, indexé par début d'intervalle."""
+
+    def __init__(self, groups: list[list[_Match]]) -> None:
+        positions = sorted(
+            {point for group in groups for item in group for point in (item.start, item.end)}
+        )
+        self._indices = {pos: index for index, pos in enumerate(positions, start=1)}
+        self._max_ends = [0] * (len(positions) + 1)
+
+    def overlaps(self, candidate: _Match) -> bool:
+        # Seuls les masques commençant strictement avant la fin comptent.
+        index = self._indices[candidate.end] - 1
+        while index:
+            if self._max_ends[index] > candidate.start:
+                return True
+            index -= index & -index
+        return False
+
+    def add(self, match: _Match) -> None:
+        index = self._indices[match.start]
+        while index < len(self._max_ends):
+            self._max_ends[index] = max(self._max_ends[index], match.end)
+            index += index & -index
 
 
 def _uncovered_define_spans(defines: list[_Match], kept: list[_Match]) -> list[_Match]:
@@ -990,10 +1002,9 @@ def _iter_matches(text: str) -> list[_Match]:
     reconstruction du texte. Les spans de define complètent les intervalles
     déjà masqués sans écarter les fragments sensibles qui restent découverts.
     """
-    pem = _pem_spans(text)
-    pem_ends = [item.end for item in pem]
     defines = _define_spans(text)
     groups: list[list[_Match]] = [
+        _pem_spans(text),
         [
             _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
             for match in _AUTH_HEADER.finditer(text)
@@ -1064,22 +1075,17 @@ def _iter_matches(text: str) -> list[_Match]:
         _bare_known_matches(text),
         _bare_dense_matches(text),
     ]
+    coverage = _MaskCoverage(groups)
     kept: list[_Match] = []
     for group in groups:
-        if group is defines:
-            if defines:
-                kept.extend(_uncovered_define_spans(defines, kept + pem))
-            continue
-        for candidate in group:
-            # Les lignes PEM sont déjà ordonnées et protégées en entier.
-            if pem:
-                index = bisect_right(pem_ends, candidate.start)
-                if index < len(pem) and pem[index].start < candidate.end:
-                    continue
-            if _overlaps(candidate, kept):
+        candidates = (
+            _uncovered_define_spans(defines, kept) if group is defines and defines else group
+        )
+        for candidate in candidates:
+            if coverage.overlaps(candidate):
                 continue
             kept.append(candidate)
-    kept.extend(pem)
+            coverage.add(candidate)
     kept.sort(key=lambda item: item.start)
     return kept
 
