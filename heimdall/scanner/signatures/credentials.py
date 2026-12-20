@@ -8,20 +8,26 @@ from heimdall.scanner.errors import ScanError
 from heimdall.scanner.signatures.model import Rule, RuleMatch, make_rule
 
 _KEY_MATERIAL = r"(?:private|signing|encryption|master|access)[_-]?key"
+_PASS_NAME = r"pass(?:phrase)?"
 _COMPONENT_PREFIX = r"(?:[A-Za-z0-9_.-]{0,48}[_.-])?"
 _NAME = (
     r"[A-Za-z0-9_.-]{0,48}"
     r"(?:password(?!less)|passwd|pwd|secret|token(?!izer)|api[_-]?key"
     r"|auth(?!or(?:s|ity|ities)?(?![A-Za-z0-9])))"
     r"[A-Za-z0-9_.-]{0,48}"
-    rf"|{_COMPONENT_PREFIX}(?:pass(?:phrase)?|{_KEY_MATERIAL})"
+    rf"|{_COMPONENT_PREFIX}(?:{_PASS_NAME}|{_KEY_MATERIAL})"
 )
 _FILE_KEY: Final[re.Pattern[str]] = re.compile(
-    rf"(?:^|[_.-])(?:{_KEY_MATERIAL}|credentials?)\Z", re.IGNORECASE
+    rf"(?:^|[_.-])(?:{_PASS_NAME}|{_KEY_MATERIAL}|credentials?)\Z", re.IGNORECASE
 )
+_PATH_COMPONENT = r"[A-Za-z0-9_.-][A-Za-z0-9_. -]*"
 _FILE_REFERENCE: Final[re.Pattern[str]] = re.compile(
-    r"(?:(?:\.\.?|~)[\\/]|[A-Za-z]:[\\/]|/(?:etc|home|opt|run|srv|tmp|usr|var)/)"
-    r"|(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:env|json|key|pem|pfx|toml|txt|ya?ml)\Z",
+    r"(?:(?:\.\.?|~|\.config|\.ssh)[\\/]|[A-Za-z]:[\\/]"
+    r"|/(?:app|etc|home|mnt|opt|root|run|secrets|srv|tmp|usr|var|workspace)/)"
+    rf"(?:{_PATH_COMPONENT}[\\/])*{_PATH_COMPONENT}/?"
+    r"|\.env(?:\.[A-Za-z0-9_-]+)?"
+    rf"|/?(?:{_PATH_COMPONENT}[\\/])*{_PATH_COMPONENT}"
+    r"\.(?:env|ini|json|key|pem|pfx|toml|txt|ya?ml)",
     re.IGNORECASE,
 )
 _FUNCTION_REFERENCE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
@@ -73,7 +79,8 @@ class LiteralRule(Rule):
         for match in super().matches(line):
             value = match.group("value")
             if _FILE_KEY.search(match.group("key")) and (
-                _FILE_REFERENCE.match(value) or (not quoted and _FUNCTION_REFERENCE.match(value))
+                _FILE_REFERENCE.fullmatch(value)
+                or (not quoted and _FUNCTION_REFERENCE.match(value))
             ):
                 continue
             if _literal_value(value, quoted=quoted):

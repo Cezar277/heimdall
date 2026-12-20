@@ -118,6 +118,52 @@ def test_v02_contextual_signatures_capture_the_whole_literal(
     assert [(match.secret_type, match.value) for match in matches] == [("credential", value)]
 
 
+def test_v02_singular_credential_accepts_both_quote_styles() -> None:
+    value = fake_token("", 15)
+    for line in (f'{{"credential": "{value}"}}', f"credential: '{value}'"):
+        assert [(match.secret_type, match.value) for match in find_signature_matches(line)] == [
+            ("credential", value)
+        ]
+
+
+@pytest.mark.parametrize("quote", ['"', "'", ""])
+@pytest.mark.parametrize(
+    ("name", "path"),
+    [
+        ("DB_PASS", "/etc/app/creds.json"),
+        ("passphrase", "./app/creds.txt"),
+        ("private_key", "/app/keys/server.pem"),
+        ("credentials", "/secrets/creds.json"),
+        ("credentials", "/root/.config/gcloud/credentials.json"),
+        ("private_key", "/mnt/keys/current"),
+        ("credentials", ".env"),
+        ("private_key", ".ssh/id_rsa"),
+        ("passphrase", "creds.ini"),
+        ("signing_key", "/custom/keys/active.pem"),
+    ],
+)
+def test_v02_contextual_signatures_ignore_file_references(name: str, path: str, quote: str) -> None:
+    assert not tuple(find_line_matches(f"{name} = {quote}{path}{quote}"))
+
+
+def test_v02_file_filter_preserves_slashes_in_literals() -> None:
+    sample = fake_token("", 24)
+    value = f"/{sample[:12]}/{sample[12:]}"
+    assert [match.value for match in find_signature_matches(f'PRIVATE_KEY="{value}"')] == [value]
+
+
+def test_v02_contextual_signatures_scan_long_dotted_configuration() -> None:
+    statement = 'app.section.setting = "ordinary-mode"; '
+    prefix = statement * (HOSTILE_LENGTH // len(statement))
+    line = prefix + 'config.section.DB_PASS = "FAKE!sample#42"'
+    started = time.process_time()
+    matches = find_signature_matches(line)
+    assert time.process_time() - started < REDOS_BUDGET_SECONDS
+    assert [(match.secret_type, match.value) for match in matches] == [
+        ("credential", "FAKE!sample#42")
+    ]
+
+
 @pytest.mark.parametrize(
     "line",
     [

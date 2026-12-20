@@ -58,8 +58,12 @@ et `smtp-pass`, ainsi que les clés `private`, `signing`, `encryption`,
 par le composant `secret`. `credential` et `credentials` exigent une
 valeur citée. Les familles `public_key`, `primary_key` et `cache_key`
 ne déclenchent pas cette signature contextuelle. Les références
-manifestes à des fichiers sont filtrées pour les nouveaux noms de
-clés et d'identifiants.
+manifestes à des fichiers sont filtrées pour les nouveaux noms
+`pass`, `passphrase`, les clés ciblées et les identifiants. Le filtre
+reconnaît les chemins explicites vers des dossiers usuels, les
+extensions de configuration et les formes telles que `.env` et
+`.ssh/id_rsa`. Une valeur contenant une barre oblique peut rester un
+secret et suit alors le filtre d'entropie.
 
 Le seuil contextuel de 1,5 bit par octet s'applique à la valeur citée
 capturée en entier, avec sa ponctuation, dès quatre caractères. Les

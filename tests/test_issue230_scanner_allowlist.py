@@ -35,6 +35,13 @@ from heimdall.scanner.signatures.service_tokens import PREFIXES
 from heimdall.vault.atomic import _get_git_toplevel, is_git_tracked
 
 FAKE_PASSWORD = "FAKE-only!42#local"  # noqa: S105 - marqueur synthétique explicite
+_V02_LITERALS = (
+    ("DB_PASS", FAKE_PASSWORD),
+    ("passphrase", "sample-phrase-for-tests-only-7"),
+    ("PRIVATE_KEY", fake_token("", 15)),
+    ("credentials", fake_token("", 15)),
+)
+_V02_POSITIVES = [(f'{name}="{value}"', "credential") for name, value in _V02_LITERALS]
 
 
 def _short_token(index: int, length: int) -> str:
@@ -56,10 +63,7 @@ def _positives() -> list[tuple[str, str]]:
         ),
         ("Authorization: Bearer " + fake_token("", 18), "authorization"),
         ('PASSWORD="changeme"', "credential"),
-        (f'DB_PASS="{FAKE_PASSWORD}"', "credential"),
-        ('passphrase: "sample-phrase-for-tests-only-7"', "credential"),
-        (f'PRIVATE_KEY="{fake_token("", 15)}"', "credential"),
-        (f'credentials="{fake_token("", 15)}"', "credential"),
+        *_V02_POSITIVES,
     ]
     values += [
         (f"opaque {_short_token(index, length)}", "high_entropy_base64")
@@ -110,30 +114,36 @@ def test_synthetic_corpus_recall_and_precision() -> None:
     assert precision >= 0.95, false_positives
 
 
-@pytest.mark.parametrize("line,kind", _positives()[:15])
+@pytest.mark.parametrize("line,kind", _positives()[:15] + _V02_POSITIVES)
 def test_contextual_and_service_signatures_emit_no_raw_value(line: str, kind: str) -> None:
     hasher = SnippetHasher(key=b"T" * 32)
     findings = SignatureEngine(hasher).analyser(FileTarget("config.txt", line))
     assert any(finding.type == kind for finding in findings)
     assert all(len(finding.snippet_hash) == 64 for finding in findings)
-    assert FAKE_PASSWORD not in json.dumps([finding.as_dict() for finding in findings])
+    serialized = json.dumps([finding.as_dict() for finding in findings])
+    raw_values = [
+        match.value for match in find_signature_matches(line) if match.secret_type == kind
+    ]
+    assert raw_values
+    assert all(value not in serialized for value in raw_values)
 
 
-def test_v02_allowlist_evaluates_the_complete_contextual_literal() -> None:
+@pytest.mark.parametrize(("name", "value"), _V02_LITERALS)
+def test_v02_allowlist_evaluates_the_complete_contextual_literal(name: str, value: str) -> None:
     hasher = SnippetHasher(key=b"T" * 32)
     allowlist = Allowlist(
         [
             AllowlistRule(
                 name="synthetic-context",
                 description="Valeur synthétique de ce fichier de test",
-                exact_keywords=(FAKE_PASSWORD,),
+                exact_keywords=(value,),
                 paths=("fixtures/config.txt",),
                 secret_types=("credential",),
             )
         ]
     )
     engine = SignatureEngine(hasher, allowlist=allowlist)
-    line = f'DB_PASS="{FAKE_PASSWORD}"'
+    line = f'{name}="{value}"'
     assert not engine.analyser(FileTarget("fixtures/config.txt", line))
     assert [trace.rule for trace in engine.traces] == ["synthetic-context"]
 
@@ -141,8 +151,13 @@ def test_v02_allowlist_evaluates_the_complete_contextual_literal() -> None:
     assert len(findings) == 1
     finding = findings[0]
     assert finding.type == "credential"
-    assert finding.entropy == round(shannon_entropy(FAKE_PASSWORD.encode()), 4)
-    assert FAKE_PASSWORD not in json.dumps(finding.as_dict())
+    assert finding.entropy == round(shannon_entropy(value.encode()), 4)
+    assert value not in json.dumps(finding.as_dict())
+
+    variant = f'{name}="{value}!suite"'
+    assert [
+        finding.type for finding in engine.analyser(FileTarget("fixtures/config.txt", variant))
+    ] == ["credential"]
 
 
 def test_short_token_adjustment_can_be_disabled_or_tightened() -> None:
