@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from collections.abc import Iterator
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from support.git_repo import GIT, GitRepo
@@ -26,7 +28,7 @@ from heimdall.cli.scan import (
     collect,
 )
 from heimdall.mcp.errors import ToolFailure
-from heimdall.mcp.gitdiff import GitAccess
+from heimdall.mcp.gitdiff import GitAccess, StagedChange
 from heimdall.scanner.errors import ScanError
 
 #: Exemple officiel de la documentation AWS : jamais une clé fonctionnelle.
@@ -686,19 +688,40 @@ def test_git_access_refuses_commit_1001(git_repo: GitRepo) -> None:
     commands.append("reset refs/heads/at-limit\nfrom :1000\n\n")
     imported = subprocess.run(  # noqa: S603 - argv figé, aucun shell
         [GIT, "-C", str(git_repo.root), "fast-import", "--quiet"],
-        input="".join(commands),
+        input="".join(commands).encode("ascii"),
         capture_output=True,
-        text=True,
         timeout=30,
         check=False,
     )
-    assert imported.returncode == 0, imported.stderr
+    assert imported.returncode == 0, imported.stderr.decode("utf-8", errors="replace")
     access = GitAccess(git_repo.root)
     limit = scan_module.MAX_DIFF_COMMITS
     head = access.resolve_commit("at-limit")
     assert len(access.commits_in_range(base, head, max_commits=limit)) == limit
     with pytest.raises(ToolFailure):
         access.commits_in_range(base, access.resolve_commit("generated"), max_commits=limit)
+
+
+@pytest.mark.parametrize("max_changes", [1, 2], ids=["over-budget", "no-candidates"])
+def test_diff_blobs_checks_the_budget_and_stops_when_merge_candidates_are_exhausted(
+    monkeypatch: pytest.MonkeyPatch, max_changes: int
+) -> None:
+    access = Mock(spec=GitAccess)
+    access.commit_changes.side_effect = [
+        [StagedChange("first.py", "a" * 40)],
+        [StagedChange("second.py", "b" * 40)],
+    ]
+    monkeypatch.setattr(scan_module, "MAX_DIFF_CHANGES", max_changes)
+    parents = ("1" * 40, "2" * 40, "3" * 40)
+    commits = [("4" * 40, parents)]
+    deadline = time.monotonic() + 10
+
+    if max_changes == 1:
+        with pytest.raises(ScanError):
+            scan_module._diff_blobs(access, commits, deadline)
+    else:
+        assert scan_module._diff_blobs(access, commits, deadline) == {}
+    assert [call.args[1] for call in access.commit_changes.call_args_list] == list(parents[:2])
 
 
 @pytest.mark.parametrize("strict", [False, True])
