@@ -8,31 +8,31 @@ Heimdall fournit deux modèles de pipeline à copier dans le dépôt à protége
 Les deux exécutent le même verdict :
 
 ```sh
-heimdall scan --ci --diff "origin/<branche-cible>" --no-allowlist --json
+heimdall scan --ci --diff "origin/<branche-cible>" --no-allowlist --strict --json
 ```
 
 ## Ce que fait le mode `--ci --diff REF`
 
-- **Différentiel** : `git diff REF...HEAD` (trois points) part de l'ancêtre
-  commun. Seuls les blobs ajoutés ou modifiés par la branche courante sont
-  scannés ; un secret déjà présent sur la branche cible n'est pas re-signalé,
-  un secret supprimé par la branche courante n'a plus de blob à scanner.
+- **Différentiel** : chaque commit de `REF..HEAD` est comparé à son premier
+  parent, ou à un arbre vide pour un commit racine. Le parcours suit les
+  branches fusionnées et détecte aussi un secret retiré dans un commit suivant.
 - **Headless** : aucun dialogue, aucun LLM, aucun réseau. Le verdict est le
   code de sortie : `0` propre, `1` secret(s) détecté(s), `2` erreur
   d'outillage (historique incomplet, référence absente, blob illisible…).
 - **Sans exclusion de chemin** : `vendor/`, les lockfiles et les fichiers
   générés sont scannés s'ils changent. Un binaire connu est refusé (code 2),
   jamais sauté en silence.
-- **Borné** : 1 000 fichiers, 32 Mio, 10 000 Findings, 120 s (mêmes bornes
-  que `--staged`). Au-delà, code 2, jamais un rapport tronqué présenté comme
-  complet.
+- **Borné** : 1 000 commits, 10 000 changements avant déduplication,
+  1 000 blobs analysés, 1 Mio par blob, 32 Mio cumulés, 10 000 Findings et
+  120 s. Tout dépassement entraîne le code 2.
 - **JSON** : `--json` écrit le contrat `heimdall.scan.v1` sur stdout, avec
-  `scope: "diff"`. Aucun secret n'y figure : seulement des empreintes HMAC.
+  `scope: "diff"`. `finding_commits` donne le SHA correspondant à chaque
+  finding, dans le même ordre. Les valeurs sont représentées par des empreintes HMAC.
 
 ## Les quatre pièges à éviter
 
-1. **Clone superficiel** : sans historique complet, git ne trouve pas
-   l'ancêtre commun et le scan sort en 2. Les modèles imposent
+1. **Clone superficiel** : le scan sort en 2, même si les deux références
+   sont disponibles. Les modèles imposent
    `fetch-depth: 0` (GitHub) et `GIT_DEPTH: "0"` (GitLab). Ne pas les
    retirer pour gagner du temps : un job vert sur un historique incomplet
    serait un faux négatif.
@@ -48,12 +48,10 @@ heimdall scan --ci --diff "origin/<branche-cible>" --no-allowlist --json
    heimdall scan --ci --diff origin/main \
      --config /opt/heimdall/allowlist.toml --json
    ```
-4. **Merge non-squash** : `--diff` ne juge que l'état **final** de la branche
-   (`merge-base...HEAD`). Un secret introduit puis supprimé ou réécrit dans un
-   commit intermédiaire n'apparaît pas dans le diff final ; il reste dans
-   l'historique de la branche et peut atterrir dans `main` via un merge
-   non-squash. Imposer le squash-merge ou compléter par
-   `heimdall deep-scan` (#108–#110) pour les projets en merge-commit.
+4. **Historique hors plage** : utiliser `heimdall deep-scan --ci` (#108–#110)
+   pour auditer aussi les commits déjà intégrés et les autres références.
+   Préférer le squash-merge pour éviter de transférer les commits intermédiaires
+   dans la branche cible.
 
 ## GitHub Actions
 
@@ -83,11 +81,10 @@ remplacer `<sha>`. Le job :
 
 ```sh
 git fetch origin main
-heimdall scan --ci --diff origin/main --no-allowlist --json
+heimdall scan --ci --diff origin/main --no-allowlist --strict --json
 echo $?   # 0 propre, 1 secret, 2 outillage
 ```
 
-Pour l'acceptation « repo piégé rouge / repo propre vert », ajouter un
-secret synthétique sur une branche et vérifier le code 1, puis le retirer et
-vérifier le code 0. Les tests `tests/test_cli_scan_diff.py` couvrent ces deux
-cas, le clone superficiel, le JSON et les bornes.
+Les tests `tests/test_cli_scan_diff.py` vérifient le code 1 pour un secret
+synthétique ajouté puis retiré, le code 0 pour une branche propre et le
+code 2 quand l'historique est incomplet ou dépasse les bornes.

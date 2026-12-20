@@ -43,7 +43,7 @@ Références :
 heimdall scan [CHEMIN]              # arbre de travail (tolérance tracée)
 heimdall scan --staged [CHEMIN]     # blobs ajoutés ou modifiés dans l'index
 heimdall scan --ci [CHEMIN]         # mode CI headless (verdict = code de sortie)
-heimdall scan --ci --diff REF [CHEMIN]  # merge-base(REF, HEAD)...HEAD
+heimdall scan --ci --diff REF [CHEMIN]  # chaque commit de REF..HEAD
 heimdall scan --json [CHEMIN]       # rapport JSON sur stdout
 heimdall scan --no-gitignore [CHEMIN]  # parcours intégral de l'arbre
 ```
@@ -51,7 +51,7 @@ heimdall scan --no-gitignore [CHEMIN]  # parcours intégral de l'arbre
 | Option | Effet |
 | --- | --- |
 | `--staged` | change le **périmètre** : les blobs **ajoutés ou modifiés** de l'index git, lus blob par blob, **sans aucune exclusion de chemin** (les `.gitignore` n'ont aucun effet) |
-| `--diff REF` | change le **périmètre** : les blobs **ajoutés ou modifiés** entre l'ancêtre commun de `REF` et `HEAD` et `HEAD` (trois points). Exige `--ci`, incompatible avec `--staged` ; aucune exclusion de chemin |
+| `--diff REF` | scanne les blobs **ajoutés ou modifiés** par chaque commit de `REF..HEAD`. Exige `--ci`, incompatible avec `--staged` ; aucune exclusion de chemin |
 | `--no-gitignore` | désactive les **exclusions Git sûres** du mode arbre : les entrées non suivies ignorées par un `.gitignore` sont aussi scannées. Sans effet en `--staged` et `--diff` |
 | `--ci` | mode **headless** : aucun dialogue, aucun LLM, aucun réseau ; le verdict est le code de sortie, et un résumé déterministe est écrit sur stderr (secrets ignorés par l'allowlist, bases VCS élaguées et entrées `.gitignore` écartées) |
 | `--json` | le rapport humain est remplacé par le document JSON `heimdall.scan.v1` (stdout) ; inclut les traces et décomptes d'allowlist (#24) ; les erreurs restent sur stderr |
@@ -127,7 +127,7 @@ bibliothèque (`Scanner`, #22), hors contrat hook/CI.
 | --- | --- | --- |
 | `working-tree` (défaut) | l'arbre de travail, avec exclusions de contenu tracées | base VCS et entrées non suivies ignorées par `.gitignore`. Les fichiers suivis sont examinés même s'ils correspondent à un motif Git ; binaires, liens et contenus hors borne sont tracés ou refusés avec `--strict`. Les erreurs de lecture restent en code 2. |
 | `staged` (`--staged`) | le contenu indexé de chaque fichier ajouté ou modifié | aucune exclusion de chemin ; exclusions de contenu tracées ou refusées avec `--strict` |
-| `diff` (`--ci --diff REF`) | les blobs ajoutés ou modifiés entre `merge-base(REF, HEAD)` et `HEAD` | aucune exclusion de chemin ; suppressions et gitlinks ignorés ; exclusions de contenu tracées ou refusées avec `--strict` |
+| `diff` (`--ci --diff REF`) | les blobs ajoutés ou modifiés par chaque commit de `REF..HEAD` | aucune exclusion de chemin ; suppressions et gitlinks sans blob ignorés ; dépassements de taille refusés ; autres exclusions de contenu tracées ou refusées avec `--strict` |
 
 « Aucune exclusion de chemin » n'implique pas une analyse des binaires ou
 des portions hors borne. Dans les trois périmètres, ces exclusions ont une
@@ -176,20 +176,22 @@ ni 1. Les appels `cat-file` sont figés (`cat-file <mode> -- <sha>`) : le
 séparateur `--` est accepté par le git de CI et figé par un test e2e
 (`tests/test_mcp_units.py`).
 
-En mode `--ci --diff REF`, la comparaison est **différentielle** :
-`git diff REF...HEAD` part de l'ancêtre commun (trois points), donc seuls
-les changements de la branche courante sont jugés. Un secret présent sur la
-branche cible mais absent de la branche courante n'est pas dans le diff ;
-un secret supprimé par la branche courante n'a plus de blob à scanner. Le
-blob entier est analysé, pas seulement les lignes ajoutées. La référence
-est validée puis résolue en SHA avant tout appel git ; `HEAD` est figé en
-SHA et re-résolu après l'analyse (s'il a bougé, code 2). Un clone
-superficiel sans ancêtre commun fait échouer git : code 2, jamais 0. Une
-référence égale à `HEAD` (`--diff HEAD`) produit une **plage vide** et donc
-un verdict 0 : c'est une misconfiguration, pas un scan complet — utiliser
-la branche cible (`origin/main`). Les modèles [`docs/ci/`](ci/README.md)
-imposent `fetch-depth: 0` / `GIT_DEPTH: 0`. En `--ci --diff`, la
-configuration du dépôt ne peut pas
+En mode `--ci --diff REF`, Git énumère les commits accessibles depuis
+`HEAD` et absents de l'historique de `REF`. Heimdall compare chaque
+commit à son premier parent, ou à un arbre vide pour un commit racine.
+Le parcours suit toutes les branches d'une fusion et analyse les blobs
+entiers. Un secret commité puis retiré d'une ligne, ou d'un fichier
+supprimé ensuite, reste détecté dans le commit qui contenait le blob.
+Un même SHA de blob est scanné une fois et associé au premier commit
+rencontré. Quand une allowlist externe contient des règles de chemin, le
+même blob est aussi évalué aux autres chemins pour respecter leur portée.
+
+`REF` et `HEAD` sont résolus en SHA. Un `HEAD` qui bouge pendant
+l'analyse, un clone superficiel ou une référence absente entraîne le
+code 2. Sur un clone complet, `--diff HEAD` produit une plage vide et
+un verdict 0. Pour vérifier une branche, indiquez sa cible, par exemple
+`origin/main`. Les modèles [`docs/ci/`](ci/README.md) imposent
+`fetch-depth: 0` / `GIT_DEPTH: 0`. En `--ci --diff`, la configuration du dépôt ne peut pas
 s'auto-attester : utiliser `--no-allowlist` (verdict maximal) ou `--config`
 vers un fichier **hors du dépôt**. Le mode est strictement headless : aucun
 LLM n'est appelé.
@@ -240,6 +242,13 @@ taille (et rester sous 1 Mio). Un écart — store incohérent, objet échangé 
 est refusé (code 2) avant tout décodage, jamais scanné partiellement. Une
 taille négative est également refusée ; zéro reste valide (blob vide, aucun
 candidat).
+
+En `--diff`, la plage est aussi limitée à 1 000 commits et à 10 000
+changements de blobs avant déduplication. Dépasser l'une de ces bornes,
+le budget de 1 000 blobs à analyser ou les limites de taille fait
+échouer le scan avec le code 2. Sans `--strict`, un blob de plus de
+1 Mio figure parmi les exclusions d'un rapport partiel, même si d'autres
+blobs ont été analysés.
 
 Les trois périmètres ont aussi une **deadline globale** de 120 s :
 [`MAX_TREE_SECONDS`](../heimdall/cli/scan.py) en arbre (vérifiée entre chaque
@@ -357,8 +366,11 @@ Finding v1 (#14). Il porte aussi `complete`, `skipped_count` et `skipped`
 (bases VCS élaguées par le mode arbre) et `git_ignored` (entrées non suivies
 ignorées par un `.gitignore` du dépôt). Les deux compteurs valent toujours 0
 en `--staged` et `--diff` ; `git_ignored` vaut aussi 0 avec `--no-gitignore`.
-En mode `--diff`, `scope` vaut `"diff"`. Il n'y a rien d'autre : pas de valeur
-de secret, pas de champ libre, pas d'extrait de ligne.
+En mode `--diff`, `scope` vaut `"diff"` et `finding_commits` contient
+un SHA de commit par élément de `findings`, dans le même ordre. Les
+consommateurs vérifient que cette liste a exactement `count` éléments si
+elle est présente. Le rapport texte indique aussi le commit de chaque
+finding. Les findings excluent les valeurs en clair et les extraits de ligne.
 
 Le contrat machine est figé par [`schemas/scan.schema.json`](../schemas/scan.schema.json)
 (draft 2020-12) : objet fermé (`additionalProperties: false`), `schema` en
@@ -421,15 +433,10 @@ document si `count != len(findings)` (contrainte explicitée dans la
   commité n'est pas re-détecté par `--staged` (c'est le rôle de
   `heimdall scan` sur l'arbre de travail, et de `--ci --diff` pour les
   changements d'une branche, #37).
-- **`--diff` ne juge que le tip de la branche** : `git diff base...HEAD`
-  compare l'état **final**, pas chaque commit intermédiaire. Un secret
-  introduit puis supprimé ou réécrit dans un commit intermédiaire n'apparaît
-  pas dans le diff final ; il reste dans l'historique de la branche et peut
-  atterrir dans `main` si le merge n'est pas un squash. Pour couvrir
-  l'historique, compléter par `heimdall deep-scan` (#108–#110) ou imposer le
-  squash-merge. C'est une limite de conception du mode différentiel : le
-  hook local `--staged` voit chaque commit, mais il est contournable
-  (`--no-verify`), donc la CI reste la barrière opposable.
+- **`--diff` couvre la plage de la branche**. Pour contrôler aussi
+  l'historique déjà présent sur la cible et les autres références accessibles,
+  compléter par `heimdall deep-scan --ci` (#108–#110). Le squash-merge
+  évite de transférer les commits intermédiaires dans la cible.
 - Un chemin de fichier doit être représentable dans le contrat
   [Finding v1](contracts/finding.md) : au-delà de **4096 caractères**, le
   scan est refusé (code 2), jamais un chemin tronqué. Un nom **non-UTF8**

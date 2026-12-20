@@ -2097,6 +2097,8 @@ def test_scan_schema_refuses_invalid_documents() -> None:
         dict(base, vcs_ignored="1"),
         dict(base, git_ignored=-1),
         dict(base, git_ignored="1"),
+        dict(base, finding_commits=[]),
+        dict(base, scope="diff", finding_commits=["not-a-sha"]),
     ):
         assert not validator.is_valid(invalide), invalide
     # `count` cohérent avec `findings` : inexprimable en JSON Schema pur,

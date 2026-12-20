@@ -746,8 +746,6 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
         if total > MAX_STAGED_BYTES:
             raise ScanError(_MSG_TOO_LARGE)
         if size > MAX_FILE_BYTES:
-            if commit_by_change is not None:
-                raise ScanError(_MSG_TOO_LARGE)
             skip_file(change.path, "too_large", strict=strict, skipped=skipped)
             _check_skip_budget(skipped)
             continue
@@ -774,6 +772,7 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
             skip_file(change.path, "binary", strict=strict, skipped=skipped)
             _check_skip_budget(skipped)
             continue
+        previous_skips = len(skipped)
         text = prepare_text(text, change.path, strict=strict, skipped=skipped)
         _check_skip_budget(skipped)
         # `FileTarget` valide le chemin (contrat #14) : un chemin que le
@@ -787,7 +786,7 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
         # `scan_all` (même clé de tri ci-dessous).
         commit = commit_by_change[change] if commit_by_change is not None else ""
         located.extend((finding, commit) for finding in moteur.scan(target))
-        scanned += 1
+        scanned += int(len(skipped) == previous_skips)
         if len(located) > MAX_STAGED_FINDINGS:
             raise ScanError(_MSG_TOO_MANY_FINDINGS)
     located.sort(

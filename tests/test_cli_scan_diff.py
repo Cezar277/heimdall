@@ -294,6 +294,7 @@ def test_scan_diff_preserves_external_allowlist_path_scope(git_repo: GitRepo) ->
     config = git_repo.root.parent / "team.toml"
     config.write_text(
         '[allowlist]\nversion = "1"\n[[allowlist.rules]]\nname = "fixture"\n'
+        'description = "synthetic example"\n'
         f'exact_keywords = ["{FAKE_AWS_KEY}"]\npaths = ["fixture.py"]\n',
         encoding="utf-8",
     )
@@ -623,5 +624,9 @@ def test_scan_diff_refuses_oversized_blob_without_strict_flag(
     _commit(git_repo, "fixtures")
     monkeypatch.setattr(scan_module, "MAX_FILE_BYTES", 64)
 
-    result = _run("scan", "--ci", "--diff", "origin/main", str(git_repo.root))
+    result = _run("scan", "--ci", "--diff", "origin/main", "--json", str(git_repo.root))
     assert result.exit_code == EXIT_ERROR
+    document = json.loads(result.stdout)
+    assert not document["complete"]
+    assert document["count"] == 1
+    assert document["skipped"] == [{"file": "large.py", "reason": "too_large", "line": None}]

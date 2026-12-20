@@ -273,6 +273,8 @@ def scan(  # noqa: PLR0913, PLR0917
         exit_code = (
             EXIT_FINDINGS if report.findings else EXIT_CLEAN if report.complete else EXIT_ERROR
         )
+        if diff is not None and any(item.reason == "too_large" for item in report.skipped):
+            exit_code = EXIT_ERROR
     except (ScanError, ToolFailure) as exc:
         # Erreur d'outillage : le périmètre n'a pas été analysé en entier.
         # Jamais 0, jamais 1 : c'est 2 (REQ-SEC-07). L'écriture est
