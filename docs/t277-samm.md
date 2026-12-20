@@ -1,0 +1,6 @@
+# T277 — preuve SAMM des signatures contextuelles V-02
+
+| Exigence | Menace STRIDE | Mise en œuvre | Vérification |
+|---|---|---|---|
+| [#277](https://github.com/Cezar277/heimdall/issues/277) — signaler les affectations sous les nouveaux noms sensibles | Divulgation d'un secret non détecté | [Noms sensibles bornés et filtre des références de fichier](https://github.com/Cezar277/heimdall/blob/1eb4a0b7821ddcb183a02eafce38979830c8fac5/heimdall/scanner/signatures/credentials.py#L12) | [Détection de la valeur complète](https://github.com/Cezar277/heimdall/blob/1eb4a0b7821ddcb183a02eafce38979830c8fac5/tests/test_scanner_signatures.py#L113) et [exemples bénins](https://github.com/Cezar277/heimdall/blob/1eb4a0b7821ddcb183a02eafce38979830c8fac5/tests/test_scanner_signatures.py#L146) |
+| [#277](https://github.com/Cezar277/heimdall/issues/277) — évaluer le littéral entier et respecter l'allowlist | Divulgation d'une valeur brute ou exclusion trop large | [Entropie sur la valeur capturée, ponctuation comprise](https://github.com/Cezar277/heimdall/blob/1eb4a0b7821ddcb183a02eafce38979830c8fac5/heimdall/scanner/signatures/credentials.py#L48) | [Entropie du finding, correspondance exacte de l'allowlist et portée par chemin](https://github.com/Cezar277/heimdall/blob/1eb4a0b7821ddcb183a02eafce38979830c8fac5/tests/test_issue230_scanner_allowlist.py#L122) |
