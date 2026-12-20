@@ -8,17 +8,17 @@ from heimdall.scanner.errors import ScanError
 from heimdall.scanner.signatures.model import Rule, RuleMatch, make_rule
 
 _KEY_MATERIAL = r"(?:private|signing|encryption|master|access)[_-]?key"
-_PASS_NAME = r"pass(?:phrase)?"
+_PHRASE_NAME_COMPONENT = r"pass(?:phrase)?"
 _COMPONENT_PREFIX = r"(?:[A-Za-z0-9_.-]{0,48}[_.-])?"
 _NAME = (
     r"[A-Za-z0-9_.-]{0,48}"
     r"(?:password(?!less)|passwd|pwd|secret|token(?!izer)|api[_-]?key"
     r"|auth(?!or(?:s|ity|ities)?(?![A-Za-z0-9])))"
     r"[A-Za-z0-9_.-]{0,48}"
-    rf"|{_COMPONENT_PREFIX}(?:{_PASS_NAME}|{_KEY_MATERIAL})"
+    rf"|{_COMPONENT_PREFIX}(?:{_PHRASE_NAME_COMPONENT}|{_KEY_MATERIAL})"
 )
 _FILE_KEY: Final[re.Pattern[str]] = re.compile(
-    rf"(?:^|[_.-])(?:{_PASS_NAME}|{_KEY_MATERIAL}|credentials?)\Z", re.IGNORECASE
+    rf"(?:^|[_.-])(?:{_PHRASE_NAME_COMPONENT}|{_KEY_MATERIAL}|credentials?)\Z", re.IGNORECASE
 )
 _PATH_COMPONENT = r"[A-Za-z0-9_.-][A-Za-z0-9_. -]*"
 _FILE_REFERENCE: Final[re.Pattern[str]] = re.compile(
