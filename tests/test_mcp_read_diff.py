@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from support import mcp_contract
-from support.fake_secrets import FAKE_GITHUB_TOKEN
+from support.fake_secrets import FAKE_GITHUB_TOKEN, fake_pem_body
 from support.mcp_client import call_tool, tool_payload
 
 from heimdall.mcp.paths import is_rel_path
@@ -117,7 +117,36 @@ class ReadDiffToolTests(GitRepoTestCase):
                 },
             )
         self.assertNotIn(line, json.dumps(payload, ensure_ascii=False))
+        self.assertNotIn("omitted", files["README.md"])
         self.assertEqual(files["README.md"]["added_lines"], [{"line": 2, "text": "ligne lisible"}])
+
+    def test_punctuated_private_pem_labels_are_masked_under_allowed_paths(self) -> None:
+        body = fake_pem_body(lines=2, width=24)
+        labels = ("X9.42 DH PRIVATE KEY", "FOO-BAR PRIVATE KEY", "EXAMPLE-PRIVATE-KEY")
+        paths = {f"notes/{index}.txt": label for index, label in enumerate(labels)}
+        for path, label in paths.items():
+            self.write(path, f"-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+        self.stage(*paths)
+
+        payload = self.call_read_diff()
+        self.assertEqual(mcp_contract.errors("ReadDiffResult", payload), [])
+        files = {entry["file"]: entry for entry in payload["files"]}
+        self.assertEqual(set(files), set(paths))
+        serialized = json.dumps(payload)
+        for line in body.splitlines():
+            self.assertNotIn(line, serialized)
+        for path, label in paths.items():
+            with self.subTest(label=label):
+                entry = files[path]
+                self.assertNotIn("omitted", entry)
+                self.assertEqual(entry["redactions"], 4)
+                self.assertEqual(
+                    entry["added_lines"][1:3],
+                    [
+                        {"line": number, "text": "<REDACTED:private_key:len=24>"}
+                        for number in (2, 3)
+                    ],
+                )
 
     def test_added_lines_are_listed_with_line_numbers(self) -> None:
         """Fait quand (#74) : le diff indexé est lu sur un repo d'exemple."""
