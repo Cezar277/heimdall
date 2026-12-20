@@ -739,6 +739,8 @@ def _define_quoted_span(
 
 def _define_spans(text: str) -> list[_Match]:
     """Repère les valeurs sans relire un suffixe à chaque préfixe."""
+    if "(" not in text:
+        return []
     spans: list[_Match] = []
     scanned = protected_end = -1
     prefixes = list(_DEFINE_ASSIGNMENT.finditer(text))
@@ -863,6 +865,8 @@ def _pem_body_spans(
 
 def _pem_spans(text: str) -> list[_Match]:
     """Masque les lignes de clé privée, même si une balise manque."""
+    if "-----" not in text:
+        return []
     spans: list[_Match] = []
     start = 0
     opened = False
@@ -906,7 +910,8 @@ def _pem_spans(text: str) -> list[_Match]:
 def _bare_dense_matches(text: str) -> list[_Match]:
     """Ajoute les jetons avec barre oblique en conservant le filet historique."""
     slash_tokens: list[_Match] = []
-    for candidate in _BARE_DENSE_TOKEN.finditer(text):
+    candidates = _BARE_DENSE_TOKEN.finditer(text) if "/" in text else ()
+    for candidate in candidates:
         value = candidate.group()
         if "/" not in value:
             continue
@@ -1005,6 +1010,9 @@ def _iter_matches(text: str) -> list[_Match]:
     déjà masqués sans écarter les fragments sensibles qui restent découverts.
     """
     defines = _define_spans(text)
+    # Ces délimiteurs sont obligatoires dans les motifs correspondants.
+    has_url = "://" in text
+    has_long_option = "--" in text
     groups: list[list[_Match]] = [
         _pem_spans(text),
         [
@@ -1014,12 +1022,12 @@ def _iter_matches(text: str) -> list[_Match]:
         ],
         [
             span
-            for match in _URL_CREDENTIALS.finditer(text)
+            for match in (_URL_CREDENTIALS.finditer(text) if has_url else ())
             for span in _url_credential_spans(match)
         ],
         [
             _span_match(match, "value", "url_userinfo")
-            for match in _URL_USERINFO.finditer(text)
+            for match in (_URL_USERINFO.finditer(text) if has_url else ())
             if _url_userinfo_looks_secret(match.group("value"))
         ],
         [
@@ -1045,17 +1053,17 @@ def _iter_matches(text: str) -> list[_Match]:
         defines,
         [
             span
-            for match in _CLI_SECRET_OPTION.finditer(text)
+            for match in (_CLI_SECRET_OPTION.finditer(text) if has_long_option else ())
             for span in _cli_secret_option_spans(match)
         ],
         [
             span
-            for match in _CLI_UNCLOSED_QUOTED_OPTION.finditer(text)
+            for match in (_CLI_UNCLOSED_QUOTED_OPTION.finditer(text) if has_long_option else ())
             for span in _unclosed_quoted_spans(match)
         ],
         [
             span
-            for match in _CLI_USER_PASSWORD.finditer(text)
+            for match in (_CLI_USER_PASSWORD.finditer(text) if "-u" in text else ())
             for span in _cli_user_password_spans(match)
         ],
         [
