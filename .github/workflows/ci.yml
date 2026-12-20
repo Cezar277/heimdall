@@ -118,6 +118,15 @@ jobs:
             const { data: pr } = await github.rest.pulls.get({
               owner, repo, pull_number: prNumber,
             });
+            // Une approbation peut être traitée après le merge de la PR. Dans
+            // ce cas, merge_commit_sha désigne le commit de main et refs/pull/
+            // <n>/merge a disparu : ne pas publier de check sur main.
+            if (pr.state !== 'open' || pr.merged) {
+              core.notice('PR déjà fermée ou mergée : aucun check CI (/ci) à publier.');
+              core.setOutput('has_pr', 'false');
+              core.setOutput('run_tests', 'false');
+              return;
+            }
             if (!pr.head.repo || pr.head.repo.fork) {
               core.notice('PR de fork ignorée : /ci ne lance pas de code de fork.');
               core.setOutput('has_pr', 'false');

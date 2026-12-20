@@ -138,6 +138,23 @@ def test_integrite_du_check_publie() -> None:
     assert "createForIssueComment" not in ACTIVE
 
 
+def test_pr_fermee_ou_mergee_ne_publie_pas_de_check() -> None:
+    """Une review traitée après le merge ne doit pas polluer le check de main."""
+    resolve = _jobs()["resolve"]
+    fetch = resolve.index("const { data: pr } = await github.rest.pulls.get")
+    guard = resolve.index("if (pr.state !== 'open' || pr.merged)")
+    fork = resolve.index("if (!pr.head.repo || pr.head.repo.fork)", guard)
+    merge_sha = resolve.index("const mergeSha = pr.merge_commit_sha")
+    create = resolve.index("github.rest.checks.create")
+
+    # La garde doit précéder toute exploitation du SHA et toute publication.
+    assert fetch < guard < fork < merge_sha < create
+    blocked = resolve[guard:fork]
+    assert "core.setOutput('has_pr', 'false')" in blocked
+    assert "core.setOutput('run_tests', 'false')" in blocked
+    assert "return;" in blocked
+
+
 def test_installation_verrouillee() -> None:
     assert "--require-hashes" in ACTIVE
     assert "--no-build-isolation" in ACTIVE
