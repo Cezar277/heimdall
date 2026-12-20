@@ -187,6 +187,22 @@ avec ses propres signatures et exclusions ; `_looks_like_secret` reste un filet
 conservateur indépendant, car `mask_text` couvre aussi des champs que le
 scanner ne produit pas.
 
+**Correctif V-04 (pentest, masquage PEM)** : les blocs de clés privées
+sont masqués ligne par ligne avant sérialisation, avec le type
+`private_key` pour les balises, les métadonnées et le corps. Avec une
+seule balise visible, le masqueur protège les lignes contiguës de
+base64 et de métadonnées du côté du corps, même si elles sont courtes.
+Une balise publique à l'intérieur d'un bloc privé fait partie du
+contenu masqué. Seule une balise de fin privée ferme ce bloc. Les
+certificats publics seuls et les extraits sans balise privée relèvent
+des règles génériques. La règle des jetons denses accepte `/` et
+conserve le découpage historique pour les URL et les chemins identifiés
+par une racine usuelle, un préfixe relatif explicite ou une extension,
+sans distinction de casse. Une barre oblique initiale seule ne suffit
+pas à identifier un chemin.
+La fusion conserve la priorité des règles avec une recherche de
+recouvrement logarithmique par candidat.
+
 **Correctif V-06 (pentest)** : pour `define(...)`, le préfixe et la valeur
 sont lus séparément. Une valeur entre guillemets s'arrête au premier
 guillemet fermant non échappé sur sa ligne. Le même lecteur analyse les

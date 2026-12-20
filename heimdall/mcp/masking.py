@@ -269,14 +269,15 @@ _URL_USERINFO: Final[re.Pattern[str]] = re.compile(
     r"(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]{1,16}://)(?P<value>[^/@\s]{1,256})@"
 )
 
-# En-tête de clé privée PEM (la valeur s'étale sur plusieurs lignes : chaque
-# ligne est masquée séparément, le marqueur suffit au LLM).
-_PEM_HEADER: Final[re.Pattern[str]] = re.compile(r"-----BEGIN[ A-Z0-9]*PRIVATE KEY(?: BLOCK)?-----")
-
-# Pied de clé privée PEM : structurel comme l'en-tête, masqué pour la même
-# raison (cohérence : un bloc dont le corps est masqué ne doit pas garder
-# ses deux balises en clair, le LLM n'en a pas besoin pour trier).
-_PEM_FOOTER: Final[re.Pattern[str]] = re.compile(r"-----END[ A-Z0-9]*PRIVATE KEY(?: BLOCK)?-----")
+# Toutes les balises bornent un bloc, mais seules celles des clés privées
+# déclenchent un masquage de type private_key.
+_PEM_BOUNDARY: Final[re.Pattern[str]] = re.compile(
+    r"-----(?P<kind>BEGIN|END) +(?P<label>[A-Z0-9]+(?: +[A-Z0-9]+)*)-----"
+)
+_PEM_METADATA: Final[re.Pattern[str]] = re.compile(
+    r"(?:Proc-Type|DEK-Info|Version|Comment|Charset|MessageID|Hash):", re.IGNORECASE
+)
+_STRICT_BASE64: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9+/=]+")
 
 # Jeton nu à préfixe connu : tableau JSON, secret collé seul, copier-coller
 # sans affectation. Sans `clé =` devant lui, aucune des règles ci-dessus ne
@@ -321,22 +322,23 @@ _BARE_KNOWN_TOKEN: Final[re.Pattern[str]] = re.compile(
 )
 
 # Jeton nu sans aucun indice (ni nom, ni préfixe) : il faut exiger plus
-# (32 caractères denses) pour ne pas masquer le code ordinaire. Le tiret
-# et la barre oblique sont exclus de la classe : un UUID (`8-4-4-4-12` à
-# tirets) ou une URL ne matchent jamais — pas de bruit. Un SHA de commit
-# copié dans un commentaire, lui, est masqué : c'est un faux positif
-# bénin assumé (le LLM juge sur la forme, l'humain valide).
+# (32 caractères denses) pour ne pas masquer le code ordinaire. La barre
+# oblique fait partie de l'alphabet base64. Les chemins et URL identifiés
+# gardent le comportement du motif historique, sans barre oblique.
 MIN_BARE_DENSE_LENGTH: Final[int] = 32
 MIN_BARE_DENSE_BITS: Final[float] = 3.9
 _BARE_DENSE_TOKEN: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_~+.=/\-])[A-Za-z0-9_~+.=/]{32,512}(?![A-Za-z0-9_~+.=/\-])"
+)
+_BARE_DENSE_LEGACY_TOKEN: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_~+.=-])[A-Za-z0-9_~+.=]{32,512}(?![A-Za-z0-9_~+.=-])"
 )
-
-# Alphabet base64 strict : dans un contexte PEM, une longue ligne de cet
-# alphabet est le corps d'une clé, pas un hash d'intégrité (`sha512-…`
-# contient un tiret, exclu d'ici).
-_PEM_BODY_MIN_LENGTH: Final[int] = 64
-_STRICT_BASE64: Final[re.Pattern[str]] = re.compile(r"\A[A-Za-z0-9+/=]+\Z")
+_DENSE_PATH: Final[re.Pattern[str]] = re.compile(
+    r"(?:\.\.?/|/(?:bin|dev|etc|home|lib|lib64|media|mnt|opt|proc|root|run|"
+    r"sbin|srv|sys|tmp|users|usr|var|workspace)/)(?:[A-Za-z0-9._]+/)+[A-Za-z0-9._]+/?"
+    r"|/?(?:[A-Za-z0-9._]+/)+[A-Za-z0-9_]+\.[A-Za-z0-9_]{1,8}",
+    re.IGNORECASE | re.ASCII,
+)
 
 # Une valeur qui n'est qu'une référence d'environnement n'est pas un secret.
 _ENV_REFERENCE: Final[re.Pattern[str]] = re.compile(
@@ -737,6 +739,8 @@ def _define_quoted_span(
 
 def _define_spans(text: str) -> list[_Match]:
     """Repère les valeurs sans relire un suffixe à chaque préfixe."""
+    if "(" not in text:
+        return []
     spans: list[_Match] = []
     scanned = protected_end = -1
     prefixes = list(_DEFINE_ASSIGNMENT.finditer(text))
@@ -839,28 +843,98 @@ def _bare_known_matches(text: str) -> list[_Match]:
     ]
 
 
-def _bare_dense_matches(text: str, pem_context: bool) -> list[_Match]:
-    """Longs jetons denses sans indice : secrets probables, jamais du code.
+def _pem_body_spans(
+    body: str, start: int, *, complete: bool, from_end: bool = False
+) -> list[_Match]:
+    spans: list[_Match] = []
+    for line in body.split("\n"):
+        content = line.rstrip("\r")
+        value = content.strip()
+        if value:
+            if complete or _STRICT_BASE64.fullmatch(value) or _PEM_METADATA.match(value):
+                length = len(content)
+                spans.append(_Match(start, start + length, "private_key", length))
+            elif from_end:
+                # Seul le suffixe contigu au pied de la clé est probant.
+                spans.clear()
+            else:
+                break
+        start += len(line) + 1
+    return spans
 
-    Pas de contrôle de référence d'environnement ici : la classe du motif
-    exclut `$`, `%`, `<`, `>`, `{`, `}`, `(`, `)`, `[`, `]`, donc aucune
-    valeur du motif ne peut en être une — un contrôle mort serait un
-    passif, pas une défense.
-    """
-    found: list[_Match] = []
-    for match in _BARE_DENSE_TOKEN.finditer(text):
-        value = match.group(0)
-        if shannon_entropy(value) < MIN_BARE_DENSE_BITS:
+
+def _pem_spans(text: str) -> list[_Match]:
+    """Masque les lignes de clé privée, même si une balise manque."""
+    if "-----" not in text:
+        return []
+    spans: list[_Match] = []
+    start = 0
+    opened = False
+    previous_marker_end = 0
+    line_start = 0
+    metadata_line = False
+    for boundary in _PEM_BOUNDARY.finditer(text):
+        newline = text.rfind("\n", previous_marker_end, boundary.start())
+        if newline >= 0 or previous_marker_end == 0:
+            line_start = newline + 1
+            metadata_line = (
+                _PEM_METADATA.match(text[line_start : boundary.start()].lstrip()) is not None
+            )
+        previous_marker_end = boundary.end()
+        if opened and line_start >= start and metadata_line:
             continue
-        if (
-            pem_context
-            and len(value) >= _PEM_BODY_MIN_LENGTH
-            and _STRICT_BASE64.match(value) is not None
-        ):
-            category = "private_key"
-        else:
-            category = "generic_secret"
-        found.append(_Match(match.start(), match.end(), category, len(value)))
+        label = " ".join(boundary.group("label").split())
+        private = f" {label}".endswith((" PRIVATE KEY", " PRIVATE KEY BLOCK"))
+        ends_key = private and boundary.group("kind") == "END"
+        if opened or ends_key:
+            spans.extend(
+                _pem_body_spans(
+                    text[start : boundary.start()],
+                    start,
+                    complete=opened,
+                    from_end=ends_key and not opened,
+                )
+            )
+        if opened or private:
+            spans.append(
+                _Match(boundary.start(), boundary.end(), "private_key", len(boundary.group()))
+            )
+        if private:
+            opened = not ends_key
+        start = boundary.end()
+    if opened:
+        spans.extend(_pem_body_spans(text[start:], start, complete=False))
+    return spans
+
+
+def _bare_dense_matches(text: str) -> list[_Match]:
+    """Ajoute les jetons avec barre oblique en conservant le filet historique."""
+    slash_tokens: list[_Match] = []
+    candidates = _BARE_DENSE_TOKEN.finditer(text) if "/" in text else ()
+    for candidate in candidates:
+        value = candidate.group()
+        if "/" not in value:
+            continue
+        path_like = _DENSE_PATH.fullmatch(value) is not None or (
+            value.startswith("//") and candidate.start() > 0 and text[candidate.start() - 1] == ":"
+        )
+        if not path_like and shannon_entropy(value) >= MIN_BARE_DENSE_BITS:
+            slash_tokens.append(
+                _Match(candidate.start(), candidate.end(), "generic_secret", len(value))
+            )
+
+    # Un segment déjà détectable doit le rester même si le candidat élargi
+    # ressemble à un chemin ou dépasse la borne de longueur.
+    found = slash_tokens.copy()
+    index = 0
+    for match in _BARE_DENSE_LEGACY_TOKEN.finditer(text):
+        while index < len(slash_tokens) and slash_tokens[index].end <= match.start():
+            index += 1
+        if index < len(slash_tokens) and slash_tokens[index].start < match.end():
+            continue
+        token = match.group()
+        if shannon_entropy(token) >= MIN_BARE_DENSE_BITS:
+            found.append(_Match(match.start(), match.end(), "generic_secret", len(token)))
     return found
 
 
@@ -869,11 +943,30 @@ def _span_match(match: re.Match[str], group: str, secret_type: str) -> _Match:
     return _Match(match.start(group), match.end(group), secret_type, len(match.group(group)))
 
 
-def _overlaps(candidate: _Match, kept: list[_Match]) -> bool:
-    """True si le candidat recouvre un masquage déjà retenu."""
-    return any(
-        candidate.start < kept_item.end and kept_item.start < candidate.end for kept_item in kept
-    )
+class _MaskCoverage:
+    """Arbre de Fenwick des fins maximales, indexé par début d'intervalle."""
+
+    def __init__(self, groups: list[list[_Match]]) -> None:
+        positions = sorted(
+            {point for group in groups for item in group for point in (item.start, item.end)}
+        )
+        self._indices = {pos: index for index, pos in enumerate(positions, start=1)}
+        self._max_ends = [0] * (len(positions) + 1)
+
+    def overlaps(self, candidate: _Match) -> bool:
+        # Seuls les masques commençant strictement avant la fin comptent.
+        index = self._indices[candidate.end] - 1
+        while index:
+            if self._max_ends[index] > candidate.start:
+                return True
+            index -= index & -index
+        return False
+
+    def add(self, match: _Match) -> None:
+        index = self._indices[match.start]
+        while index < len(self._max_ends):
+            self._max_ends[index] = max(self._max_ends[index], match.end)
+            index += index & -index
 
 
 def _uncovered_define_spans(defines: list[_Match], kept: list[_Match]) -> list[_Match]:
@@ -916,17 +1009,12 @@ def _iter_matches(text: str) -> list[_Match]:
     reconstruction du texte. Les spans de define complètent les intervalles
     déjà masqués sans écarter les fragments sensibles qui restent découverts.
     """
-    pem_context = bool(_PEM_HEADER.search(text) or _PEM_FOOTER.search(text))
     defines = _define_spans(text)
+    # Ces délimiteurs sont obligatoires dans les motifs correspondants.
+    has_url = "://" in text
+    has_long_option = "--" in text
     groups: list[list[_Match]] = [
-        [
-            _Match(match.start(), match.end(), "private_key", match.end() - match.start())
-            for match in _PEM_HEADER.finditer(text)
-        ],
-        [
-            _Match(match.start(), match.end(), "private_key", match.end() - match.start())
-            for match in _PEM_FOOTER.finditer(text)
-        ],
+        _pem_spans(text),
         [
             _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
             for match in _AUTH_HEADER.finditer(text)
@@ -934,12 +1022,12 @@ def _iter_matches(text: str) -> list[_Match]:
         ],
         [
             span
-            for match in _URL_CREDENTIALS.finditer(text)
+            for match in (_URL_CREDENTIALS.finditer(text) if has_url else ())
             for span in _url_credential_spans(match)
         ],
         [
             _span_match(match, "value", "url_userinfo")
-            for match in _URL_USERINFO.finditer(text)
+            for match in (_URL_USERINFO.finditer(text) if has_url else ())
             if _url_userinfo_looks_secret(match.group("value"))
         ],
         [
@@ -965,17 +1053,17 @@ def _iter_matches(text: str) -> list[_Match]:
         defines,
         [
             span
-            for match in _CLI_SECRET_OPTION.finditer(text)
+            for match in (_CLI_SECRET_OPTION.finditer(text) if has_long_option else ())
             for span in _cli_secret_option_spans(match)
         ],
         [
             span
-            for match in _CLI_UNCLOSED_QUOTED_OPTION.finditer(text)
+            for match in (_CLI_UNCLOSED_QUOTED_OPTION.finditer(text) if has_long_option else ())
             for span in _unclosed_quoted_spans(match)
         ],
         [
             span
-            for match in _CLI_USER_PASSWORD.finditer(text)
+            for match in (_CLI_USER_PASSWORD.finditer(text) if "-u" in text else ())
             for span in _cli_user_password_spans(match)
         ],
         [
@@ -995,18 +1083,19 @@ def _iter_matches(text: str) -> list[_Match]:
             if _short_evocative_looks_secret(match.group("key"), match.group("value"))
         ],
         _bare_known_matches(text),
-        _bare_dense_matches(text, pem_context),
+        _bare_dense_matches(text),
     ]
+    coverage = _MaskCoverage(groups)
     kept: list[_Match] = []
     for group in groups:
-        if group is defines:
-            if defines:
-                kept.extend(_uncovered_define_spans(defines, kept))
-            continue
-        for candidate in group:
-            if _overlaps(candidate, kept):
+        candidates = (
+            _uncovered_define_spans(defines, kept) if group is defines and defines else group
+        )
+        for candidate in candidates:
+            if coverage.overlaps(candidate):
                 continue
             kept.append(candidate)
+            coverage.add(candidate)
     kept.sort(key=lambda item: item.start)
     return kept
 
