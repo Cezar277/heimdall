@@ -197,7 +197,9 @@ contenu masqué. Seule une balise de fin privée ferme ce bloc. Les
 certificats publics seuls et les extraits sans balise privée relèvent
 des règles génériques. La règle des jetons denses accepte `/` et
 conserve le découpage historique pour les URL et les chemins identifiés
-par leur préfixe ou leur extension, sans distinction de casse.
+par une racine usuelle, un préfixe relatif explicite ou une extension,
+sans distinction de casse. Une barre oblique initiale seule ne suffit
+pas à identifier un chemin.
 La fusion conserve la priorité des règles avec une recherche de
 recouvrement logarithmique par candidat.
 

@@ -46,16 +46,19 @@ class PemMaskingTests(unittest.TestCase):
                 self.assertEqual(masking.mask_text("\n".join(lines))[0], "\n".join(result))
 
     def test_pgp_metadata_does_not_close_the_private_block(self) -> None:
-        lines = [
-            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
-            "Comment: exemple -----BEGIN CERTIFICATE-----",
-            fake_pem_body(1, width=8),
-            "-----END PGP PRIVATE KEY BLOCK-----",
-        ]
-        self.assertEqual(
-            masking.mask_lines(lines),
-            [f"<REDACTED:private_key:len={len(line)}>" for line in lines],
-        )
+        for marker in ("BEGIN", "END"):
+            with self.subTest(marker=marker):
+                lines = [
+                    "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+                    f"Comment: exemple -----{marker} CERTIFICATE-----",
+                    fake_pem_body(1, width=8),
+                    "-----END PGP PRIVATE KEY BLOCK-----",
+                ]
+                expected = [f"<REDACTED:private_key:len={len(line)}>" for line in lines]
+                self.assertEqual(masking.mask_lines(lines), expected)
+                self.assertEqual(
+                    masking.mask_text("\n".join(lines)), ("\n".join(expected), len(lines))
+                )
 
     def test_public_certificate_is_not_treated_as_private_armor(self) -> None:
         body = fake_pem_body(1, width=12)
@@ -68,9 +71,13 @@ class PemMaskingTests(unittest.TestCase):
         public_begin = "-----BEGIN CERTIFICATE-----"
         public_end = "-----END CERTIFICATE-----"
         first, middle, last = fake_pem_body(lines=3, width=12).splitlines()
-        for leading in ([begin, first, public_begin], [begin + public_begin, first]):
+        for label, leading in (
+            ("bloc public", [begin, first, public_begin]),
+            ("même ligne", [begin + public_begin, first]),
+            ("fin publique orpheline", [begin, first]),
+        ):
             for trailing in ([], [end]):
-                with self.subTest(same_line=len(leading) == 2, complete=bool(trailing)):
+                with self.subTest(label=label, complete=bool(trailing)):
                     lines = [*leading, middle, public_end, last, *trailing]
                     masked, _ = masking.mask_text("\n".join(lines))
                     masked_lines = masking.mask_lines(lines)
@@ -122,6 +129,13 @@ class PemMaskingTests(unittest.TestCase):
         )
         low_entropy = "a" * 40
         self.assertEqual(masking.mask_text(low_entropy), (low_entropy, 0))
+
+    def test_base64_with_leading_slash_is_masked(self) -> None:
+        body = fake_pem_body(1).replace("/", "").replace("+", "")
+        token = f"/{body[:19]}/{body[19:39]}"
+        marker = f"<REDACTED:generic_secret:len={len(token)}>"
+        self.assertEqual(masking.mask_text(token), (marker, 1))
+        self.assertEqual(masking.mask_lines([token]), [marker])
 
     def test_long_slash_sequence_preserves_preexisting_segment_masking(self) -> None:
         token = fake_pem_body(1).replace("/", "+")

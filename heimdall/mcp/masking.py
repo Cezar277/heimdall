@@ -334,8 +334,10 @@ _BARE_DENSE_LEGACY_TOKEN: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9_~+.=-])[A-Za-z0-9_~+.=]{32,512}(?![A-Za-z0-9_~+.=-])"
 )
 _DENSE_PATH: Final[re.Pattern[str]] = re.compile(
-    r"(?:/|\.\.?/)(?:[A-Za-z0-9._]+/)+[A-Za-z0-9._]+/?"
-    r"|(?:[A-Za-z0-9._]+/)+[A-Za-z0-9_]+\.[A-Za-z0-9_]{1,8}"
+    r"(?:\.\.?/|/(?:bin|dev|etc|home|lib|lib64|media|mnt|opt|proc|root|run|"
+    r"sbin|srv|sys|tmp|users|usr|var|workspace)/)(?:[A-Za-z0-9._]+/)+[A-Za-z0-9._]+/?"
+    r"|/?(?:[A-Za-z0-9._]+/)+[A-Za-z0-9_]+\.[A-Za-z0-9_]{1,8}",
+    re.IGNORECASE | re.ASCII,
 )
 
 # Une valeur qui n'est qu'une référence d'environnement n'est pas un secret.
