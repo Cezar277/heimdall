@@ -270,8 +270,9 @@ pair/global + clé en une seule transaction (mémoire : une seule section
 critique ; SQLite : un seul `BEGIN IMMEDIATE`), sans fenêtre inter-transactions
 ni double verrou d'écriture. Sémantique préservée : pair/global restent
 consommés même quand le budget clé est plein. Les 400/401 consomment les
-budgets pair/global, une clé absente ou invalide ne crée pas de budget
-arbitraire, et `X-Forwarded-For` reste ignoré. Le délai `Retry-After` est
+budgets pair/global, y compris le 400 d'un `Host` non autorisé (le contrôle
+`Host` s'exécute après le rate-limit), une clé absente ou invalide ne crée pas
+de budget arbitraire, et `X-Forwarded-For` reste ignoré. Le délai `Retry-After` est
 calculé sur la plus ancienne admission encore dans la fenêtre, puis borné à
 1..3600 s.
 Le choix du bucket par clé (`auth.find_api_key_project_cached`) emprunte le même
@@ -360,10 +361,17 @@ Colonnes persistées : `occurred_at`, `key_id`, `key_fingerprint`, `project`,
   pas « inviolable » : un attaquant qui contrôle toute la base peut recalculer
   la chaîne ou le point de contrôle. La protection contre la suppression
   totale relève de la sauvegarde externe.
-- **Rétention bornée** : `MAX_AUDIT_EVENTS` (100 000) borne la table. Au-delà,
-  les plus anciens événements sont purgés et leur dernier `entry_hash` est
-  conservé dans `audit_chain_state.checkpoint_hash` ; le premier événement
-  retenu pointe dessus, donc `verify` reste valide sans charger tout
+- **Deux flux** : `access` n'accepte que les événements authentifiés (`key_id`
+  d'une clé active) ou internes au serveur (`VAULT KEK ROTATE`). Tout le reste
+  va dans `rejection` : 400 (dont `Host` forgé), 401, 403, 404, 405, 500, 503
+  sans clé reconnue, health, et **tous les 401/429**, même avec une clé. Une
+  `key_fingerprint` seule ne vaut pas authentification : elle est calculée pour
+  toute clé fournie. Les événements antérieurs ne sont pas reclassés.
+- **Rétention bornée** : `MAX_AUDIT_EVENTS` (100 000) borne le flux `access` et
+  `MAX_REJECTION_EVENTS` (10 000) le flux `rejection`. Au-delà, les plus anciens
+  événements du flux sont purgés et leur dernier `entry_hash` est conservé dans
+  `audit_chain_state.checkpoint_hash` (`audit_rejection_chain_state` pour les
+  rejets) ; le premier événement retenu pointe dessus, donc `verify` reste valide sans charger tout
   l'historique. La purge SQLite procède par lots de 1000, chaque lot dans sa
   propre transaction, pour ne pas tenir le verrou d'écriture pendant une
   suppression massive. La purge est testée par patch du seuil (mémoire et
@@ -400,7 +408,7 @@ Colonnes persistées : `occurred_at`, `key_id`, `key_fingerprint`, `project`,
   requêtes rejetées peut donc sérialiser des écritures et saturer le verrou
   SQLite au détriment du trafic légitime. C'est un déni de service local, sans
   élévation de privilège : le fail-closed reste tenu (503 générique, jamais
-  500) et la table reste bornée par `MAX_AUDIT_EVENTS`. Chaque écriture inclut
+  500) et les 429 restent bornés par `MAX_REJECTION_EVENTS`. Chaque écriture inclut
   un `COUNT(*)` sur la table. Mesure locale (un processus, une machine de
   développement, table pleine à 100 000 lignes) : environ 1,6 ms par écriture,
   soit au plus environ 600 écritures d'audit par seconde en série. Quand le
@@ -409,7 +417,8 @@ Colonnes persistées : `occurred_at`, `key_id`, `key_fingerprint`, `project`,
   taille de la base. Une mesure sur matériel de production reste à faire.
 - **Health et clé API** : l'en-tête `X-Heimdall-API-Key` n'est jamais consommé
   sur cette route publique (seules les limites pair/global s'appliquent), mais
-  son empreinte est mémoïsée pour l'audit. Un health avec clé valide porte donc
+  son empreinte est mémoïsée pour l'audit. Ses événements vont dans `rejection`
+  (route non authentifiée). Un health avec clé valide porte donc
   `key_fingerprint` (16 hexadécimaux) et reste corrélable à une clé ; un health
   anonyme garde `key_fingerprint` vide. Aucun `key_id` n'est recherché sur cette
   route, pour ne pas ajouter de lookup d'identifiant à un endpoint de santé.

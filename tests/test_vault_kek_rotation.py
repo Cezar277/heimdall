@@ -1644,7 +1644,15 @@ class VaultRotateCliTests(unittest.TestCase):
         derived = SqliteAuditLog(self.db_path, hmac_key=self.old_cipher.audit_hmac_key())
         with unittest.mock.patch.object(audit_module, "MAX_AUDIT_EVENTS", 3):
             for _ in range(6):
-                asyncio.run(derived.record(peer="srv", action="GET", target=None, status_code=200))
+                asyncio.run(
+                    derived.record(
+                        peer="srv",
+                        action="GET",
+                        target=None,
+                        status_code=200,
+                        internal=True,
+                    )
+                )
         self.assertGreater(derived.pruned_count(), 0)
         audit_key = generate_server_hmac_key()
         res = self.runner.invoke(

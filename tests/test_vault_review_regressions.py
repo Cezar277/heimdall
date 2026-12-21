@@ -117,8 +117,12 @@ class VaultReviewTests(unittest.IsolatedAsyncioTestCase):
                 "/api/v1/secrets/demo/dev/TOKEN", headers={"X-Heimdall-API-Key": key}
             )
 
-    async def test_forged_host_is_rejected_before_rate_limit(self) -> None:
-        """Host forgé : 400 sans consommer de budget (TrustedHost avant rate-limit)."""
+    async def test_forged_host_consumes_only_the_anonymous_budget(self) -> None:
+        """Host forgé : 400 puis 429, sans toucher au budget authentifié (V-08).
+
+        Le contrat a changé : TrustedHost s'exécute désormais APRÈS le
+        rate-limit. Auparavant un flot de Host forgés n'était jamais borné.
+        """
         target = create_app(
             VaultSettings(
                 storage_backend="memory",
@@ -127,16 +131,26 @@ class VaultReviewTests(unittest.IsolatedAsyncioTestCase):
                 rate_limit_per_peer=1,
             )
         )
+        key = generate_api_key()
+        target.state.register_api_key(key, "demo")
         transport = ASGITransport(app=target, client=("127.0.0.1", 54321))
         async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
-            for _ in range(3):
-                forged = await client.get(
+            forged = [
+                await client.get(
                     "/api/v1/secrets/demo/dev/TOKEN", headers={"Host": "evil.test"}
                 )
-                self.assertEqual(forged.status_code, 400)
-            # Le budget anonyme (per_peer=1) est intact : la 1re requête légitime passe.
-            legit = await client.get("/api/v1/secrets/demo/dev/TOKEN")
-            self.assertEqual(legit.status_code, 401)
+                for _ in range(3)
+            ]
+            self.assertEqual([r.status_code for r in forged], [400, 429, 429])
+            # Budget anonyme épuisé, budget authentifié intact (M-02).
+            anonymous = await client.get("/api/v1/secrets/demo/dev/TOKEN")
+            self.assertEqual(anonymous.status_code, 429)
+            legit = await client.get(
+                "/api/v1/secrets/demo/dev/TOKEN", headers={"X-Heimdall-API-Key": key}
+            )
+            self.assertEqual(legit.status_code, 404)
+        access = target.state.audit_log.list_events(limit=10, stream="access")
+        self.assertEqual([event["status_code"] for event in access], [404])
 
     async def test_global_rejection_precedes_hash_and_lookup(self) -> None:
         """Le budget global authentifié est contrôlé avant HMAC et parcours d'empreintes."""

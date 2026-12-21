@@ -395,6 +395,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                     action=f"GET /{index}",
                     target=None,
                     status_code=200,
+                    key_id="key_test",
                 )
         events = app.state.audit_log.list_events(limit=100)
         self.assertEqual([event["action"] for event in events], [f"GET /{i}" for i in range(3, 8)])
@@ -412,6 +413,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                     action=f"GET /{index}",
                     target=None,
                     status_code=200,
+                    key_id="key_test",
                 )
         ids = [event["id"] for event in app.state.audit_log.list_events(limit=100)]
         self.assertEqual(ids, [4, 5, 6, 7, 8])
@@ -429,6 +431,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                         action=f"GET /{index}",
                         target=None,
                         status_code=200,
+                        key_id="key_test",
                     )
             events = app.state.audit_log.list_events(limit=100)
             self.assertEqual(
@@ -454,6 +457,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                         action=f"GET /{index}",
                         target=None,
                         status_code=200,
+                        key_id="key_test",
                     )
             with (
                 patch.object(audit_module, "MAX_AUDIT_EVENTS", 5),
@@ -464,6 +468,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                     action="GET /final",
                     target=None,
                     status_code=200,
+                    key_id="key_test",
                 )
             self.assertEqual(app.state.audit_log.count(), 5)
             self.assertEqual(app.state.audit_log.verify_chain(), (True, None))
@@ -480,6 +485,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                         action=f"GET /{index}",
                         target=None,
                         status_code=200,
+                        key_id="key_test",
                     )
             with db_session(db_path) as conn:
                 checkpoint = conn.execute(
@@ -512,6 +518,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                     action=f"GET /auth/{index}",
                     target=None,
                     status_code=200,
+                    key_id="key_test",
                 )
             for index in range(10):
                 await app.state.audit_log.record(
@@ -540,6 +547,7 @@ class AuditRetentionTests(unittest.IsolatedAsyncioTestCase):
                         action=f"GET /auth/{index}",
                         target=None,
                         status_code=200,
+                        key_id="key_test",
                     )
                 for index in range(10):
                     await app.state.audit_log.record(
@@ -862,7 +870,13 @@ class AuditListStreamTests(unittest.IsolatedAsyncioTestCase):
             key = generate_server_hmac_key()
             log = SqliteAuditLog(db_path, hmac_key=key.encode())
             for status in (200, 200):
-                await log.record(peer="cli", action="GET", target=None, status_code=status)
+                await log.record(
+                    peer="cli",
+                    action="GET",
+                    target=None,
+                    status_code=status,
+                    key_id="key_test",
+                )
             for _ in range(10):
                 await log.record(peer="cli", action="GET", target=None, status_code=401)
             base = ["vault", "audit", "list", "--db-path", str(db_path), "--limit", "2", "--json"]
@@ -883,7 +897,13 @@ class InMemoryAuditListStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejection_flood_does_not_hide_access_events_in_memory(self) -> None:
         log = InMemoryAuditLog(hmac_key=generate_server_hmac_key().encode())
         for _ in range(2):
-            await log.record(peer="cli", action="GET", target=None, status_code=200)
+            await log.record(
+                peer="cli",
+                action="GET",
+                target=None,
+                status_code=200,
+                key_id="key_test",
+            )
         for _ in range(10):
             await log.record(peer="cli", action="GET", target=None, status_code=401)
         flooded = log.list_events(limit=2)
@@ -908,7 +928,13 @@ class PreM03HistoryStreamTests(unittest.IsolatedAsyncioTestCase):
             # Avant M-03 : une seule chaîne, rejets compris.
             with patch.object(audit_module, "_REJECTION_STATUS_CODES", frozenset()):
                 for status in (200, 401, 200, 429, 200):
-                    await log.record(peer="cli", action="GET", target=None, status_code=status)
+                    await log.record(
+                        peer="cli",
+                        action="GET",
+                        target=None,
+                        status_code=status,
+                        key_id="key_test",
+                    )
             with db_session(db_path) as conn:
                 SqliteAuditLog._ensure_stream_column(conn)
                 streams = {
@@ -924,3 +950,100 @@ class PreM03HistoryStreamTests(unittest.IsolatedAsyncioTestCase):
                     "UPDATE audit_events SET stream = 'rejection' WHERE status_code IN (401, 429)"
                 )
             self.assertFalse(log.verify_chain()[0])
+
+
+class UnauthenticatedEvictionTests(unittest.IsolatedAsyncioTestCase):
+    """V-08 : seul un événement authentifié (ou interne) entre dans ``access``."""
+
+    @staticmethod
+    def _stream(app, name: str) -> list[dict]:
+        return app.state.audit_log.list_events(limit=1000, stream=name)
+
+    async def _flood_keeps_authenticated_events(self, app) -> None:
+        key = generate_api_key()
+        app.state.register_api_key(key, "demo")
+        auth = {"X-Heimdall-API-Key": key}
+        secret = {"project": "demo", "env": "dev", "name": "TOKEN", "value": CANARY_VALUE}
+        fake = {"X-Heimdall-API-Key": generate_api_key()}
+        # (statut attendu, méthode, chemin, en-têtes) : aucune de ces requêtes
+        # n'est authentifiée, une clé inconnue ne vaut pas authentification.
+        floods = [
+            (400, "GET", "/api/v1/health", {"Host": "evil.example"}),
+            (404, "GET", "/nope", {}),
+            (404, "GET", "/nope", fake),
+            (405, "PATCH", "/api/v1/health", {}),
+            (200, "GET", "/api/v1/health", fake),
+            (401, "GET", "/api/v1/secrets/demo/dev/TOKEN", fake),
+        ]
+        with (
+            patch.object(audit_module, "MAX_AUDIT_EVENTS", 50),
+            patch.object(audit_module, "MAX_REJECTION_EVENTS", 50),
+            patch.object(audit_module, "_PRUNE_BATCH_SIZE", 10),
+        ):
+            async with _client(app) as client:
+                created = await client.post("/api/v1/secrets", json=secret, headers=auth)
+                read = await client.get("/api/v1/secrets/demo/dev/TOKEN", headers=auth)
+                self.assertEqual([created.status_code, read.status_code], [201, 200])
+                for _ in range(200):
+                    await client.get("/api/v1/health", headers={"Host": "evil.example"})
+                for status, method, path, headers in floods:
+                    for _ in range(60):
+                        response = await client.request(method, path, headers=headers)
+                    self.assertEqual(response.status_code, status, (method, path))
+        self.assertEqual(
+            [event["status_code"] for event in self._stream(app, "access")], [201, 200]
+        )
+        self.assertEqual(len(self._stream(app, "rejection")), 50)
+        self.assertEqual(app.state.audit_log.verify_chain(), (True, None))
+
+    async def test_memory_flood_never_evicts_authenticated_events(self) -> None:
+        await self._flood_keeps_authenticated_events(
+            _memory_app(rate_limit_per_peer=100_000, rate_limit_global=100_000)
+        )
+
+    async def test_sqlite_flood_never_evicts_authenticated_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            await self._flood_keeps_authenticated_events(
+                _sqlite_app(tmp, rate_limit_per_peer=100_000, rate_limit_global=100_000)
+            )
+
+    async def test_authenticated_refusals_stay_in_access(self) -> None:
+        app = _memory_app()
+        key = generate_api_key()
+        app.state.register_api_key(key, "demo")
+        auth = {"X-Heimdall-API-Key": key}
+        secret = {"project": "demo", "env": "dev", "name": "TOKEN", "value": CANARY_VALUE}
+        async with _client(app) as client:
+            responses = [
+                await client.post("/api/v1/secrets", json=secret, headers=auth),
+                await client.post("/api/v1/secrets", json=secret, headers=auth),
+                await client.get("/api/v1/secrets/demo/dev/ABSENT", headers=auth),
+                await client.get("/api/v1/secrets/other/dev/TOKEN", headers=auth),
+                await client.post("/api/v1/secrets", json={}, headers=auth),
+            ]
+        statuses = [response.status_code for response in responses]
+        self.assertEqual(statuses, [201, 409, 404, 403, 400])
+        self.assertEqual(
+            [event["status_code"] for event in self._stream(app, "access")], statuses
+        )
+        self.assertEqual(self._stream(app, "rejection"), [])
+
+    async def test_forged_host_flood_is_limited_without_hurting_authenticated(self) -> None:
+        app = _memory_app(rate_limit_per_peer=3)
+        key = generate_api_key()
+        app.state.register_api_key(key, "demo")
+        async with _client(app) as client:
+            flood = [
+                (
+                    await client.get("/api/v1/health", headers={"Host": "evil.example"})
+                ).status_code
+                for _ in range(10)
+            ]
+            legit = await client.get(
+                "/api/v1/secrets", params={"project": "demo"}, headers={"X-Heimdall-API-Key": key}
+            )
+        self.assertEqual(flood, [400] * 3 + [429] * 7)
+        self.assertEqual(legit.status_code, 200)
+        self.assertEqual(
+            [event["status_code"] for event in self._stream(app, "access")], [200]
+        )
