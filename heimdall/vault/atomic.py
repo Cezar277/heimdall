@@ -53,6 +53,12 @@ def _bounded_error_message(message: str, max_len: int = _MAX_ERROR_MSG_LEN) -> s
 _GIT_TIMEOUT_SECONDS: Final[int] = 5
 
 
+#: Avertissement unique des écritures et lectures de secrets hors POSIX.
+UNRESTRICTED_ACL_WARNING: Final[str] = (
+    "⚠️ Windows : ACL héritées du dossier parent, fichier non isolé des autres comptes locaux"
+)
+
+
 def _write_file_atomic_dir_fd(
     parent_fd: int,
     target_name: str,
@@ -860,15 +866,31 @@ def is_git_ignored(path: Path) -> bool:
         return False
 
 
+def posix_permissions_enforced() -> bool:
+    """Indique si la plateforme applique réellement les modes POSIX (``0600``).
+
+    Hors POSIX (Windows), ``chmod`` ne restreint pas les ACL : un fichier hérite
+    de celles du dossier parent. Point unique, remplaçable dans les tests.
+    """
+    return os.name == "posix"
+
+
+def mode_600_suffix() -> str:
+    """Mention ``(droits 0600)`` des messages, vide quand elle serait fausse."""
+    return " (droits 0600)" if posix_permissions_enforced() else ""
+
+
 def check_file_mode_600(path: Path) -> bool:
     """Vérifie si un fichier a les permissions 0600 (POSIX).
+
+    Hors POSIX, le mode n'est pas vérifiable : retourne ``False`` (fail-closed).
 
     Ne suit jamais les liens symboliques : un symlink retourne ``False``
     (oracle fail-closed, comme le reste du module qui utilise
     ``lstat``/``O_NOFOLLOW``/``fstat``).
     """
-    if os.name != "posix":
-        return True
+    if not posix_permissions_enforced():
+        return False
     try:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
@@ -880,13 +902,16 @@ def check_file_mode_600(path: Path) -> bool:
 
 
 __all__ = [
+    "UNRESTRICTED_ACL_WARNING",
     "backup_file",
     "check_file_mode_600",
     "format_env_value",
     "is_git_ignored",
     "is_git_tracked",
+    "mode_600_suffix",
     "parse_env_file",
     "parse_example_names",
+    "posix_permissions_enforced",
     "read_file_secure_no_follow",
     "write_file_atomic",
 ]

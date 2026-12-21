@@ -15,6 +15,11 @@ Ce guide est le chemin d'installation testé pour l'audit croisé. Il couvre :
 > `ports: "8443:8443"` : la requête arriverait depuis le bridge Docker et
 > serait rejetée en `403`.
 
+> **Windows natif.** Les droits `0600` n'y sont pas applicables :
+> `heimdall vault init` (avec ou sans `--docker`) est refusé. Utiliser Linux ou
+> WSL. Comportement des autres commandes :
+> [docs/cli.md](cli.md#commandes-vault-sous-windows).
+
 ## 1. Prérequis
 
 - Linux x86_64 ou arm64.

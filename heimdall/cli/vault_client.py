@@ -2,14 +2,15 @@
 
 Commandes :
     heimdall vault push               # pousse les secrets locaux vers le Vault
-    heimdall vault pull --env dev     # récupère les secrets et écrit .env en 0600
+    heimdall vault pull --env dev     # récupère les secrets et écrit un .env privé
     heimdall run -- <commande>        # exécute une commande avec secrets injectés en mémoire
 
 RÈGLES DE SÉCURITÉ :
 - La clé API n'est JAMAIS passée en argument de ligne de commande (invariant DoD #98).
 - Les valeurs secrètes ne sont JAMAIS affichées dans la sortie terminal ou les erreurs.
 - Aucune écriture sur disque lors de `run` (secrets en mémoire uniquement).
-- Droits 0600 obligatoires sur le .env écrit par `pull`, avec sauvegarde préalable.
+- Droits 0600 sur le .env écrit par `pull` sous POSIX (avertissement explicite
+  sinon), avec sauvegarde préalable.
 - Avertissement si le .env est suivi par Git.
 
 Confinement crypto (ticket #17) : ce module n'importe JAMAIS cryptography
@@ -29,6 +30,7 @@ from typing import Final, NoReturn
 import typer
 
 from heimdall.remediation.naming import is_dangerous_env_var, is_dangerous_exec_env_var
+from heimdall.vault import atomic
 from heimdall.vault.atomic import (
     _bounded_error_message,
     _get_git_toplevel,
@@ -603,7 +605,7 @@ def vault_pull(  # noqa: PLR0912, PLR0913, PLR0917
     vault_url: str | None = _VAULT_URL_OPTION,
     ca_cert: Path | None = _CA_CERT_OPTION,
 ) -> None:
-    """Récupère les secrets du Vault et écrit le fichier .env en droits 0600."""
+    """Récupère les secrets du Vault et écrit le fichier .env (privé sous Linux/macOS)."""
     proj = _validate_project_and_env(project, env)
     _validate_requested_names(names)
     target_names = _resolve_pull_names(names, example_file, output)
@@ -626,6 +628,10 @@ def vault_pull(  # noqa: PLR0912, PLR0913, PLR0917
             )
             raise typer.Exit(code=1)
 
+    if not atomic.posix_permissions_enforced():
+        # Avant toute écriture : le .env et sa sauvegarde héritent des ACL du parent.
+        typer.echo(f"{atomic.UNRESTRICTED_ACL_WARNING} (.env et sauvegarde .bak).", err=True)
+
     bak_file: Path | None = None
     if output.exists() and backup:
         try:
@@ -635,7 +641,9 @@ def vault_pull(  # noqa: PLR0912, PLR0913, PLR0917
             typer.echo(f"Erreur de sécurité lors de la sauvegarde : {msg}", err=True)
             raise typer.Exit(code=1) from None
         if bak_file:
-            typer.echo(f"Sauvegarde du fichier existant vers {bak_file.name} (droits 0600).")
+            typer.echo(
+                f"Sauvegarde du fichier existant vers {bak_file.name}{atomic.mode_600_suffix()}."
+            )
 
     lines = [f"{key}={format_env_value(value)}" for key, value in retrieved.items()]
     content = "\n".join(lines) + "\n"
@@ -646,7 +654,10 @@ def vault_pull(  # noqa: PLR0912, PLR0913, PLR0917
         typer.echo(f"Erreur de sécurité lors de l'écriture : {msg}", err=True)
         raise typer.Exit(code=1) from None
 
-    typer.echo(f"Fichier {output} mis à jour avec {len(retrieved)} secret(s) (droits 0600).")
+    typer.echo(
+        f"Fichier {output} mis à jour avec {len(retrieved)} secret(s)"
+        f"{atomic.mode_600_suffix()}."
+    )
 
     # Garde-fou Git (invariant 10) : le .env ET sa sauvegarde .bak contiennent
     # des secrets — le contrôle porte sur les deux, jamais sur output seul.
