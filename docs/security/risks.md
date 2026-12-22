@@ -25,8 +25,10 @@ travail du flux, pas une précision supplémentaire de gravité.
 
 Les exigences REQ-T19-01 à 10 sont **proposées pour #19**, en attente de
 validation par son porteur. Les tests ci-dessous sont des critères futurs,
-pas des tests serveur exécutés dans cette PR documentaire. Aucun risque
-résiduel n’est encore accepté ; les protections runtime restent à démontrer.
+pas des tests serveur exécutés dans cette PR documentaire. Hormis les
+[limites acceptées issues du pentest](#limites-acceptées-issues-du-pentest),
+aucun risque résiduel n’est encore accepté ; les protections runtime restent à
+démontrer.
 
 | Risque | Scénario STRIDE | Imp × P | Flux / frontières / actifs | Justification du classement | Exigence / suivi |
 | --- | --- | --- | --- | --- | --- |
@@ -122,6 +124,48 @@ ou des exigences à reprendre dans #19. Avant MVP, le porteur A et le
 relecteur C réévaluent chaque score avec la preuve disponible ; tout report
 doit nommer un responsable, une échéance et le risque résiduel accepté.
 Le présent document ne promet pas que les dix seuls risques suffiront au MVP.
+
+## Limites acceptées issues du pentest
+
+Décisions prises après l’audit `audit_heimdall.pdf` (commit `0838ee2`), ticket
+#283. Elles ne modifient pas les scores, évalués avant mitigation.
+
+### V-03 — mode local mono-UID
+
+- Rattachement : [STO-I](stride.md#sto-i), REQ-T19-07. Sévérité du pentest :
+  moyenne (6,0).
+- Limite : `heimdall vault init` écrit `server.env` (clé maîtresse, sel, pepper,
+  clés HMAC) en `0600` sous le compte qui possède aussi `vault.db`. Un
+  sous-processus malveillant lancé par `heimdall run`, ou tout code exécuté sous
+  ce compte, peut lire les deux et déchiffrer le Vault. `heimdall run` retire
+  seulement `HEIMDALL_VAULT_*` et `HEIMDALL_API_KEY*` de l’environnement transmis.
+- Décision : **risque résiduel accepté** pour le mode local, annoncé par
+  `vault init`. Parade : compte Unix dédié au Vault. Le mode Docker (UID
+  `10001`) protège `vault.db`, mais son `.env` reste lisible par le compte hôte,
+  et un membre du groupe `docker` accède à tout.
+- Pistes ultérieures, non implémentées : compte dédié créé à l’installation,
+  trousseau du système (`libsecret`, `Keychain`), phrase de passe demandée au
+  démarrage.
+
+### I-02 — secrets visibles dans `/proc/<pid>/environ`
+
+- Décision : **clos sans changement de code** (info). L’injection par variables
+  d’environnement est le contrat de `heimdall run` ; le même compte et `root`
+  peuvent lire `/proc/<pid>/environ` du processus lancé.
+- Précision sur le rapport : l’effacement mémoire au mieux (`_zeroize_buffer`)
+  concerne uniquement `heimdall/vault/crypto.py`. `heimdall run` manipule des
+  chaînes Python immuables, qu’il n’efface pas.
+
+### C-01 — `network_mode: host`
+
+- Décision : **clos sans changement de code** (faible). Ce mode conserve l’IP
+  source `127.0.0.1` / `::1` exigée par la garde loopback.
+- Remédiation du rapport écartée : publier `127.0.0.1:8443` et faire confiance à
+  `X-Forwarded-For` contredit `proxy_headers=False` et
+  `forwarded_allow_ips=""`, et la redirection de port Docker n’ajoute pas cet
+  en-tête sans proxy inverse.
+- Résiduel : un Vault compromis atteint les services en écoute sur la boucle
+  locale de l’hôte.
 
 ## Transmission au ticket #19
 

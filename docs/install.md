@@ -505,6 +505,32 @@ docker compose exec -T vault ls -ld /data /run/secrets
   Réserver l'accès Docker aux administrateurs ; une évolution future pourra
   passer par des fichiers `/run/secrets` plutôt que par l'environnement.
 
+### Mode local ou Docker : qui peut lire quoi (V-03)
+
+| Lecteur | Mode local (`vault init`) | Mode Docker (`vault init --docker`) |
+|---|---|---|
+| Code lancé sous votre compte, dont les processus de `heimdall run` | `server.env` (clé maîtresse) et `vault.db` | `.env` (clé maîtresse), mais pas `data/vault.db` (UID `10001`) |
+| Membre du groupe `docker` (équivalent root) | tout | tout, dont les secrets via `docker inspect` |
+| Autre compte sans privilège | rien (`0600`) | rien |
+
+`heimdall run` ne transmet pas la clé maîtresse par l'environnement, ce qui
+n'isole pas les fichiers. Dans les deux modes, un processus sous votre compte
+peut aussi lire la clé API cliente `vault.key` et interroger le Vault. Si
+l'isolation est requise, exécuter le Vault sous un compte Unix dédié, dont les
+fichiers ne sont pas lisibles par le compte qui lance vos commandes. Risque
+résiduel et pistes : [risques acceptés](security/risks.md#limites-acceptées-issues-du-pentest).
+
+### Constats du pentest clos par décision (#283)
+
+- **I-02** : les secrets injectés par `heimdall run` sont lisibles dans
+  `/proc/<pid>/environ` par le même compte et `root`. C'est inhérent à
+  l'injection par variables d'environnement ; aucun changement de code.
+- **C-01** : `network_mode: host` est conservé pour la garde loopback ; aucun
+  changement de code. Ne pas le remplacer par une redirection de port avec
+  confiance en `X-Forwarded-For`.
+
+Détail : [limites acceptées](security/risks.md#limites-acceptées-issues-du-pentest).
+
 ## 11. Preuves et test à froid
 
 - Preuves SAMM et commandes vérifiées : [`docs/t41-samm.md`](t41-samm.md).
