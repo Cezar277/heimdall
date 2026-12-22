@@ -768,6 +768,7 @@ def rotate_kek_command(
                 action="VAULT KEK ROTATE",
                 target=f"kek_version={new_version}",
                 status_code=200,
+                internal=True,
             )
         )
     except Exception:

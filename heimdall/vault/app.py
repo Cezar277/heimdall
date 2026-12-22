@@ -1430,6 +1430,10 @@ def _register_middleware(app: FastAPI) -> None:
     if _heimdall_env_mode() == "test":
         allowed_hosts.append("testserver")
     app.add_middleware(BodySizeLimitMiddleware, max_body_size=_MAX_BODY_SIZE)
+    # Enregistré avant le rate-limit, donc exécuté APRÈS lui (Starlette : le
+    # dernier ajouté est le plus externe) : un Host forgé consomme le budget
+    # de débit avant son 400, et un flot finit en 429 (V-08).
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
     # Le rate-limiting est enregistré avant le middleware loopback : ce dernier,
     # ajouté en dernier, reste le plus externe et rejette les pairs non loopback
@@ -1554,10 +1558,6 @@ def _register_middleware(app: FastAPI) -> None:
             )
         return await call_next(request)
 
-    # TrustedHost ajouté après rate-limit et loopback, donc exécuté AVANT eux
-    # (Starlette : le dernier ajouté est le plus externe). Un Host forgé est
-    # rejeté en 400 sans consommer de budget anon_* / auth_peer / global.
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
     _register_no_store_middleware(app)
 
 

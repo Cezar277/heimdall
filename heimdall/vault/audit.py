@@ -59,8 +59,9 @@ DEFAULT_LIST_LIMIT: Final[int] = 50
 # point de contrôle de chaîne est conservé. La valeur est volontairement
 # généreuse ; les tests la réduisent par patch pour vérifier la purge.
 MAX_AUDIT_EVENTS: Final[int] = 100_000
-# Les rejets 401/429 ont leur propre flux et leur propre rétention : une
-# inondation de rejets ne peut jamais purger les accès authentifiés (audit M-03).
+# Le flux ``access`` est une liste d'autorisation : seuls les événements
+# authentifiés ou internes y entrent. Tout le reste a son propre flux et sa
+# propre rétention, et ne peut donc pas purger les accès (audit M-03, V-08).
 MAX_REJECTION_EVENTS: Final[int] = 10_000
 _AUDIT_STREAM_ACCESS: Final[str] = "access"
 _AUDIT_STREAM_REJECTION: Final[str] = "rejection"
@@ -202,6 +203,21 @@ def _outcome(status_code: int) -> str:  # noqa: PLR2004
     return "error"
 
 
+def _stream_for(status_code: int, key_id: str | None, *, internal: bool) -> str:
+    """Choisit le flux d'un événement, identiquement pour les deux journaux.
+
+    Authentifié signifie ``key_id`` présent : il n'est posé qu'après
+    reconnaissance d'une clé active. L'empreinte ne prouve rien, elle est
+    calculée pour toute clé fournie, même inventée. ``internal`` marque les
+    événements écrits par le serveur ou la CLI, jamais par une requête HTTP.
+    Les 401/429 restent des rejets même avec une clé : un client bridé ne doit
+    pas purger les accès en insistant.
+    """
+    if status_code not in _REJECTION_STATUS_CODES and (internal or key_id):
+        return _AUDIT_STREAM_ACCESS
+    return _AUDIT_STREAM_REJECTION
+
+
 def _canonical_payload(  # noqa: PLR0913
     *,
     occurred_at: str,
@@ -290,6 +306,7 @@ class AuditLog:
         key_fingerprint_value: str | None = None,
         key_id: str | None = None,
         project: str | None = None,
+        internal: bool = False,
     ) -> AuditEvent:
         """Ajoute un événement et retourne sa représentation persistée."""
         raise NotImplementedError
@@ -329,14 +346,6 @@ class InMemoryAuditLog(AuditLog):
         self._next_id = 1
         self._lock = threading.Lock()
 
-    @staticmethod
-    def _stream_for(status_code: int) -> str:
-        return (
-            _AUDIT_STREAM_REJECTION
-            if status_code in _REJECTION_STATUS_CODES
-            else _AUDIT_STREAM_ACCESS
-        )
-
     def _prune_locked(self, stream: str) -> None:
         """Purge le flux demandé et avance son point de contrôle."""
         events = self._rejection_events if stream == _AUDIT_STREAM_REJECTION else self._events
@@ -363,8 +372,9 @@ class InMemoryAuditLog(AuditLog):
         key_fingerprint_value: str | None = None,
         key_id: str | None = None,
         project: str | None = None,
+        internal: bool = False,
     ) -> AuditEvent:
-        stream = self._stream_for(status_code)
+        stream = _stream_for(status_code, key_id, internal=internal)
         with self._lock:
             events = (
                 self._rejection_events
@@ -560,14 +570,6 @@ class SqliteAuditLog(AuditLog):
             else "audit_chain_state"
         )
 
-    @staticmethod
-    def _stream_for(status_code: int) -> str:
-        return (
-            _AUDIT_STREAM_REJECTION
-            if status_code in _REJECTION_STATUS_CODES
-            else _AUDIT_STREAM_ACCESS
-        )
-
     @classmethod
     def _checkpoint(cls, conn: Any, stream: str) -> tuple[str, int]:
         """Retourne le point de contrôle et le nombre d'événements purgés du flux."""
@@ -631,6 +633,7 @@ class SqliteAuditLog(AuditLog):
         key_fingerprint_value: str | None = None,
         key_id: str | None = None,
         project: str | None = None,
+        internal: bool = False,
     ) -> AuditEvent:
         return await asyncio.to_thread(
             self._record_sync,
@@ -641,6 +644,7 @@ class SqliteAuditLog(AuditLog):
             key_fingerprint_value=key_fingerprint_value,
             key_id=key_id,
             project=project,
+            internal=internal,
         )
 
     def _record_sync(  # noqa: PLR0913
@@ -653,8 +657,9 @@ class SqliteAuditLog(AuditLog):
         key_fingerprint_value: str | None = None,
         key_id: str | None = None,
         project: str | None = None,
+        internal: bool = False,
     ) -> AuditEvent:
-        stream = self._stream_for(status_code)
+        stream = _stream_for(status_code, key_id, internal=internal)
         safe_peer = _sanitize(peer, MAX_PEER_LENGTH) or "unknown"
         safe_action = _sanitize(action, MAX_ACTION_LENGTH) or "UNKNOWN"
         safe_target = _sanitize(target, MAX_TARGET_LENGTH)
