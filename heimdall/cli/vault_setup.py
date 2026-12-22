@@ -16,6 +16,11 @@ La configuration serveur (``server.env``) n'est chargée **que** par les
 commandes serveur et d'administration (``serve``, ``key``, ``audit``), jamais
 par les commandes client : ``heimdall run`` ne doit pas transmettre la clé
 maîtresse au processus qu'il lance.
+
+Cette non-transmission par l'environnement **n'est pas une isolation du
+système**. En mode local, le processus lancé tourne sous le même UID et peut
+lire ``server.env`` et ``vault.db`` sur disque : les droits ``0600`` protègent
+contre les autres comptes, pas contre votre propre compte (V-03).
 """
 
 from __future__ import annotations
@@ -415,6 +420,14 @@ _INIT_LOCAL_DONE: Final[str] = (
 )
 
 
+_LOCAL_SAME_UID_WARNING: Final[str] = (
+    "ATTENTION : même UID que les commandes de `heimdall run` : un code non fiable "
+    "peut lire server.env et vault.db.\n"
+    "Isolation requise : compte Unix dédié, ou mode Docker (vault.db en 10001, mais "
+    ".env reste lisible par vous)."
+)
+
+
 _DOCKER_OPTION = typer.Option(
     None,
     "--docker",
@@ -451,6 +464,8 @@ def vault_init_command(docker: Path | None = _DOCKER_OPTION) -> None:
         "IMPORTANT : sauvegardez ce fichier de configuration dans un coffre séparé ; "
         "sans lui, les secrets du Vault sont définitivement perdus."
     )
+    if docker is None:
+        typer.echo(_LOCAL_SAME_UID_WARNING, err=True)
     typer.echo("")
     typer.echo(_INIT_LOCAL_DONE if docker is None else _docker_next_steps(paths), nl=False)
 

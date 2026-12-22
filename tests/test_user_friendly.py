@@ -332,6 +332,12 @@ def test_vault_init_local_writes_private_complete_config(_isolated_home: Path) -
     # Aucun secret affiché.
     for key in ("HEIMDALL_VAULT_MASTER_KEY", "HEIMDALL_VAULT_API_KEY_PEPPER"):
         assert values[key] not in result.output
+    # V-03 : la limite mono-UID est annoncée, avec les deux parades.
+    warning = [line for line in result.stderr.splitlines() if line.strip()]
+    assert len(warning) == 2
+    assert "même UID" in warning[0]
+    assert "server.env" in warning[0] and "vault.db" in warning[0]
+    assert "compte Unix dédié" in warning[1] and "Docker" in warning[1]
 
 
 def test_vault_init_never_overwrites(_isolated_home: Path) -> None:
@@ -374,6 +380,8 @@ def test_vault_init_docker_layout(tmp_path: Path) -> None:
         "HEIMDALL_VAULT_AUDIT_HMAC_KEY",
     }
     assert "sudo chown -R --no-dereference 10001" in result.output
+    # L'avertissement mono-UID est propre au mode local.
+    assert "même UID" not in result.output
 
 
 def test_vault_init_docker_requires_compose_file(tmp_path: Path) -> None:
