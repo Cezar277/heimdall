@@ -6,6 +6,7 @@ chaque commande client. Après :
 
 - ``heimdall vault init`` génère tout, avec des permissions privées
   (répertoire ``0700``, fichiers ``0600``), et refuse d'écraser quoi que ce soit ;
+  hors POSIX, ces droits ne sont pas applicables : la commande est refusée ;
 - ``heimdall vault serve`` démarre le serveur avec cette configuration ;
 - ``heimdall vault key create --project X --save`` émet la clé et l'enregistre
   là où le client la cherche (``heimdall vault login`` pour une clé existante) ;
@@ -27,6 +28,7 @@ from typing import Final
 
 import typer
 
+from heimdall.vault import atomic
 from heimdall.vault.atomic import format_env_value, parse_env_file, write_file_atomic
 from heimdall.vault.client import (
     DEFAULT_CA_FILENAME,
@@ -65,6 +67,35 @@ class SetupError(Exception):
     """Mise en route impossible ; le message est statique et actionnable."""
 
 
+ALLOW_UNRESTRICTED_ACL_OPTION = typer.Option(
+    False,
+    "--allow-unrestricted-acl",
+    help=(
+        "Windows : enregistrer quand même la clé API, lisible selon les ACL "
+        "héritées du dossier parent."
+    ),
+)
+
+
+def require_restrictable_key_file(allow_unrestricted_acl: bool) -> None:
+    """Refuse d'écrire une clé API hors POSIX sans consentement explicite."""
+    if not atomic.posix_permissions_enforced() and not allow_unrestricted_acl:
+        raise SetupError(
+            "enregistrement de la clé refusé : sous Windows, le fichier ne peut pas "
+            "être isolé des autres comptes locaux. Utilisez Linux ou WSL, ou relancez "
+            "avec --allow-unrestricted-acl"
+        )
+
+
+def _require_posix_for_init() -> None:
+    """``init`` écrit la clé maîtresse : aucun repli ni consentement hors POSIX."""
+    if not atomic.posix_permissions_enforced():
+        raise SetupError(
+            "`vault init` refusé sous Windows : la clé maîtresse ne peut pas être "
+            "protégée et le serveur Vault n'y démarre pas. Utilisez Linux ou WSL"
+        )
+
+
 def server_config_dir() -> Path:
     """Répertoire privé de la configuration serveur locale."""
     return heimdall_config_dir() / SERVER_DIRNAME
@@ -101,7 +132,13 @@ def _check_private_file(path: Path) -> None:
         raise SetupError("configuration serveur illisible") from None
     if not stat.S_ISREG(info.st_mode):
         raise SetupError("configuration serveur refusée : fichier non régulier ou lien")
-    if os.name == "posix" and (
+    if not atomic.posix_permissions_enforced():
+        typer.echo(
+            f"{atomic.UNRESTRICTED_ACL_WARNING} (configuration serveur : propriétaire "
+            "et droits non vérifiés).",
+            err=True,
+        )
+    elif (
         info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077
     ):
         raise SetupError(
@@ -262,6 +299,7 @@ def _write_private(path: Path, content: str | bytes) -> None:
 
 def init_local() -> dict[str, Path]:
     """Configuration d'un Vault local (sans Docker) ; rend les chemins écrits."""
+    _require_posix_for_init()
     config_dir = server_config_dir()
     env_path = config_dir / SERVER_ENV_FILENAME
     cert_path = config_dir / TLS_CERT_FILENAME
@@ -297,6 +335,7 @@ def init_local() -> dict[str, Path]:
 
 def init_docker(directory: Path) -> dict[str, Path]:
     """Fichiers attendus par ``docker-compose.yml`` dans ``directory``."""
+    _require_posix_for_init()
     root = directory.resolve()
     if not (root / "docker-compose.yml").is_file():
         raise SetupError(
@@ -326,8 +365,14 @@ def init_docker(directory: Path) -> dict[str, Path]:
     return {"config": env_path, "ca": ca_path, "secrets": secrets_dir, "data": data_dir}
 
 
-def save_client_key(raw_key: str, *, force: bool = False) -> Path:
-    """Enregistre la clé API client en ``0600`` à l'emplacement lu par défaut."""
+def save_client_key(
+    raw_key: str, *, force: bool = False, allow_unrestricted_acl: bool = False
+) -> Path:
+    """Enregistre la clé API client en ``0600`` à l'emplacement lu par défaut.
+
+    Hors POSIX, refuse sauf ``allow_unrestricted_acl`` (puis avertit).
+    """
+    require_restrictable_key_file(allow_unrestricted_acl)
     key = raw_key.strip()
     if (
         not key
@@ -341,6 +386,8 @@ def save_client_key(raw_key: str, *, force: bool = False) -> Path:
             f"une clé est déjà enregistrée ({display_path(path)}) : relancez avec --force "
             "pour la remplacer"
         )
+    if not atomic.posix_permissions_enforced():
+        typer.echo(f"{atomic.UNRESTRICTED_ACL_WARNING}.", err=True)
     _make_private_dir(path.parent)
     _write_private(path, key + "\n")
     return path
@@ -395,7 +442,10 @@ def vault_init_command(docker: Path | None = _DOCKER_OPTION) -> None:
     except SetupError as exc:
         typer.echo(f"Erreur : {exc}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(f"Configuration du Vault écrite dans {display_path(paths['config'])} (droits 0600).")
+    typer.echo(
+        f"Configuration du Vault écrite dans {display_path(paths['config'])}"
+        f"{atomic.mode_600_suffix()}."
+    )
     typer.echo(f"Certificat approuvé par le client : {display_path(paths['ca'])}.")
     typer.echo(
         "IMPORTANT : sauvegardez ce fichier de configuration dans un coffre séparé ; "
@@ -436,21 +486,31 @@ def vault_serve_command() -> None:
 
 def vault_login_command(
     force: bool = typer.Option(False, "--force", help="Remplace la clé déjà enregistrée."),
+    allow_unrestricted_acl: bool = ALLOW_UNRESTRICTED_ACL_OPTION,
 ) -> None:
-    """Enregistre votre clé API (0600) : push, pull et run la trouvent ensuite seuls."""
+    """Enregistre votre clé API (fichier privé) : push, pull et run la trouvent ensuite seuls."""
+    try:
+        # Avant toute saisie : ne pas demander un secret que l'on refusera.
+        require_restrictable_key_file(allow_unrestricted_acl)
+    except SetupError as exc:
+        typer.echo(f"Erreur : {exc}", err=True)
+        raise typer.Exit(code=2) from None
     if sys.stdin.isatty():
         raw = typer.prompt("Clé API", hide_input=True)
     else:
         raw = sys.stdin.readline(_MAX_API_KEY_CHARS + 2)
     try:
-        path = save_client_key(raw, force=force)
+        path = save_client_key(
+            raw, force=force, allow_unrestricted_acl=allow_unrestricted_acl
+        )
     except SetupError as exc:
         typer.echo(f"Erreur : {exc}", err=True)
         raise typer.Exit(code=2) from None
-    typer.echo(f"Clé API enregistrée dans {display_path(path)} (droits 0600).")
+    typer.echo(f"Clé API enregistrée dans {display_path(path)}{atomic.mode_600_suffix()}.")
 
 
 __all__ = [
+    "ALLOW_UNRESTRICTED_ACL_OPTION",
     "SetupError",
     "client_ca_path",
     "client_key_path",
@@ -459,6 +519,7 @@ __all__ = [
     "init_local",
     "load_server_env",
     "load_server_env_or_exit",
+    "require_restrictable_key_file",
     "save_client_key",
     "server_env_path",
     "vault_init_command",

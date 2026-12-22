@@ -26,9 +26,11 @@ from typer.testing import CliRunner
 
 from heimdall.cli import diagnostics, vault_setup
 from heimdall.cli.main import app
+from heimdall.remediation.env import update_env_file
+from heimdall.vault import atomic
 from heimdall.vault.app import VaultSettings, get_settings
 from heimdall.vault.atomic import parse_env_file
-from heimdall.vault.client import resolve_ca_cert
+from heimdall.vault.client import resolve_api_key, resolve_ca_cert
 from heimdall.vault.crypto import generate_loopback_tls_pair
 
 _SECRET = "sk_live_4eC39HqLyjWDarjtT1zdp7dc"  # noqa: S105 - clé de test Stripe documentée
@@ -211,7 +213,8 @@ def test_root_help_says_where_to_start() -> None:
 def test_project_id_help_is_rendered_in_full() -> None:
     output = _help("vault", "key", "create")
     assert "^{0,63}$" not in output
-    assert "minuscules, chiffres" in output
+    # La phrase peut être coupée en fin de ligne du cadre : on juge le texte.
+    assert "minuscules, chiffres" in " ".join(output.replace("│", " ").split())
 
 
 # -- heimdall init --------------------------------------------------------------
@@ -614,3 +617,160 @@ def test_debug_does_not_leak_into_the_next_invocation(tmp_path: Path) -> None:
     second = CliRunner().invoke(app, ["scan", "--ci", str(repo)])
     assert "cause :" not in second.stderr
     assert "Relancez avec --debug" in second.stderr
+
+
+# -- V-07 : hors POSIX, jamais de « 0600 » annoncé ni de secret écrit en silence -
+
+_API_KEY = "cle_api_de_test_0123456789"
+_ACL_WARNING = "ACL héritées du dossier parent"
+
+
+def _simulate_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remplace le point unique : changer ``os.name`` casserait ``pathlib`` sous Linux."""
+    monkeypatch.setattr(atomic, "posix_permissions_enforced", lambda: False)
+
+
+def test_permissions_are_enforced_only_on_posix(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert atomic.posix_permissions_enforced() is (os.name == "posix")
+    monkeypatch.setattr(os, "name", "nt")
+    assert atomic.posix_permissions_enforced() is False
+    assert atomic.mode_600_suffix() == ""
+
+
+def test_check_file_mode_600_is_false_off_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "private"
+    target.write_text("x", encoding="utf-8")
+    target.chmod(0o600)
+    assert atomic.check_file_mode_600(target) is True
+    monkeypatch.setattr(os, "name", "nt")
+    assert atomic.check_file_mode_600(target) is False
+
+
+@pytest.mark.parametrize("docker", [False, True])
+def test_vault_init_is_refused_off_posix(
+    tmp_path: Path, _isolated_home: Path, monkeypatch: pytest.MonkeyPatch, docker: bool
+) -> None:
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    _simulate_windows(monkeypatch)
+    argv = ["vault", "init", *(["--docker", str(deploy)] if docker else [])]
+    result = CliRunner().invoke(app, argv)
+    assert result.exit_code == 1
+    assert "refusé sous Windows" in result.stderr
+    assert "0600" not in result.output
+    assert [path.name for path in deploy.iterdir()] == ["docker-compose.yml"]
+    assert not (_isolated_home / ".config" / "heimdall").exists()
+
+
+def test_vault_login_is_refused_off_posix_without_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _simulate_windows(monkeypatch)
+    result = CliRunner().invoke(app, ["vault", "login"], input=_API_KEY + "\n")
+    assert result.exit_code == 2
+    assert "--allow-unrestricted-acl" in result.stderr
+    assert "0600" not in result.output
+    assert not vault_setup.client_key_path().exists()
+    with pytest.raises(vault_setup.SetupError):
+        vault_setup.save_client_key(_API_KEY)
+    assert not vault_setup.client_key_path().exists()
+
+
+def test_vault_login_opt_in_off_posix_saves_and_warns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _simulate_windows(monkeypatch)
+    result = CliRunner().invoke(
+        app, ["vault", "login", "--allow-unrestricted-acl"], input=_API_KEY + "\n"
+    )
+    assert result.exit_code == 0, result.output
+    assert _ACL_WARNING in result.stderr
+    assert "0600" not in result.output
+    assert vault_setup.client_key_path().read_text(encoding="utf-8") == _API_KEY + "\n"
+
+
+def test_vault_login_still_announces_0600_on_posix() -> None:
+    result = CliRunner().invoke(app, ["vault", "login"], input=_API_KEY + "\n")
+    assert result.exit_code == 0, result.output
+    assert "(droits 0600)." in result.stdout
+    assert _ACL_WARNING not in result.output
+
+
+def test_key_create_save_off_posix_refuses_before_issuing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert CliRunner().invoke(app, ["vault", "init"]).exit_code == 0
+    _simulate_windows(monkeypatch)
+    argv = ["vault", "key", "create", "--project", "demo", "--save"]
+    with patch("heimdall.cli.vault_keys.vault_auth.issue_api_key") as issue:
+        result = CliRunner().invoke(app, argv)
+    assert result.exit_code == 2
+    assert "--allow-unrestricted-acl" in result.stderr
+    assert "0600" not in result.output
+    issue.assert_not_called()
+    assert not vault_setup.client_key_path().exists()
+
+
+def test_key_create_save_opt_in_off_posix_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert CliRunner().invoke(app, ["vault", "init"]).exit_code == 0
+    _simulate_windows(monkeypatch)
+    result = CliRunner().invoke(
+        app,
+        ["vault", "key", "create", "--project", "demo", "--save", "--allow-unrestricted-acl"],
+    )
+    assert result.exit_code == 0, result.output
+    assert _ACL_WARNING in result.stderr
+    assert "0600" not in result.output
+    assert vault_setup.client_key_path().is_file()
+
+
+@pytest.mark.parametrize("posix", [True, False])
+def test_vault_pull_message_matches_the_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, posix: bool
+) -> None:
+    output = tmp_path / ".env"
+    output.write_text("OLD=1\n", encoding="utf-8")
+    if not posix:
+        _simulate_windows(monkeypatch)
+    with (
+        patch("heimdall.cli.vault_client._init_client"),
+        patch(
+            "heimdall.cli.vault_client._pull_secrets_from_vault",
+            return_value={"DB_PASS": "valeur-de-test"},
+        ),
+    ):
+        result = CliRunner().invoke(
+            app,
+            ["vault", "pull", "--project", "demo", "--name", "DB_PASS", "--output", str(output)],
+        )
+    assert result.exit_code == 0, result.output
+    assert "DB_PASS" in output.read_text(encoding="utf-8")
+    assert output.with_name(".env.bak").is_file()
+    assert result.output.count("(droits 0600)") == (2 if posix else 0)
+    assert (_ACL_WARNING in result.stderr) is not posix
+
+
+def test_private_files_are_read_with_a_warning_off_posix(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert CliRunner().invoke(app, ["vault", "init"]).exit_code == 0
+    vault_setup.save_client_key(_API_KEY)
+    assert resolve_api_key() == _API_KEY
+    assert vault_setup.load_server_env() is True
+    assert _ACL_WARNING not in capsys.readouterr().err
+    _simulate_windows(monkeypatch)
+    assert resolve_api_key() == _API_KEY
+    assert vault_setup.load_server_env() is True
+    assert capsys.readouterr().err.count(_ACL_WARNING) == 2
+
+
+def test_env_remediation_keeps_working_off_posix_and_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _simulate_windows(monkeypatch)
+    with pytest.warns(UserWarning, match=_ACL_WARNING):
+        written = update_env_file(tmp_path, {"DB_PASS": "valeur-de-test"})
+    assert "DB_PASS" in written.read_text(encoding="utf-8")

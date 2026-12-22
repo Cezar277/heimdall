@@ -504,3 +504,21 @@ document si `count != len(findings)` (contrainte explicitée dans la
 .venv/bin/ruff check heimdall tests
 .venv/bin/mypy heimdall
 ```
+
+## Commandes Vault sous Windows
+
+Les droits `0600` sont appliqués et annoncés sous Linux, macOS et WSL
+seulement. Sous Windows natif, un fichier hérite des ACL du dossier parent et
+peut rester lisible par d'autres comptes locaux ; Heimdall ne pose pas d'ACL
+restrictive (Windows est hors cible de production).
+
+| Commande | Windows natif |
+|---|---|
+| `vault init`, `vault init --docker` | Refusé (code 1) : ces commandes écrivent la clé maîtresse. |
+| `vault login`, `vault key create --save` | Refusé (code 2) sauf `--allow-unrestricted-acl`, qui enregistre et avertit. |
+| `vault pull` | Écrit le `.env` et sa sauvegarde, avec un avertissement. |
+| Lecture de la clé API ou de `server.env` | Avertissement : propriétaire et droits non vérifiés. |
+| `fix` (écriture du `.env`) | Écrit le `.env`, avec un avertissement. |
+
+L'avertissement est : « Windows : ACL héritées du dossier parent, fichier non
+isolé des autres comptes locaux ».

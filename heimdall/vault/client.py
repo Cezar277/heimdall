@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn
 from urllib.parse import urlparse
 
 from heimdall.mcp.gitdiff import GitAccess
+from heimdall.vault import atomic
 from heimdall.vault.atomic import (
     _bounded_error_message,
     _open_file_read_fd,
@@ -261,7 +262,13 @@ def _read_and_check_key_file(path: Path) -> str:  # noqa: PLR0912
                 f"Fichier de clé API trop volumineux (max {_MAX_API_KEY_FILE_BYTES} octets)."
             )
 
-        if os.name == "posix":
+        if not atomic.posix_permissions_enforced():
+            print(
+                f"{atomic.UNRESTRICTED_ACL_WARNING} (clé API : propriétaire et droits "
+                "non vérifiés).",
+                file=sys.stderr,
+            )
+        else:
             if st.st_uid != os.getuid():
                 raise VaultClientError(
                     "Le fichier de clé API doit appartenir à l'utilisateur courant."
@@ -302,7 +309,7 @@ def _read_and_check_key_file(path: Path) -> str:  # noqa: PLR0912
 
 
 def resolve_api_key(key_file: Path | None = None) -> str:
-    """Résout la clé API depuis HEIMDALL_API_KEY ou un fichier en droits 0600.
+    """Résout la clé API depuis HEIMDALL_API_KEY ou un fichier privé.
 
     JAMAIS depuis un argument de commande (invariant DoD ticket #98).
     """
@@ -329,10 +336,11 @@ def resolve_api_key(key_file: Path | None = None) -> str:
                 # Python) : traité comme absent, jamais de traceback.
                 usable_path = None
         if usable_path is None:
+            mode = "en permissions 0600 " if atomic.posix_permissions_enforced() else ""
             raise VaultClientError(
                 "Clé API du Vault requise. "
                 "Définir la variable d'environnement HEIMDALL_API_KEY "
-                "ou placer la clé dans un fichier en permissions 0600 "
+                f"ou placer la clé dans un fichier {mode}"
                 "(HEIMDALL_API_KEY_FILE ou ~/.config/heimdall/vault.key)."
             )
         key = _read_and_check_key_file(usable_path)

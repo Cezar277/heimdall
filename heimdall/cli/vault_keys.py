@@ -39,14 +39,17 @@ from heimdall.cli.vault_client import (
     vault_run,
 )
 from heimdall.cli.vault_setup import (
+    ALLOW_UNRESTRICTED_ACL_OPTION,
     SetupError,
     display_path,
     load_server_env_or_exit,
+    require_restrictable_key_file,
     save_client_key,
     vault_init_command,
     vault_login_command,
     vault_serve_command,
 )
+from heimdall.vault import atomic
 from heimdall.vault import auth as vault_auth
 from heimdall.vault.audit import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, SqliteAuditLog
 from heimdall.vault.crypto import (
@@ -185,11 +188,19 @@ def create_key(
         "--save",
         help=(
             "Enregistre la clé pour le client local (~/.config/heimdall/vault.key, "
-            "0600) au lieu de l'afficher."
+            "fichier privé) au lieu de l'afficher."
         ),
     ),
+    allow_unrestricted_acl: bool = ALLOW_UNRESTRICTED_ACL_OPTION,
 ) -> None:
     """Émet une clé API de projet et l'affiche UNE SEULE FOIS (ou l'enregistre avec --save)."""
+    if save:
+        try:
+            # Avant l'émission : un refus ne doit pas laisser de clé orpheline.
+            require_restrictable_key_file(allow_unrestricted_acl)
+        except SetupError as exc:
+            typer.echo(f"Erreur : {exc}", err=True)
+            raise typer.Exit(code=2) from None
     try:
         resolved = _resolve_db_path(db_path)
         pepper = _explicit_pepper()
@@ -207,14 +218,16 @@ def create_key(
         raise typer.Exit(code=1) from None
     if save:
         try:
-            saved = save_client_key(issued.raw_key)
+            saved = save_client_key(
+                issued.raw_key, allow_unrestricted_acl=allow_unrestricted_acl
+            )
         except SetupError as exc:
             # La clé est émise : ne jamais la perdre, l'afficher en repli.
             typer.echo(f"Avertissement : {exc}", err=True)
         else:
             typer.echo(
-                f"Clé API de projet émise et enregistrée dans {display_path(saved)} "
-                "(droits 0600)."
+                f"Clé API de projet émise et enregistrée dans {display_path(saved)}"
+                f"{atomic.mode_600_suffix()}."
             )
             typer.echo(f"Identifiant : {issued.key_id}")
             typer.echo(f"Projet      : {issued.project_id}")

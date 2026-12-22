@@ -52,6 +52,7 @@ from heimdall.mcp.masking import mask_text, shannon_entropy
 from heimdall.mcp.paths import ConfinedPath, PathEscape, confine, is_rel_path
 from heimdall.remediation.naming import validate_variable_name
 from heimdall.remediation.templates import TemplateError
+from heimdall.vault import atomic
 from heimdall.vault.atomic import (
     _decode_env_value,
     _get_git_toplevel,
@@ -1046,7 +1047,10 @@ def _write_prepared_env_file(env_file: Path, content: str) -> Path:
     """Écrit atomiquement le contenu .env déjà préparé en mode 0600 et le vérifie."""
     _write_text_atomic_checked(env_file, content, _SECURE_ENV_MODE)
 
-    if not check_file_mode_600(env_file):
+    if not atomic.posix_permissions_enforced():
+        # Mode invérifiable : `fix` reste utilisable sous Windows, mais le dit.
+        warnings.warn(f"{atomic.UNRESTRICTED_ACL_WARNING} (.env).", stacklevel=2)
+    elif not check_file_mode_600(env_file):
         raise EnvRemediationError("permissions invalides : .env n'est pas en mode 0600")
 
     return env_file

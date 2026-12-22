@@ -49,6 +49,12 @@ python3 -m venv .venv
 
 Windows / PowerShell : remplacer `.venv/bin/python` par `.venv\Scripts\python.exe`.
 
+Les droits `0600` n'existent que sous Linux/macOS (ou WSL). Sous Windows natif,
+les commandes `heimdall vault` qui touchent des secrets se comportent ainsi
+(détail : [docs/cli.md](docs/cli.md#commandes-vault-sous-windows)) :
+`vault init` est refusé, `vault login` et `vault key create --save` exigent
+`--allow-unrestricted-acl`, `vault pull` avertit que le `.env` n'est pas isolé.
+
 > Avertissement supply-chain : `pip install -e .[dev]` seul résout sans
 > vérification d'intégrité — pratique pour développer, **jamais pour une
 > preuve** (preuve = bloc vérifié ci-dessus).
