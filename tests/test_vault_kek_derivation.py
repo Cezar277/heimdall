@@ -20,6 +20,7 @@ synthétiques. Aucun secret réel n'est présent dans ce fichier.
 """
 
 import base64
+import os
 import tempfile
 import unicodedata
 import unittest
@@ -191,6 +192,63 @@ class Argon2idDerivationTests(unittest.TestCase):
             derive_kek_from_master_key("A" * (MIN_MASTER_KEY_BYTES - 1), _SALT_A)
         with self.assertRaises(ValueError):
             derive_kek_from_master_key("A" * MIN_MASTER_KEY_BYTES, _SALT_A)
+
+
+class MasterKeyRobustnessTests(unittest.TestCase):
+    """Constat V-09 (#284) : longueur et entropie de Shannon ne suffisent pas."""
+
+    # Phrases faibles factices, reprises du PoC ou construites sur le même motif.
+    _WEAK = (
+        "heimdallheimdallheimdall2026!!xyz",
+        "HeimdallHeimdallHeimdall2026!!XYZ",
+        "azertyuiopqsdfghjklmwxcvbn123456",
+        "qwertyuiopasdfghjklzxcvbnm123456",
+        "12345678901234567890123456789012345",
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+        "654321nbvcxwmlkjhgfdsqpoiuytreza",
+        "passwordpasswordpassword123!abcd",
+        "motdepassemotdepasse2026azertyuiop",
+    )
+
+    def test_weak_master_keys_are_rejected_at_startup_and_derivation(self) -> None:
+        for weak in self._WEAK:
+            with self.subTest(master_key=weak):
+                with self.assertRaises(ValueError) as derived:
+                    derive_kek_from_master_key(weak, _SALT_A)
+                with self.assertRaises(ValidationError) as configured:
+                    VaultSettings(master_key=weak, kek_salt=_SALT_A, api_key_pepper=_PEPPER)
+                # La clé refusée n'est jamais recopiée dans l'erreur.
+                self.assertNotIn(weak, str(derived.exception))
+                self.assertNotIn(weak, str(configured.exception))
+
+    def test_generated_master_keys_are_accepted(self) -> None:
+        for _ in range(50):
+            key = generate_master_key()
+            VaultSettings(master_key=key, kek_salt=_SALT_A, api_key_pepper=_PEPPER)
+
+    def test_random_encodings_and_passphrases_are_accepted(self) -> None:
+        accepted = (
+            # Formes `openssl rand -base64 32` / `-hex 32` : tirées à l'exécution.
+            base64.b64encode(os.urandom(32)).decode("ascii"),
+            os.urandom(32).hex(),
+            # Phrases factices de 6 à 8 mots sans lien entre eux (type diceware).
+            "cactus-ferry-oignon-pupitre-lagune-moufle",
+            "velours pingouin escalier mangue tournevis falaise",
+            "orbit lantern pickle glacier mammoth violin canyon biscuit",
+            _MASTER_KEY,
+        )
+        for key in accepted:
+            with self.subTest(master_key=key):
+                VaultSettings(master_key=key, kek_salt=_SALT_A, api_key_pepper=_PEPPER)
+
+    def test_existing_weak_key_can_still_be_read_to_migrate_it(self) -> None:
+        """Sans cette voie, un Vault antérieur au #284 ne pourrait plus migrer."""
+        weak = self._WEAK[2]
+        kek = derive_kek_from_master_key(weak, _SALT_A, require_robust=False)
+        self.assertEqual(len(kek), ARGON2ID_HASH_LEN)
+        # Les contrôles M-11 antérieurs restent appliqués.
+        with self.assertRaises(ValueError):
+            derive_kek_from_master_key("ab" * 16, _SALT_A, require_robust=False)
 
 
 class VaultSettingsMasterKeyTests(unittest.TestCase):

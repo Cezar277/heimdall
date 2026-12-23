@@ -133,8 +133,10 @@ test -r secrets/vault_tls_cert.pem || {
 }
 ```
 
-- `HEIMDALL_VAULT_MASTER_KEY` : phrase de passe longue et unique, **sans
-  espaces de bord**. Elle dérive la KEK par Argon2id au démarrage.
+- `HEIMDALL_VAULT_MASTER_KEY` : clé aléatoire (comme ci-dessus) ou phrase de 6
+  mots tirés au hasard, 32 octets minimum, **sans espaces de bord**. Les suites
+  de clavier, répétitions et mots courants sont refusés. Elle dérive la KEK par
+  Argon2id au démarrage.
 - `HEIMDALL_VAULT_KEK_SALT` : sel public de 16 octets, à conserver avec la clé
   maîtresse. Le perdre rend les secrets existants illisibles.
 - `HEIMDALL_VAULT_API_KEY_PEPPER` : pepper d'authentification, distinct de la
@@ -441,6 +443,25 @@ que le `chmod` porte sur exactement le fichier écrit, même à cheval sur minui
 L'archive est écrite dans `$HOME`, **jamais dans le dépôt** : même chiffrée,
 elle contient la clé maîtresse, le pepper et la clé TLS. Ne jamais conserver
 l'archive `.tgz` en clair.
+
+### Clé maîtresse refusée au démarrage (#284)
+
+Une installation antérieure dont la clé maîtresse est trop prévisible est
+désormais refusée par le serveur. **Ne pas modifier la clé dans `.env` à la
+main** : les secrets existants deviendraient illisibles. La remplacer par une
+rotation, serveur arrêté et base sauvegardée :
+
+1. exporter `HEIMDALL_VAULT_OLD_MASTER_KEY` et `HEIMDALL_VAULT_OLD_KEK_SALT`
+   (valeurs actuelles), puis `HEIMDALL_VAULT_NEW_MASTER_KEY` et
+   `HEIMDALL_VAULT_NEW_KEK_SALT` (nouvelles) ;
+2. exporter `HEIMDALL_VAULT_AUDIT_HMAC_KEY`, obligatoire ; si le serveur n'en
+   avait pas, migrer d'abord le journal avec `heimdall vault audit rekey` (voir
+   son `--help`) ;
+3. lancer `heimdall vault rotate-kek --db-path <chemin absolu de la base>` ;
+4. reporter la nouvelle clé et le nouveau sel dans `.env`, puis redémarrer.
+
+Avec Docker, `data/vault.db` appartient à l'UID 10001 : lancer ces commandes
+avec un compte autorisé à l'écrire.
 
 ### Réinitialisation (destructif)
 
