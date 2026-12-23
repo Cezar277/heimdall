@@ -74,7 +74,8 @@ beaucoup plus cher, alors que HKDF (rapide et déterministe) ne ralentit pas
 une attaque par dictionnaire.
 
 Décision : Heimdall accepte une clé maîtresse sous forme de phrase de passe
-(minimum 16 octets / 128 bits) **et** utilise Argon2id dans tous les cas. Ce
+(32 octets minimum, soit 256 bits de matériau, depuis l'audit M-11 ; voir aussi
+la règle de robustesse, §7) **et** utilise Argon2id dans tous les cas. Ce
 choix est défendable à l'oral :
 
 - il couvre le cas faible (phrase de passe) sans exiger de l'exploitant qu'il
@@ -158,6 +159,38 @@ avec la canonisation NFC des **valeurs** de secrets (décision #62) : la KEK
 chiffre des octets NFC ; la matière qui la produit est NFC elle aussi.
 Les octets bruts (`bytes`) ne subissent aucune normalisation : ils sont
 utilisés tels quels (appellants qui détiennent déjà une clé aléatoire).
+
+### 7. Robustesse de la clé maîtresse (constat V-09, #284)
+
+La longueur et l'entropie de Shannon ne suffisent pas :
+`azertyuiopqsdfghjklmwxcvbn123456` compte 32 symboles distincts, mais se devine
+en quelques essais. Une clé maîtresse doit remplir toutes ces conditions :
+
+- 32 octets minimum (et au plus `MAX_SERVER_HMAC_KEY_BYTES`) ;
+- 8 symboles distincts, aucune période répétitive, entropie de Shannon >= 3
+  bits (audit M-11) ;
+- au moins **80 bits estimés** (`MIN_MASTER_KEY_ESTIMATED_BITS`). Les suites de
+  clavier AZERTY et QWERTY (dans les deux sens), les séquences alphabétiques et
+  numériques, les sous-chaînes répétées, une courte liste de mots courants et de
+  noms du produit, et les années ne coûtent que quelques bits chacun ; les
+  autres caractères coûtent `log2` de la taille de l'alphabet employé.
+
+Les phrases de passe restent admises : la garde « phrase humaine » de la clé
+HMAC serveur n'est pas appliquée. Les clés de `generate_master_key()`,
+d'`openssl rand -base64 32` et les phrases de 6 mots tirés au hasard dépassent
+largement le seuil.
+
+**Alternative écartée :** `zxcvbn`, plus fin, ajouterait une dépendance et ses
+deux locks pour un contrôle exécuté sur une seule valeur.
+
+**Limite acceptée :** l'estimation est une heuristique. Une phrase faite de mots
+absents de la liste (citation connue, substitutions `0`/`o`) reste surévaluée ;
+seule une clé aléatoire donne une garantie.
+
+**Vault existant :** une clé antérieure qui ne passe plus est refusée au
+démarrage du serveur. Les commandes CLI continuent de la lire pour permettre son
+remplacement par `heimdall vault rotate-kek`, qui applique la règle à la seule
+nouvelle clé ([procédure](../install.md#clé-maîtresse-refusée-au-démarrage-284)).
 
 ## Compatibilité et non-régression
 

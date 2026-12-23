@@ -1191,6 +1191,40 @@ class VaultRotateCliTests(unittest.TestCase):
         assert rec is not None
         self.assertEqual(rec["value"], "val_argon2")
 
+    def test_cli_rotate_migrates_a_weak_master_key_but_refuses_a_weak_new_one(self) -> None:
+        """#284 : l'ancienne clé faible reste lisible, la nouvelle doit être robuste."""
+        weak_old = "azertyuiopqsdfghjklmwxcvbn123456"  # factice, motif clavier
+        weak_new = "qwertyuiopasdfghjklzxcvbnm123456"  # factice, motif clavier
+        strong_new = "cactus-ferry-oignon-pupitre-lagune-moufle"
+        old_salt = generate_kek_salt()
+        new_salt = generate_kek_salt()
+        old_cipher = VaultCipher.from_master_key(weak_old, old_salt, require_robust=False)
+
+        db_path = Path(self.tmp.name) / "vault_weak.db"
+        init_db(db_path)
+        SqliteSecretStore(db_path, old_cipher)._create("demo", "prod", "TOKEN", "val_weak")
+
+        env = {
+            "HEIMDALL_VAULT_OLD_MASTER_KEY": weak_old,
+            "HEIMDALL_VAULT_OLD_KEK_SALT": old_salt,
+            "HEIMDALL_VAULT_NEW_MASTER_KEY": weak_new,
+            "HEIMDALL_VAULT_NEW_KEK_SALT": new_salt,
+        }
+        args = ["vault", "rotate-kek", "--db-path", str(db_path)]
+        refused = self.runner.invoke(cli_app, args, env=env)
+        self.assertEqual(refused.exit_code, 2, refused.output)
+        self.assertIn("trop prévisible", refused.output)
+        self.assertNotIn(weak_new, refused.output)
+
+        env["HEIMDALL_VAULT_NEW_MASTER_KEY"] = strong_new
+        migrated = self.runner.invoke(cli_app, args, env=env)
+        self.assertEqual(migrated.exit_code, 0, migrated.output)
+
+        new_cipher = VaultCipher.from_master_key(strong_new, new_salt)
+        record = SqliteSecretStore(db_path, new_cipher)._get("demo", "prod", "TOKEN")
+        assert record is not None
+        self.assertEqual(record["value"], "val_weak")
+
     def test_cli_rotate_rejects_identical_keys(self) -> None:
         """Code 2 si l'ancienne et la nouvelle KEK sont identiques."""
         env = {

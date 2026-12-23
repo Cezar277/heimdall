@@ -241,6 +241,45 @@ ARGON2ID_SALT_BYTES: int = 16  # 128 bits, sel public stocké à côté de la cl
 MIN_MASTER_KEY_BYTES: int = 32
 _MIN_MASTER_KEY_DISTINCT_BYTES: int = 8
 _MIN_MASTER_KEY_SHANNON_ENTROPY: float = 3.0
+# Robustesse face à un attaquant qui essaie d'abord les motifs humains (constat
+# V-09, #284) : l'entropie de Shannon ne voit ni « azerty… » ni un mot répété.
+# L'estimation est locale (aucune dépendance) et volontairement heuristique.
+MIN_MASTER_KEY_ESTIMATED_BITS: int = 80
+_KEYBOARD_SEQUENCES: tuple[str, ...] = (
+    "azertyuiop",
+    "qsdfghjklm",
+    "wxcvbn",
+    "qwertyuiop",
+    "asdfghjkl",
+    "zxcvbnm",
+    "abcdefghijklmnopqrstuvwxyz",
+    "01234567890",
+    "1qaz2wsx3edc4rfv",
+)
+_ALL_SEQUENCES: tuple[str, ...] = _KEYBOARD_SEQUENCES + tuple(
+    sequence[::-1] for sequence in _KEYBOARD_SEQUENCES
+)
+# Noms du produit et mots de passe courants : un essai de dictionnaire chacun.
+_PREDICTABLE_WORDS: tuple[str, ...] = (
+    "heimdall",
+    "motdepasse",
+    "password",
+    "passw0rd",
+    "changeme",
+    "letmein",
+    "welcome",
+    "bonjour",
+    "soleil",
+    "secret",
+    "master",
+    "vault",
+    "admin",
+    "azerty",
+    "qwerty",
+)
+_YEAR_PATTERN: re.Pattern[str] = re.compile(r"(?:19|20)\d\d")
+_MIN_PATTERN_CHARS: int = 4
+_PREDICTABLE_WORD_BITS: float = 8.0
 
 # Label de domaine stable de la sous-clé d'empreinte (invariant 5 : la KEK de
 # chiffrement n'est jamais réutilisée directement comme clé HMAC). Changer ce
@@ -253,6 +292,10 @@ _AUDIT_HKDF_INFO: bytes = b"heimdall-vault-audit-hmac-v1"
 
 class VaultCipherError(ValueError):
     """Erreur de chiffrement/déchiffrement sans détail sensible."""
+
+
+class WeakMasterKeyError(ValueError):
+    """Clé maîtresse trop prévisible ; le message ne contient jamais la clé."""
 
 
 class KekHmacContinuityError(VaultCipherError):
@@ -881,13 +924,80 @@ def _zeroize_buffer(buffer: bytearray) -> None:
     buffer[:] = b"\x00" * len(buffer)
 
 
-def _validate_master_key_complexity(key_bytes: bytes) -> None:
+def _estimate_master_key_bits(key_bytes: bytes) -> float:
+    """Estime en bits le coût de devinette d'une clé maîtresse (#284).
+
+    La clé est découpée de gauche à droite. Une suite de clavier, une séquence,
+    une sous-chaîne déjà vue, un mot courant ou une année coûtent quelques bits
+    d'un bloc ; tout autre caractère coûte ``log2`` de la taille de l'alphabet
+    employé. C'est une borne indicative, pas une mesure d'entropie : une phrase
+    construite sur des mots absents de la liste reste surévaluée.
+    """
+    try:
+        text = key_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        text = key_bytes.decode("latin-1")
+    pool = (
+        26 * any("a" <= char <= "z" for char in text)
+        + 26 * any("A" <= char <= "Z" for char in text)
+        + 10 * any("0" <= char <= "9" for char in text)
+        + 33 * any(char.isascii() and not char.isalnum() for char in text)
+        + 100 * (not text.isascii())
+    )
+    char_bits = math.log2(max(pool, 2))
+    folded = "".join(char.lower()[0] for char in text)
+
+    bits = 0.0
+    position = 0
+    while position < len(folded):
+        # Candidats (longueur couverte, coût) ; le plus long l'emporte.
+        candidates: list[tuple[int, float]] = []
+
+        length = 0
+        while position + length < len(folded):
+            if folded.find(folded[position : position + length + 1]) >= position:
+                break
+            length += 1
+        if length >= _MIN_PATTERN_CHARS:
+            candidates.append((length, math.log2(position) + math.log2(length)))
+
+        length = 0
+        while position + length < len(folded) and any(
+            folded[position : position + length + 1] in sequence for sequence in _ALL_SEQUENCES
+        ):
+            length += 1
+        if length >= _MIN_PATTERN_CHARS:
+            starts = sum(len(sequence) for sequence in _ALL_SEQUENCES)
+            candidates.append((length, math.log2(starts) + math.log2(length)))
+
+        candidates.extend(
+            (len(word), _PREDICTABLE_WORD_BITS)
+            for word in _PREDICTABLE_WORDS
+            if folded.startswith(word, position)
+        )
+        if _YEAR_PATTERN.match(folded, position):
+            candidates.append((4, _PREDICTABLE_WORD_BITS))
+
+        if candidates:
+            length, cost = max(candidates, key=lambda candidate: (candidate[0], -candidate[1]))
+        else:
+            length, cost = 1, char_bits
+        bits += cost
+        position += length
+    return bits
+
+
+def _validate_master_key_complexity(key_bytes: bytes, *, require_robust: bool = True) -> None:
     """Refuse une clé maîtresse courte, répétitive ou à faible entropie.
 
     Les contrôles de l'audit M-11 reprennent l'esprit de la clé HMAC serveur,
     sans la garde « phrase humaine » : une phrase de passe est un usage
     légitime de la clé maîtresse, protégée par Argon2id. Les motifs triviaux
     (``aaaaaaaa…``, ``abab…``) restent refusés.
+
+    ``require_robust`` ajoute l'estimation du #284 (suites clavier, répétitions,
+    mots courants). Elle n'est désactivée que pour relire un Vault existant
+    depuis la CLI, afin qu'une clé ancienne puisse être remplacée par rotation.
     """
     if len(key_bytes) < MIN_MASTER_KEY_BYTES:
         raise ValueError(
@@ -916,9 +1026,16 @@ def _validate_master_key_complexity(key_bytes: bytes) -> None:
             "Clé maîtresse invalide : entropie insuffisante. "
             "Utiliser generate_master_key()."
         )
+    if require_robust and _estimate_master_key_bits(key_bytes) < MIN_MASTER_KEY_ESTIMATED_BITS:
+        raise WeakMasterKeyError(
+            "Clé maîtresse invalide : trop prévisible (suites clavier, répétitions "
+            "ou mots courants). Utiliser une clé aléatoire (openssl rand -base64 32) "
+            "ou 6 mots tirés au hasard. Vault existant : remplacer la clé avec "
+            "`heimdall vault rotate-kek`."
+        )
 
 
-def _normalize_master_key(master_key: str | bytes) -> bytearray:
+def _normalize_master_key(master_key: str | bytes, *, require_robust: bool = True) -> bytearray:
     """Normalise la clé maîtresse en octets effaçables, sans écho dans une erreur.
 
     Une chaîne est une phrase de passe UTF-8 **canonisée NFC** avant encodage ;
@@ -951,11 +1068,13 @@ def _normalize_master_key(master_key: str | bytes) -> bytearray:
             raise ValueError("Clé maîtresse invalide : espaces de début ou de fin interdits.")
     else:
         raise ValueError("Clé maîtresse invalide : chaîne ou octets attendus.")
-    _validate_master_key_complexity(bytes(raw))
+    _validate_master_key_complexity(bytes(raw), require_robust=require_robust)
     return raw
 
 
-def derive_kek_from_master_key(master_key: str | bytes, salt: str | bytes) -> bytes:
+def derive_kek_from_master_key(
+    master_key: str | bytes, salt: str | bytes, *, require_robust: bool = True
+) -> bytes:
     """Dérive la KEK 256 bits avec Argon2id (ticket #262, ADR-005).
 
     ``argon2.low_level.hash_secret_raw`` est utilisée en ``Type.ID`` (Argon2id),
@@ -974,7 +1093,7 @@ def derive_kek_from_master_key(master_key: str | bytes, salt: str | bytes) -> by
     créée au dernier moment, pour la durée de l'appel seulement, et n'est pas
     mutée (voir ``_zeroize_buffer``).
     """
-    secret = _normalize_master_key(master_key)
+    secret = _normalize_master_key(master_key, require_robust=require_robust)
     try:
         salt_bytes = decode_kek_salt(salt)
         return argon2.low_level.hash_secret_raw(
@@ -1212,6 +1331,7 @@ class VaultCipher:
         salt: str | bytes,
         *,
         server_hmac_key: str | bytes | bytearray | None = None,
+        require_robust: bool = True,
     ) -> "VaultCipher":
         """Dérive la KEK avec Argon2id puis construit le chiffreur (ticket #262).
 
@@ -1239,7 +1359,7 @@ class VaultCipher:
                 "generate_server_hmac_key() comme seule voie supportée."
             )
         return cls(
-            derive_kek_from_master_key(master_key, salt),
+            derive_kek_from_master_key(master_key, salt, require_robust=require_robust),
             server_hmac_key=server_hmac_key,
         )
 

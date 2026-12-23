@@ -203,6 +203,8 @@ la base. La KEK est soit fournie directement (`HEIMDALL_VAULT_KEK`, mode
 historique), soit **dérivée une seule fois au démarrage** avec Argon2id depuis
 `HEIMDALL_VAULT_MASTER_KEY` + `HEIMDALL_VAULT_KEK_SALT` (ticket #262, 64 Mio /
 3 itérations / 4 lanes, sel public de 16 octets) ; les deux modes sont exclusifs.
+La clé maîtresse compte au moins 32 octets et une clé trop prévisible est
+refusée au démarrage (#284, ADR-005 §7).
 La dérivation est documentée dans
 [ADR-005](../adr/005-derivation-kek-argon2id.md). Les deux blobs sont persistés
 dans la ligne du secret (`encrypted_value`, `encrypted_dek`) : la KEK ne chiffre

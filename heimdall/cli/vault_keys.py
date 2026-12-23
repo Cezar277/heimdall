@@ -56,6 +56,7 @@ from heimdall.vault.crypto import (
     KekHmacContinuityError,
     VaultCipher,
     VaultCipherError,
+    WeakMasterKeyError,
     validate_server_hmac_key,
 )
 from heimdall.vault.database import (
@@ -581,9 +582,16 @@ def _resolve_cli_cipher(  # noqa: PLR0913 - paramètres nommés explicites
             raise ValueError(f"{label} directe invalide (base64 attendu).") from None
     if resolved_master and resolved_salt:
         try:
+            # Une clé existante doit rester lisible pour pouvoir être remplacée ;
+            # seule la clé cible d'une rotation est soumise à la règle du #284.
             return VaultCipher.from_master_key(
-                resolved_master, resolved_salt, server_hmac_key=server_hmac_key
+                resolved_master,
+                resolved_salt,
+                server_hmac_key=server_hmac_key,
+                require_robust=env_master == "HEIMDALL_VAULT_NEW_MASTER_KEY",
             )
+        except WeakMasterKeyError as exc:
+            raise ValueError(f"{label} refusée. {exc}") from None
         except Exception:
             raise ValueError(f"{label} dérivée invalide.") from None
     if resolved_master or resolved_salt:

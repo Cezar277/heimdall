@@ -762,7 +762,8 @@ class VaultSettings(BaseSettings):
         repr=False,
         exclude=True,  # jamais dans model_dump()/model_dump_json()
         description=(
-            "Clé maîtresse du serveur (phrase de passe UTF-8 d'au moins 16 octets), "
+            "Clé maîtresse du serveur (aléatoire ou phrase de passe UTF-8 d'au moins "
+            "32 octets, non prévisible : ADR-005), "
             "matière première de la KEK dérivée par Argon2id (ticket #262). "
             "Exige HEIMDALL_VAULT_KEK_SALT et exclut HEIMDALL_VAULT_KEK. "
             "La dérivation a lieu une seule fois au démarrage ; la clé maîtresse "

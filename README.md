@@ -129,7 +129,8 @@ python -m heimdall.vault.init_db
 
 # Variables minimales d'un déploiement réel (aucune valeur publique par défaut) :
 # KEK (recommandé, ticket #262) : dérivée au démarrage par Argon2id depuis cette
-# clé maîtresse (phrase de passe >= 16 octets) et ce sel public de 16 octets.
+# clé maîtresse (>= 32 octets, aléatoire ou 6 mots au hasard) et ce sel public
+# de 16 octets. Les suites de clavier et mots répétés sont refusés (ADR-005 §7).
 # Générer le sel UNE fois puis le conserver avec la clé maîtresse :
 #   python -c "from heimdall.vault.crypto import generate_kek_salt; print(generate_kek_salt())"
 export HEIMDALL_ENV=production
