@@ -108,6 +108,7 @@ _SAFE_ATTRIBUTES = frozenset(
         "require_auth",
         "rate_limit_per_key",
         "rate_limit_per_peer",
+        "rate_limit_per_project",
         "rate_limit_global",
         "rate_limit_window_seconds",
         "ssl_certfile",

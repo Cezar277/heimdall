@@ -263,20 +263,39 @@ La génération du pepper et les comparaisons sensibles sont confinées dans
 
 Rate-limiting débit (lot #63, **fenêtre glissante** #111) : chaque admission
 est horodatée et seule la fenêtre `[now - window, now]` est comptée, par clé API
-validée, par pair réseau et globalement. Contrairement à une fenêtre fixe, un
+validée, par projet, par pair réseau et globalement (voir le tableau
+ci-dessous). Contrairement à une fenêtre fixe, un
 attaquant ne peut pas doubler son budget à cheval sur deux fenêtres. Un `peek`
 pair/global en lecture seule (sans consommation ni verrou d'écriture) précède le
 hachage et le parcours d'authentification ; leur rejet 429 ne déclenche aucun
 lookup de clé. Après résolution de l'empreinte, `check_authenticated` consomme
-pair/global + clé en une seule transaction (mémoire : une seule section
+clé + projet + global en une seule transaction (mémoire : une seule section
 critique ; SQLite : un seul `BEGIN IMMEDIATE`), sans fenêtre inter-transactions
-ni double verrou d'écriture. Sémantique préservée : pair/global restent
-consommés même quand le budget clé est plein. Les 400/401 consomment les
+ni double verrou d'écriture. Un rejet authentifié ne consomme aucun budget.
+Les 400/401 consomment les
 budgets pair/global, y compris le 400 d'un `Host` non autorisé (le contrôle
 `Host` s'exécute après le rate-limit), une clé absente ou invalide ne crée pas
 de budget arbitraire, et `X-Forwarded-For` reste ignoré. Le délai `Retry-After` est
 calculé sur la plus ancienne admission encore dans la fenêtre, puis borné à
 1..3600 s.
+
+| Budget (bucket) | Défaut / 60 s | Réglage `HEIMDALL_VAULT_…` | S'applique à |
+| --- | --- | --- | --- |
+| `key:<empreinte>` | 600 | `RATE_LIMIT_PER_KEY` | requêtes authentifiées |
+| `project:<projet>` | 1 200 | `RATE_LIMIT_PER_PROJECT` | requêtes authentifiées (projet de la clé, pas celui de l'URL) |
+| `auth_peer:<ip>` | 1 200 | `RATE_LIMIT_PER_PEER` | requêtes authentifiées **hors loopback** seulement |
+| `global` | 6 000 | `RATE_LIMIT_GLOBAL` | requêtes authentifiées |
+| `anon_peer:<ip>` | 1 200 | `RATE_LIMIT_PER_PEER` | requêtes sans clé valide, `health` compris |
+| `anon_global` | 6 000 | `RATE_LIMIT_GLOBAL` | requêtes sans clé valide, `health` compris |
+
+La fenêtre commune se règle avec `HEIMDALL_VAULT_RATE_LIMIT_WINDOW_SECONDS`.
+Le Vault n'écoutant qu'en loopback, tous les clients partagent la même adresse :
+un budget authentifié par pair serait un plafond commun à tous les projets
+(V-12). `auth_peer` n'est donc pas appliqué depuis `127.0.0.1` / `::1` ; c'est
+le budget par projet qui empêche de multiplier les clés pour augmenter son
+débit. Le budget projet exige la clé résolue : une requête authentifiée
+refusée par son budget clé ou projet a déjà coûté un HMAC et un parcours
+d'empreintes.
 Le choix du bucket par clé (`auth.find_api_key_project_cached`) emprunte le même
 parcours complet à coût comparable que `verify_api_key` (parcours exhaustif
 du backend actif, sans `break` précoce) et le mémoïse dans l'état de la
@@ -318,7 +337,7 @@ Ré-enregistrer une clé révoquée ne la réactive pas.
 
 Backend de débit (lot #63, fenêtre glissante #111) : avec le stockage SQLite,
 les admissions sont persistées dans `rate_limit_hits(name, hit_at)` et
-comptées/insérées sous `BEGIN IMMEDIATE` : la limite (clé/pair/global) est
+comptées/insérées sous `BEGIN IMMEDIATE` : la limite (clé/projet/pair/global) est
 partagée entre workers et n'est jamais multipliée par leur nombre. Le backend
 mémoire, réservé au développement/test, reste strictement mono-processus et
 `run_server` épingle `workers=1` par défaut. **Un cache en mémoire ne suffit
@@ -330,12 +349,10 @@ limite de débit.
 Les admissions expirées de toutes les fenêtres sont purgées à chaque évaluation,
 rejets compris (index `idx_rate_limit_hits_at`) : la table ne retient que la
 fenêtre courante. Sa taille est bornée par la somme des budgets actifs
-(clé + pair + global) : `consume_on_reject` n'insère que si le budget
-correspondant n'est pas plein, donc un flot de rejets avec un budget clé plein
-s'arrête à cette somme, sans croître au rythme des requêtes. Le backend mémoire
-applique la même règle : un bucket n'est créé qu'au moment où une admission est
-réellement consommée (chemin autorisé, ou pair/global consommés sur un rejet
-clé), et la purge des budgets expirés a lieu sur les deux chemins. Un flot de
+(clé + projet + pair + global) : un rejet n'insère rien, donc un flot de rejets
+ne fait pas croître la table. Le backend mémoire applique la même règle : un
+bucket n'est créé qu'au moment où une admission est réellement consommée, et la
+purge des budgets expirés a lieu sur les deux chemins. Un flot de
 rejets avec des empreintes de clé distinctes ne laisse donc pas une entrée vide
 par hash.
 
