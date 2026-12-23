@@ -505,6 +505,24 @@ document si `count != len(findings)` (contrainte explicitée dans la
 .venv/bin/mypy heimdall
 ```
 
+## Certificat approuvé par le client Vault (#285)
+
+Les commandes clientes (`vault push`, `pull`, `run`…) n'approuvent qu'**une
+seule CA** : celle du Vault. Le magasin de certificats du système (entreprise,
+antivirus, `mkcert`, `SSL_CERT_FILE`) n'est jamais consulté, afin qu'un autre
+service local écoutant sur `8443` ne puisse pas recevoir la clé API.
+
+La CA est cherchée dans cet ordre :
+
+1. l'option `--ca-cert` ;
+2. la variable `HEIMDALL_VAULT_CA_CERT` ;
+3. `~/.config/heimdall/vault-ca.pem`, écrit par `heimdall vault init`.
+
+Sans aucune de ces sources, la connexion échoue avec `CERTIFICATE_VERIFY_FAILED`
+avant tout envoi de la clé. Il n'existe pas d'option pour revenir au magasin
+système : un certificat émis par une autorité interne s'utilise en désignant
+cette autorité avec `--ca-cert`.
+
 ## Commandes Vault sous Windows
 
 Les droits `0600` sont appliqués et annoncés sous Linux, macOS et WSL

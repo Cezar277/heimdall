@@ -35,7 +35,7 @@ from cryptography.x509.oid import NameOID
 from pydantic import ValidationError
 
 from heimdall.vault.app import VaultSettings, create_app, run_server
-from heimdall.vault.client import VaultClient
+from heimdall.vault.client import VaultClient, VaultUnavailableError
 from heimdall.vault.crypto import generate_encryption_key
 
 _LOOPBACK = "127.0.0.1"
@@ -155,6 +155,41 @@ class VaultTlsTransportTests(unittest.TestCase):
         ) as client:
             self.assertNotIn("localhost", client._base_url)
             self.assertEqual(client.health()["status"], "ok")
+
+    def test_provided_ca_is_the_only_trust_anchor(self) -> None:
+        """V-11 (#285) : aucune racine système n'entre dans le contexte TLS."""
+        client = VaultClient(f"https://{_LOOPBACK}:{self.port}", "k" * 32, ca_cert=self.certfile)
+        context = client._ca_cert
+        assert context is not None
+        self.assertEqual(context.cert_store_stats()["x509"], 1)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_system_trusted_server_is_rejected(self) -> None:
+        """V-11 (#285) : une CA système ne suffit jamais, avec ou sans CA du Vault.
+
+        ``SSL_CERT_FILE`` fait du certificat du serveur une racine « système ».
+        """
+        other = Path(self._tmp.name) / "other-ca"
+        other.mkdir(exist_ok=True)
+        other_ca, _ = _generate_self_signed_cert(other)
+        url = f"https://{_LOOPBACK}:{self.port}"
+        with patch.dict(os.environ, {"SSL_CERT_FILE": str(self.certfile)}):
+            for ca_cert in (other_ca, None):
+                with self.subTest(ca_cert=ca_cert):
+                    with VaultClient(url, "k" * 32, ca_cert=ca_cert) as client:
+                        with self.assertRaises(VaultUnavailableError) as ctx:
+                            client.health()
+                    self.assertIn("CERTIFICATE_VERIFY_FAILED", str(ctx.exception))
+                    if ca_cert is None:
+                        self.assertIn("--ca-cert", str(ctx.exception))
+
+    def test_empty_ca_file_never_falls_back_to_system_roots(self) -> None:
+        for content in ("", "\n"):
+            empty = Path(self._tmp.name) / "empty-ca.pem"
+            empty.write_text(content, encoding="utf-8")
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                VaultClient(f"https://{_LOOPBACK}:{self.port}", "k" * 32, ca_cert=empty)
 
     def test_untrusted_client_is_rejected_without_fallback(self) -> None:
         """Sans confiance explicite, la connexion est rompue : aucun repli non vérifié."""
