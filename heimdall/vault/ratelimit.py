@@ -1,11 +1,14 @@
 """Rate-limiting du Vault Heimdall — fenêtre glissante exacte (tickets #63/#111).
 
-Trois budgets indépendants protègent l'API :
+Plusieurs budgets indépendants protègent l'API :
 
 - par **clé API validée** (l'identifiant de bucket est l'empreinte HMAC, jamais
   la clé brute) ;
+- par **projet** (celui de la clé authentifiée) : multiplier les clés d'un
+  projet n'augmente pas son débit (V-12) ;
 - par **pair réseau** (adresse du socket, jamais ``X-Forwarded-For`` sans proxy
-  de confiance) ;
+  de confiance). Pour les requêtes authentifiées, ce budget ne s'applique que
+  hors loopback : en loopback, tous les clients partagent la même adresse ;
 - **global** (toutes origines confondues).
 
 La fenêtre est **glissante** : chaque admission est horodatée et seule la
@@ -25,9 +28,10 @@ Deux backends partagent la même interface :
   limite est donc partagée entre workers, sans multiplication du débit effectif.
 
 Aucune valeur sensible n'est stockée : les buckets par clé ne contiennent que
-l'empreinte HMAC et les horodatages d'admission.
+l'empreinte HMAC, les identifiants de projet et les horodatages d'admission.
 """
 
+import ipaddress
 import math
 import sqlite3
 import time
@@ -41,6 +45,7 @@ from heimdall.vault.database import runtime_db_session as db_session
 
 _MAX_RETRY_AFTER_SECONDS: int = 3_600
 _MAX_TRACKED_BUCKETS: int = 100_000
+_DEFAULT_PER_PROJECT: int = 1_200
 _SQLITE_TABLE_SQL: str = """
 CREATE TABLE IF NOT EXISTS rate_limit_hits (
     name TEXT NOT NULL,
@@ -89,6 +94,46 @@ def _retry_after(oldest_hit: float, now: float, window_seconds: int) -> int:
     )
 
 
+def _is_loopback(peer: str) -> bool:
+    """Vrai pour une adresse loopback (IPv4 mappée en IPv6 comprise)."""
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer == "localhost"
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
+def _authenticated_specs(  # noqa: PLR0913
+    peer: str,
+    key_hash: str,
+    project: str,
+    *,
+    per_key: int,
+    per_peer: int,
+    per_project: int,
+    global_limit: int,
+) -> list[tuple[str, int]]:
+    """Budgets d'une requête authentifiée, la clé évaluée en premier.
+
+    ``auth_peer`` n'est ajouté que hors loopback (V-12) : en loopback il serait
+    un plafond commun à tous les projets.
+    """
+    specs = [(f"key:{key_hash}", per_key), (f"project:{project}", per_project)]
+    if not _is_loopback(peer):
+        specs.append((f"auth_peer:{peer}", per_peer))
+    specs.append(("global", global_limit))
+    return specs
+
+
+def _authenticated_peek_specs(
+    peer: str, *, per_peer: int, global_limit: int
+) -> list[tuple[str, int]]:
+    """Budgets authentifiés vérifiables avant de connaître la clé."""
+    specs = [] if _is_loopback(peer) else [(f"auth_peer:{peer}", per_peer)]
+    specs.append(("global", global_limit))
+    return specs
+
+
 class RateLimiter:
     """Fenêtre glissante en mémoire, sans stockage de valeur sensible.
 
@@ -105,13 +150,15 @@ class RateLimiter:
         global_limit: int,
         window_seconds: int,
         clock: Callable[[], float] | None = None,
+        per_project: int = _DEFAULT_PER_PROJECT,
     ) -> None:
-        if min(per_key, per_peer, global_limit) < 1:
+        if min(per_key, per_peer, per_project, global_limit) < 1:
             raise ValueError("Les limites de rate-limiting doivent être >= 1.")
         if not 1 <= window_seconds <= _MAX_RETRY_AFTER_SECONDS:
             raise ValueError("La fenêtre de rate-limiting doit être comprise entre 1 et 3600 s.")
         self._per_key = per_key
         self._per_peer = per_peer
+        self._per_project = per_project
         self._global_limit = global_limit
         self._window_seconds = window_seconds
         self._clock = clock or time.monotonic
@@ -208,7 +255,9 @@ class RateLimiter:
         self._prune(now)
         return True, 0
 
-    def check(self, peer: str, key_hash: str | None = None) -> tuple[bool, int]:
+    def check(
+        self, peer: str, key_hash: str | None = None, project: str | None = None
+    ) -> tuple[bool, int]:
         """Consomme une unité ; retourne ``(autorisé, retry_after_secondes)``.
 
         Le nom de bucket d'une clé est son empreinte HMAC, jamais la clé brute.
@@ -218,8 +267,10 @@ class RateLimiter:
         # (audit M-02).
         if key_hash is not None:
             # Une clé fournie n'entre jamais dans les budgets anonymes (M-02) :
-            # chemin authentifié key + auth_peer + global.
-            return self.check_authenticated(peer, key_hash)
+            # chemin authentifié key + project + global.
+            if project is None:
+                raise ValueError("Une requête authentifiée doit préciser son projet.")
+            return self.check_authenticated(peer, key_hash, project)
         specs: list[tuple[str, int]] = [
             ("anon_global", self._global_limit),
             (f"anon_peer:{peer}", self._per_peer),
@@ -250,12 +301,15 @@ class RateLimiter:
             return True, 0
 
     def peek_authenticated(self, peer: str) -> tuple[bool, int]:
-        """Contrôle sans consommation ``auth_peer`` + global authentifié (rejet précoce)."""
+        """Contrôle sans consommation des budgets connus sans la clé (rejet précoce).
+
+        Global, plus ``auth_peer`` hors loopback. Les budgets clé et projet
+        exigent l'empreinte et sont vérifiés par ``check_authenticated``.
+        """
         with self._lock:
             now = self._clock()
-            for name, limit in (
-                (f"auth_peer:{peer}", self._per_peer),
-                ("global", self._global_limit),
+            for name, limit in _authenticated_peek_specs(
+                peer, per_peer=self._per_peer, global_limit=self._global_limit
             ):
                 bucket = self._buckets.get(name)
                 if bucket is None:
@@ -266,25 +320,23 @@ class RateLimiter:
                     return False, _retry_after(oldest, now, self._window_seconds)
             return True, 0
 
-    def check_authenticated(self, peer: str, key_hash: str) -> tuple[bool, int]:
-        """Consomme clé + ``auth_peer`` + global en une seule section critique.
+    def check_authenticated(self, peer: str, key_hash: str, project: str) -> tuple[bool, int]:
+        """Consomme clé + projet + global en une seule section critique.
 
-        Le budget clé est évalué en premier : une clé pleine est refusée sans
-        consommer ``auth_peer`` ni global (audit M-02).
+        Hors loopback, ``auth_peer`` s'ajoute. Le budget clé est évalué en
+        premier ; un rejet ne consomme aucun budget (audit M-02).
         """
+        specs = _authenticated_specs(
+            peer,
+            key_hash,
+            project,
+            per_key=self._per_key,
+            per_peer=self._per_peer,
+            per_project=self._per_project,
+            global_limit=self._global_limit,
+        )
         with self._lock:
-            # Budget clé évalué en premier : une clé pleine est refusée sans
-            # consommer le budget global des clients authentifiés. Le budget
-            # par pair authentifié (distinct de ``anon_peer``) empêche N clés
-            # valides depuis une même IP de contourner ``per_peer``.
-            return self._evaluate(
-                [
-                    (f"key:{key_hash}", self._per_key),
-                    (f"auth_peer:{peer}", self._per_peer),
-                    ("global", self._global_limit),
-                ],
-                self._clock(),
-            )
+            return self._evaluate(specs, self._clock())
 
     def clear(self) -> None:
         """Réinitialise l'état partagé (tests isolés)."""
@@ -312,14 +364,16 @@ class SqliteRateLimiter:
         global_limit: int,
         window_seconds: int,
         clock: Callable[[], float] | None = None,
+        per_project: int = _DEFAULT_PER_PROJECT,
     ) -> None:
-        if min(per_key, per_peer, global_limit) < 1:
+        if min(per_key, per_peer, per_project, global_limit) < 1:
             raise ValueError("Les limites de rate-limiting doivent être >= 1.")
         if not 1 <= window_seconds <= _MAX_RETRY_AFTER_SECONDS:
             raise ValueError("La fenêtre de rate-limiting doit être comprise entre 1 et 3600 s.")
         self._db_path = db_path
         self._per_key = per_key
         self._per_peer = per_peer
+        self._per_project = per_project
         self._global_limit = global_limit
         self._window_seconds = window_seconds
         self._clock = clock or time.time
@@ -412,12 +466,16 @@ class SqliteRateLimiter:
             )
         return True, 0
 
-    def check(self, peer: str, key_hash: str | None = None) -> tuple[bool, int]:
+    def check(
+        self, peer: str, key_hash: str | None = None, project: str | None = None
+    ) -> tuple[bool, int]:
         """Consomme une unité de façon atomique entre workers, sans stocker la clé."""
         # Budget anonyme séparé du budget authentifié (audit M-02).
         if key_hash is not None:
             # Une clé fournie n'entre jamais dans les budgets anonymes (M-02).
-            return self.check_authenticated(peer, key_hash)
+            if project is None:
+                raise ValueError("Une requête authentifiée doit préciser son projet.")
+            return self.check_authenticated(peer, key_hash, project)
         specs: list[tuple[str, int]] = [
             ("anon_global", self._global_limit),
             (f"anon_peer:{peer}", self._per_peer),
@@ -452,13 +510,12 @@ class SqliteRateLimiter:
             return True, 0
 
     def peek_authenticated(self, peer: str) -> tuple[bool, int]:
-        """Contrôle sans consommation ``auth_peer`` + global authentifié (rejet précoce)."""
+        """Contrôle sans consommation : global, plus ``auth_peer`` hors loopback."""
         with db_session(self._db_path) as conn:
             now = self._clock()
             cutoff = now - self._window_seconds
-            for name, limit in (
-                (f"auth_peer:{peer}", self._per_peer),
-                ("global", self._global_limit),
+            for name, limit in _authenticated_peek_specs(
+                peer, per_peer=self._per_peer, global_limit=self._global_limit
             ):
                 if self._count(conn, name, cutoff, now) >= limit:
                     oldest = self._oldest(conn, name, cutoff, now)
@@ -469,25 +526,25 @@ class SqliteRateLimiter:
                     )
             return True, 0
 
-    def check_authenticated(self, peer: str, key_hash: str) -> tuple[bool, int]:
-        """Consomme clé + ``auth_peer`` + global en une transaction ``BEGIN IMMEDIATE``.
+    def check_authenticated(self, peer: str, key_hash: str, project: str) -> tuple[bool, int]:
+        """Consomme clé + projet + global en une transaction ``BEGIN IMMEDIATE``.
 
-        Le budget clé est évalué en premier : une clé pleine est refusée sans
-        consommer ``auth_peer`` ni global (audit M-02), sans fenêtre
+        Hors loopback, ``auth_peer`` s'ajoute. Le budget clé est évalué en
+        premier ; un rejet ne consomme aucun budget (audit M-02), sans fenêtre
         inter-transactions ni double verrou d'écriture.
         """
+        specs = _authenticated_specs(
+            peer,
+            key_hash,
+            project,
+            per_key=self._per_key,
+            per_peer=self._per_peer,
+            per_project=self._per_project,
+            global_limit=self._global_limit,
+        )
         with db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # Budget par pair authentifié conservé (distinct de ``anon_peer``).
-            return self._evaluate(
-                conn,
-                [
-                    (f"key:{key_hash}", self._per_key),
-                    (f"auth_peer:{peer}", self._per_peer),
-                    ("global", self._global_limit),
-                ],
-                self._clock(),
-            )
+            return self._evaluate(conn, specs, self._clock())
 
     def clear(self) -> None:
         """Réinitialise l'état partagé (tests isolés)."""

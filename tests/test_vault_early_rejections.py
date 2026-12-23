@@ -82,12 +82,12 @@ class EarlyRejectionTests(unittest.TestCase):
         elif rejection == "global":
             # Budget global authentifié : consommer clé + global.
             target.state.rate_limiter.check_authenticated(
-                "127.0.0.1", hash_api_key(key, pepper="p" * 32)
+                "127.0.0.1", hash_api_key(key, pepper="p" * 32), "demo"
             )
         elif rejection == "key":
             # Budget clé plein via la seule voie authentifiée (M-02).
             target.state.rate_limiter.check_authenticated(
-                "127.0.0.1", hash_api_key(key, pepper="p" * 32)
+                "127.0.0.1", hash_api_key(key, pepper="p" * 32), "demo"
             )
         elif rejection == "header":
             key = "A" * 513

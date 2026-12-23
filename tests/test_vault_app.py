@@ -412,6 +412,13 @@ class VaultAppTests(unittest.IsolatedAsyncioTestCase):
 
 
 class VaultSettingsTests(unittest.TestCase):
+    def test_project_rate_limit_defaults_and_is_configurable(self) -> None:
+        self.assertEqual(VaultSettings().rate_limit_per_project, 1_200)
+        with patch.dict(os.environ, {"HEIMDALL_VAULT_RATE_LIMIT_PER_PROJECT": "7"}):
+            self.assertEqual(VaultSettings().rate_limit_per_project, 7)
+        with self.assertRaises(ValidationError):
+            VaultSettings(rate_limit_per_project=0)
+
     """Tests de la configuration et des garde-fous pydantic-settings."""
 
     def test_default_settings_bind_to_loopback_only(self) -> None:
@@ -1666,19 +1673,56 @@ class VaultSecretsRouteTests(unittest.IsolatedAsyncioTestCase):
             worker_one = SqliteRateLimiter(db_path, **kwargs)
             worker_two = SqliteRateLimiter(db_path, **kwargs)
 
-            allowed, retry = worker_one.check("127.0.0.1", "a" * 64)
+            allowed, retry = worker_one.check("127.0.0.1", "a" * 64, "demo")
             self.assertTrue(allowed)
             self.assertEqual(retry, 0)
 
-            allowed, retry = worker_two.check("127.0.0.1", "a" * 64)
+            allowed, retry = worker_two.check("127.0.0.1", "a" * 64, "demo")
             self.assertFalse(allowed)
             self.assertGreaterEqual(retry, 1)
             self.assertLessEqual(retry, 60)
 
             # Le même bucket est réinitialisé pour tous les workers.
             worker_two.clear()
-            allowed, _ = worker_one.check("127.0.0.1", "a" * 64)
+            allowed, _ = worker_one.check("127.0.0.1", "a" * 64, "demo")
             self.assertTrue(allowed)
+
+    async def test_saturated_project_does_not_block_another_project_on_loopback(self) -> None:
+        """Deux clés « evil » saturent leur projet, pas la clé « victim » (V-12, #286)."""
+        for backend in ("memory", "sqlite"):
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as tmp:
+                rate_app = create_app(
+                    VaultSettings(
+                        db_path=str(Path(tmp) / "vault.db"),
+                        storage_backend=backend,
+                        kek=generate_encryption_key(),
+                        api_key_pepper="project_budget_pepper_" + "p" * 20,
+                        rate_limit_per_key=2,
+                        rate_limit_per_peer=4,
+                        rate_limit_per_project=4,
+                        rate_limit_global=100,
+                    )
+                )
+                first, second, third, victim = (generate_api_key() for _ in range(4))
+                for key in (first, second, third):
+                    rate_app.state.register_api_key(key, "evil")
+                rate_app.state.register_api_key(victim, "victim")
+                transport = ASGITransport(app=rate_app, client=("127.0.0.1", 54321))
+                async with AsyncClient(
+                    transport=transport, base_url="http://127.0.0.1:8443"
+                ) as client:
+
+                    async def get(key: str, project: str, client: AsyncClient = client) -> int:
+                        response = await client.get(
+                            f"/api/v1/secrets/{project}/dev/ABSENT",
+                            headers={"X-Heimdall-API-Key": key},
+                        )
+                        return response.status_code
+
+                    for key in (first, first, second, second):
+                        self.assertEqual(await get(key, "evil"), 404)
+                    self.assertEqual(await get(third, "evil"), 429)
+                    self.assertEqual(await get(victim, "victim"), 404)
 
     async def test_post_secret_capacity_exhaustion_returns_429(self) -> None:
         """Le dépassement de quota retourne HTTP 429 trop de requêtes avec Retry-After."""

@@ -113,6 +113,21 @@ class BruteforceAbuseTests(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_anonymous_flood_does_not_reach_authenticated_projects(self) -> None:
+        """Flood anonyme en 429, la clé valide du même loopback reste servie (M-02)."""
+        app = _memory_app(rate_limit_per_peer=2, rate_limit_per_project=2)
+        key = generate_api_key()
+        app.state.register_api_key(key, "demo")
+        async with _client(app) as client:
+            flood = [(await client.get(SECRET_PATH)).status_code for _ in range(5)]
+            legit = [
+                (await client.get(SECRET_PATH, headers={"X-Heimdall-API-Key": key})).status_code
+                for _ in range(3)
+            ]
+        self.assertEqual(flood, [401] * 2 + [429] * 3)
+        self.assertEqual(legit, [404, 404, 429])
+
+
 class ReplayAbuseTests(unittest.IsolatedAsyncioTestCase):
     async def test_replayed_post_is_rejected_without_overwrite(self) -> None:
         """Rejouer un POST capturé renvoie 409 et ne modifie jamais le secret."""

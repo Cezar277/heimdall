@@ -791,7 +791,16 @@ class VaultSettings(BaseSettings):
         default=1_200,
         ge=1,
         le=1_000_000,
-        description="Requêtes autorisées par fenêtre pour une adresse de pair réseau.",
+        description=(
+            "Requêtes autorisées par fenêtre pour une adresse de pair réseau : requêtes "
+            "anonymes, et requêtes authentifiées hors loopback uniquement."
+        ),
+    )
+    rate_limit_per_project: int = Field(
+        default=1_200,
+        ge=1,
+        le=1_000_000,
+        description="Requêtes authentifiées autorisées par fenêtre pour un projet.",
     )
     rate_limit_global: int = Field(
         default=6_000,
@@ -1334,7 +1343,7 @@ async def _limiter_peek(limiter: RateLimiter | SqliteRateLimiter, peer: str) -> 
 async def _limiter_peek_authenticated(
     limiter: RateLimiter | SqliteRateLimiter, peer: str
 ) -> tuple[bool, int]:
-    """Lecture seule des budgets ``auth_peer`` et global, avant tout hachage."""
+    """Lecture seule du budget global (et ``auth_peer`` hors loopback), avant hachage."""
     if isinstance(limiter, SqliteRateLimiter):
         return await asyncio.to_thread(limiter.peek_authenticated, peer)
     return limiter.peek_authenticated(peer)
@@ -1350,12 +1359,12 @@ async def _limiter_consume_peer(
 
 
 async def _limiter_consume_authenticated(
-    limiter: RateLimiter | SqliteRateLimiter, peer: str, key_hash: str
+    limiter: RateLimiter | SqliteRateLimiter, peer: str, key_hash: str, project: str
 ) -> tuple[bool, int]:
-    """Consomme pair/global + clé en une seule transaction (requête authentifiée)."""
+    """Consomme clé + projet + global en une transaction (requête authentifiée)."""
     if isinstance(limiter, SqliteRateLimiter):
-        return await asyncio.to_thread(limiter.check_authenticated, peer, key_hash)
-    return limiter.check_authenticated(peer, key_hash)
+        return await asyncio.to_thread(limiter.check_authenticated, peer, key_hash, project)
+    return limiter.check_authenticated(peer, key_hash, project)
 
 
 async def _resolve_request_key_hash(request: Request) -> str | None:
@@ -1442,6 +1451,7 @@ def _register_middleware(app: FastAPI) -> None:
     limiter_kwargs = {
         "per_key": app.state.settings.rate_limit_per_key,
         "per_peer": app.state.settings.rate_limit_per_peer,
+        "per_project": app.state.settings.rate_limit_per_project,
         "global_limit": app.state.settings.rate_limit_global,
         "window_seconds": app.state.settings.rate_limit_window_seconds,
     }
@@ -1458,8 +1468,8 @@ def _register_middleware(app: FastAPI) -> None:
         """Borne le débit par clé validée et par budget anonyme séparé (lot #63).
 
         Les requêtes sans clé valide consomment ``anon_peer``/``anon_global`` ;
-        les requêtes authentifiées consomment leur budget ``key`` puis le
-        budget ``global``. Un flot anonyme ne peut donc pas épuiser le budget
+        les requêtes authentifiées consomment leurs budgets ``key`` et
+        ``project`` puis le budget ``global``. Un flot anonyme ne peut donc pas épuiser le budget
         des clients authentifiés (audit M-02). Le rejet précoce ``peek`` n'est
         appliqué qu'aux requêtes sans clé : une clé valide n'est jamais bloquée
         par le budget anonyme. Les 400/401 sans clé valide sont comptés dans le
@@ -1470,7 +1480,7 @@ def _register_middleware(app: FastAPI) -> None:
         requête et réutilisé par l'authentification (un seul full-scan par
         requête, lot #63) ; l'existence d'une clé n'est pas observable par le
         temps de réponse du middleware. La phase consommatrice est ensuite
-        UNIQUE : ``check_authenticated`` consomme clé + global en une seule
+        UNIQUE : ``check_authenticated`` consomme clé, projet et global en une seule
         transaction (mémoire : une seule section critique ; SQLite : un seul
         ``BEGIN IMMEDIATE``). Avec le backend SQLite, ``SqliteRateLimiter``
         partage les buckets entre workers : la limite n'est jamais multipliée
@@ -1505,9 +1515,9 @@ def _register_middleware(app: FastAPI) -> None:
                 headers={"Connection": "close"},
             )
         else:
-            # Rejet précoce sur les budgets auth_peer et global, avant le hachage
-            # et le parcours d'empreintes. Le budget par clé, lui, exige
-            # l'empreinte et reste vérifié après résolution.
+            # Rejet précoce sur le budget global (et auth_peer hors loopback),
+            # avant le hachage et le parcours d'empreintes. Les budgets clé et
+            # projet exigent l'empreinte et restent vérifiés après résolution.
             allowed, retry_after = await _limiter_peek_authenticated(limiter, peer)
             if not allowed:
                 return JSONResponse(
@@ -1517,8 +1527,9 @@ def _register_middleware(app: FastAPI) -> None:
                 )
             key_hash = await _resolve_request_key_hash(request)
             if key_hash is not None:
+                # Posé par _resolve_request_key_hash avec l'empreinte validée.
                 allowed, retry_after = await _limiter_consume_authenticated(
-                    limiter, peer, key_hash
+                    limiter, peer, key_hash, request.state.audit_project
                 )
             else:
                 allowed, retry_after = await _limiter_consume_peer(limiter, peer)
