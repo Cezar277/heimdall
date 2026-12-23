@@ -513,6 +513,10 @@ docker compose exec -T vault ls -ld /data /run/secrets
 - Le certificat fourni est auto-signé pour un usage local. Pour un déploiement
   réel, fournissez un certificat émis par votre autorité interne, toujours
   avec le SAN `IP:127.0.0.1`.
+- La CLI n'approuve que la CA du Vault, jamais le magasin système. Sans
+  `heimdall vault init`, désignez-la avec `--ca-cert` ou
+  `HEIMDALL_VAULT_CA_CERT` (ici `secrets/vault_tls_cert.pem`), sinon la
+  connexion est refusée ([détail](cli.md#certificat-approuvé-par-le-client-vault-285)).
 - Les dépendances runtime sont installées depuis
   `requirements-runtime.lock` avec vérification de hashes SHA-256.
 - Le scan ne transmet aucun contenu à un service externe : tout est local.

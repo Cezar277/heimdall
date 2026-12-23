@@ -130,7 +130,8 @@ _CA_CERT_OPTION = typer.Option(
     "--ca-cert",
     help=(
         "Certificat CA du Vault (défaut : $HEIMDALL_VAULT_CA_CERT, sinon "
-        "~/.config/heimdall/vault-ca.pem écrit par `heimdall vault init`)."
+        "~/.config/heimdall/vault-ca.pem écrit par `heimdall vault init`). "
+        "Seule cette CA est approuvée, jamais le magasin système."
     ),
 )
 

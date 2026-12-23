@@ -202,7 +202,8 @@ def resolve_ca_cert(ca_cert: Path | None = None) -> Path | None:
     ``heimdall vault init`` : après l'initialisation, aucune option ``--ca-cert``
     n'est nécessaire. Le fichier reste lu par ``read_file_secure_no_follow``
     (lien symbolique refusé) à la construction du client. Sans aucune source,
-    ``None`` : seuls les certificats système sont approuvés.
+    ``None`` : aucune CA n'est approuvée et toute connexion TLS
+    échoue (#285).
     """
     if ca_cert is not None:
         return ca_cert
@@ -872,11 +873,16 @@ class VaultClient:
                     "fichier de certificat CA introuvable ou non sécurisé : "
                     f"{str(ca_cert)[:_PREVIEW_LEN]!r}"
                 )
+            # Un contenu vide ferait retomber ``create_default_context`` sur les
+            # racines du système : le refuser avant de construire le contexte.
+            if not ca_content.strip():
+                raise ValueError(f"certificat CA invalide : {str(ca_cert)[:_PREVIEW_LEN]!r}")
             try:
-                ca_context = ssl.create_default_context()
+                # ``cadata`` à la construction : seule cette CA est approuvée,
+                # aucune racine système n'est chargée (V-11, #285).
+                ca_context = ssl.create_default_context(cadata=ca_content)
                 ca_context.check_hostname = True
                 ca_context.verify_mode = ssl.CERT_REQUIRED
-                ca_context.load_verify_locations(cadata=ca_content)
             except (ssl.SSLError, ValueError):
                 raise ValueError(
                     "certificat CA invalide : "
@@ -908,9 +914,9 @@ class VaultClient:
         if self._client is not None and not self._client.is_closed:
             return self._client  # type: ignore[no-any-return]
 
-        verify: bool | ssl.SSLContext = True
-        if self._ca_cert is not None:
-            verify = self._ca_cert
+        # Sans CA du Vault, aucune racine n'est approuvée : la poignée de main
+        # échoue avant l'envoi de la clé API (pas de repli sur le système).
+        verify = self._ca_cert or ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
         self._client = httpx.Client(
             base_url=self._base_url,
@@ -1000,7 +1006,13 @@ class VaultClient:
         except VaultClientError:
             raise
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-            raise VaultUnavailableError(f"Erreur de communication avec le Vault : {exc}") from exc
+            # L'indication précède l'erreur TLS : la CLI tronque la fin.
+            hint = ""
+            if self._ca_cert is None and "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                hint = "aucune CA du Vault (--ca-cert ou HEIMDALL_VAULT_CA_CERT) : "
+            raise VaultUnavailableError(
+                f"Erreur de communication avec le Vault : {hint}{exc}"
+            ) from exc
 
     def health(self) -> dict[str, object]:
         """Vérifie la santé minimale du Vault (/api/v1/health)."""
