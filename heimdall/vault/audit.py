@@ -18,6 +18,11 @@ DÉFENSES ET INVARIANTS
   « inviolable » : un attaquant qui contrôle toute la base peut recalculer la
   chaîne. La protection contre la suppression totale relève de la sauvegarde
   externe.
+- **État de chaîne signé** (#287) : le point de contrôle, le compteur de purge
+  et le dernier événement de chaque flux portent un HMAC. Une troncature ou un
+  point de contrôle déplacé sans la clé est détecté. Un état non vérifiable
+  n'est jamais re-signé par une écriture ou une purge. Restaurer un ancien
+  instantané complet de la base reste indétectable sans ancre externe.
 - **Fail-closed** : si l'écriture d'audit échoue, la réponse devient un 503
   générique (aucun détail interne) au lieu de laisser passer un accès non
   journalisé.
@@ -34,7 +39,7 @@ import hmac
 import json
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -42,7 +47,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from heimdall.vault.auth import validate_project_id
-from heimdall.vault.database import DatabaseUnavailableError, get_iso_timestamp
+from heimdall.vault.database import (
+    DatabaseUnavailableError,
+    ensure_audit_state_columns,
+    get_iso_timestamp,
+)
 from heimdall.vault.database import runtime_db_session as db_session
 
 logger = logging.getLogger("heimdall.vault.audit")
@@ -69,31 +78,44 @@ _REJECTION_STATUS_CODES: Final[frozenset[int]] = frozenset({401, 429})
 
 # Requêtes des tables d'état de chaîne, écrites en toutes lettres pour chaque
 # table : aucun nom de table n'est interpolé dans du SQL (bandit B608).
-_CHECKPOINT_SELECT_SQL: Final[dict[str, str]] = {
+_STATE_SELECT_SQL: Final[dict[str, str]] = {
     "audit_chain_state": (
-        "SELECT checkpoint_hash, pruned_events FROM audit_chain_state WHERE id = 1"
+        "SELECT checkpoint_hash, pruned_events, last_event_id, last_event_hash, state_hmac "
+        "FROM audit_chain_state WHERE id = 1"
     ),
     "audit_rejection_chain_state": (
-        "SELECT checkpoint_hash, pruned_events FROM audit_rejection_chain_state WHERE id = 1"
+        "SELECT checkpoint_hash, pruned_events, last_event_id, last_event_hash, state_hmac "
+        "FROM audit_rejection_chain_state WHERE id = 1"
     ),
 }
-_CHECKPOINT_UPSERT_SQL: Final[dict[str, str]] = {
+_STATE_UPSERT_SQL: Final[dict[str, str]] = {
     "audit_chain_state": (
-        "INSERT INTO audit_chain_state (id, checkpoint_hash, pruned_events, updated_at) "
-        "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+        "INSERT INTO audit_chain_state (id, checkpoint_hash, pruned_events, "
+        "last_event_id, last_event_hash, state_hmac, updated_at) "
+        "VALUES (1, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
         "checkpoint_hash = excluded.checkpoint_hash, "
-        "pruned_events = audit_chain_state.pruned_events + excluded.pruned_events, "
+        "pruned_events = excluded.pruned_events, "
+        "last_event_id = excluded.last_event_id, "
+        "last_event_hash = excluded.last_event_hash, "
+        "state_hmac = excluded.state_hmac, "
         "updated_at = excluded.updated_at"
     ),
     "audit_rejection_chain_state": (
-        "INSERT INTO audit_rejection_chain_state "
-        "(id, checkpoint_hash, pruned_events, updated_at) "
-        "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+        "INSERT INTO audit_rejection_chain_state (id, checkpoint_hash, pruned_events, "
+        "last_event_id, last_event_hash, state_hmac, updated_at) "
+        "VALUES (1, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
         "checkpoint_hash = excluded.checkpoint_hash, "
-        "pruned_events = audit_rejection_chain_state.pruned_events + excluded.pruned_events, "
+        "pruned_events = excluded.pruned_events, "
+        "last_event_id = excluded.last_event_id, "
+        "last_event_hash = excluded.last_event_hash, "
+        "state_hmac = excluded.state_hmac, "
         "updated_at = excluded.updated_at"
     ),
 }
+_STATE_HMAC_DOMAIN: Final[str] = "heimdall-audit-state-v1"
+# Tag volontairement invalide : la purge a rencontré une chaîne rompue. À la
+# différence de ``NULL`` (base ancienne), ``seal`` refuse de le remplacer.
+_BROKEN_STATE_TAG: Final[str] = "broken"
 # Purge par lots : chaque transaction ne supprime qu'un lot borné, pour ne pas
 # tenir le verrou d'écriture SQLite pendant une purge massive (excess >> 1).
 _PRUNE_BATCH_SIZE: Final[int] = 1_000
@@ -128,7 +150,10 @@ CREATE TABLE IF NOT EXISTS audit_chain_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     checkpoint_hash TEXT NOT NULL,
     pruned_events INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_event_id INTEGER,
+    last_event_hash TEXT,
+    state_hmac TEXT
 );
 """
 _AUDIT_REJECTION_STATE_TABLE_SQL: Final[str] = """
@@ -136,7 +161,10 @@ CREATE TABLE IF NOT EXISTS audit_rejection_chain_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     checkpoint_hash TEXT NOT NULL,
     pruned_events INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_event_id INTEGER,
+    last_event_hash TEXT,
+    state_hmac TEXT
 );
 """
 
@@ -256,6 +284,53 @@ def _entry_hash(payload: bytes, hmac_key: bytes | None) -> str:
     if hmac_key is None:
         return hashlib.sha256(payload).hexdigest()
     return hmac.new(hmac_key, payload, hashlib.sha256).hexdigest()
+
+
+def _row_hash(row: Any, previous_hash: str, hmac_key: bytes | None) -> str:
+    """Recalcule l'empreinte d'une ligne ``audit_events``."""
+    payload = _canonical_payload(
+        occurred_at=str(row["occurred_at"]),
+        key_id=row["key_id"],
+        key_fingerprint_value=row["key_fingerprint"],
+        project=row["project"],
+        peer=str(row["peer"]),
+        action=str(row["action"]),
+        target=row["target"],
+        status_code=int(row["status_code"]),
+        outcome=str(row["outcome"]),
+        previous_hash=previous_hash,
+    )
+    return _entry_hash(payload, hmac_key)
+
+
+@dataclass(frozen=True)
+class _ChainState:
+    """Ligne d'état d'un flux : point de contrôle, queue attendue et tag."""
+
+    checkpoint_hash: str = GENESIS_HASH
+    pruned_events: int = 0
+    last_event_id: int | None = None
+    last_event_hash: str | None = None
+    state_hmac: str | None = None
+
+
+def _state_tag(state: _ChainState, stream: str, hmac_key: bytes) -> str:
+    """HMAC de l'état d'un flux, lié au flux pour interdire sa copie sur l'autre."""
+    payload = json.dumps(
+        {
+            "domain": _STATE_HMAC_DOMAIN,
+            "stream": stream,
+            "checkpoint_hash": state.checkpoint_hash,
+            "pruned_events": state.pruned_events,
+            "last_event_id": state.last_event_id,
+            "last_event_hash": state.last_event_hash,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=repr,  # valeur SQLite inattendue : tag différent, jamais d'exception
+    ).encode("utf-8")
+    return _entry_hash(payload, hmac_key)
 
 
 @dataclass(frozen=True)
@@ -530,6 +605,8 @@ class SqliteAuditLog(AuditLog):
                 conn.execute(_AUDIT_STATE_TABLE_SQL)
                 conn.execute(_AUDIT_REJECTION_STATE_TABLE_SQL)
                 self._ensure_stream_column(conn)
+                ensure_audit_state_columns(conn)
+        self._warned_streams: set[str] = set()
 
     @staticmethod
     def _ensure_stream_column(conn: Any) -> None:
@@ -571,21 +648,61 @@ class SqliteAuditLog(AuditLog):
         )
 
     @classmethod
-    def _checkpoint(cls, conn: Any, stream: str) -> tuple[str, int]:
-        """Retourne le point de contrôle et le nombre d'événements purgés du flux."""
+    def _read_state(cls, conn: Any, stream: str) -> _ChainState | None:
+        """Retourne l'état persisté du flux, ou ``None`` s'il n'existe pas."""
         # Requête constante par flux : aucun nom de table interpolé (B608).
-        row = conn.execute(_CHECKPOINT_SELECT_SQL[cls._state_table(stream)]).fetchone()
+        row = conn.execute(_STATE_SELECT_SQL[cls._state_table(stream)]).fetchone()
         if row is None:
-            return GENESIS_HASH, 0
-        return str(row["checkpoint_hash"]), int(row["pruned_events"])
+            return None
+        return _ChainState(
+            checkpoint_hash=str(row["checkpoint_hash"]),
+            pruned_events=int(row["pruned_events"]),
+            last_event_id=row["last_event_id"],
+            last_event_hash=row["last_event_hash"],
+            state_hmac=row["state_hmac"],
+        )
 
     @classmethod
-    def _prune(cls, conn: Any, stream: str) -> bool:
+    def _write_state(cls, conn: Any, stream: str, state: _ChainState) -> None:
+        conn.execute(
+            _STATE_UPSERT_SQL[cls._state_table(stream)],
+            (
+                state.checkpoint_hash,
+                state.pruned_events,
+                state.last_event_id,
+                state.last_event_hash,
+                state.state_hmac,
+                get_iso_timestamp(),
+            ),
+        )
+
+    def _sign_state(self, conn: Any, stream: str, state: _ChainState, key: bytes) -> None:
+        self._write_state(conn, stream, replace(state, state_hmac=_state_tag(state, stream, key)))
+
+    def _state_is_authentic(self, state: _ChainState, stream: str) -> bool:
+        if self._hmac_key is None or state.state_hmac is None:
+            return False
+        return hmac.compare_digest(
+            _state_tag(state, stream, self._hmac_key).encode("utf-8"),
+            str(state.state_hmac).encode("utf-8"),
+        )
+
+    def _is_untouched(self, conn: Any) -> bool:
+        """True pour un journal jamais utilisé : aucun événement ni état."""
+        return (
+            self._read_state(conn, _AUDIT_STREAM_ACCESS) is None
+            and self._read_state(conn, _AUDIT_STREAM_REJECTION) is None
+            and conn.execute("SELECT 1 FROM audit_events LIMIT 1").fetchone() is None
+        )
+
+    def _prune(self, conn: Any, stream: str) -> bool:
         """Supprime au plus ``_PRUNE_BATCH_SIZE`` événements excédentaires du flux.
 
         Retourne ``True`` s'il reste des événements à purger. Chaque lot avance
         le point de contrôle de chaîne du flux avec le dernier ``entry_hash``
-        supprimé : les événements retenus restent prouvables.
+        supprimé : les événements retenus restent prouvables. Les liens sont
+        contrôlés **avant** suppression : la rétention ne doit pas effacer la
+        trace d'une altération (#287).
         """
         limit = MAX_REJECTION_EVENTS if stream == _AUDIT_STREAM_REJECTION else MAX_AUDIT_EVENTS
         row = conn.execute(
@@ -596,23 +713,45 @@ class SqliteAuditLog(AuditLog):
         if excess <= 0:
             return False
         batch = min(excess, _PRUNE_BATCH_SIZE)
+        # Une ligne de plus : la première conservée doit pointer sur la dernière purgée.
         rows = conn.execute(
-            "SELECT id, entry_hash FROM audit_events WHERE stream = ? "
-            "ORDER BY id ASC LIMIT ?",
-            (stream, batch),
+            "SELECT * FROM audit_events WHERE stream = ? ORDER BY id ASC LIMIT ?",
+            (stream, batch + 1),
         ).fetchall()
-        if not rows:
+        pruned = rows[:batch]
+        if not pruned:
             return False
-        checkpoint_hash = str(rows[-1]["entry_hash"])
+        state = self._read_state(conn, stream)
+        current = state or _ChainState()
+        trusted = state is not None and self._state_is_authentic(state, stream)
+        previous_hash = current.checkpoint_hash
+        intact = True
+        for item in pruned:
+            intact = (
+                intact
+                and str(item["previous_hash"]) == previous_hash
+                and _row_hash(item, previous_hash, self._hmac_key) == str(item["entry_hash"])
+            )
+            previous_hash = str(item["entry_hash"])
+        if len(rows) > batch:
+            intact = intact and str(rows[batch]["previous_hash"]) == previous_hash
         conn.executemany(
             "DELETE FROM audit_events WHERE id = ?",
-            [(int(item["id"]),) for item in rows],
+            [(int(item["id"]),) for item in pruned],
         )
-        conn.execute(
-            _CHECKPOINT_UPSERT_SQL[cls._state_table(stream)],
-            (checkpoint_hash, len(rows), get_iso_timestamp()),
+        advanced = replace(
+            current,
+            checkpoint_hash=previous_hash,
+            pruned_events=current.pruned_events + len(pruned),
         )
-        return excess > len(rows)
+        if self._hmac_key is not None and trusted and intact:
+            self._sign_state(conn, stream, advanced, self._hmac_key)
+        else:
+            tag = current.state_hmac
+            if self._hmac_key is not None and not intact:
+                tag = _BROKEN_STATE_TAG
+            self._write_state(conn, stream, replace(advanced, state_hmac=tag))
+        return excess > len(pruned)
 
     def _prune_batched(self, stream: str) -> None:
         """Purge les excédents du flux par lots, chaque lot dans sa transaction."""
@@ -670,13 +809,26 @@ class SqliteAuditLog(AuditLog):
         occurred_at = get_iso_timestamp()
         with db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            checkpoint_hash, _pruned = self._checkpoint(conn, stream)
-            row = conn.execute(
-                "SELECT entry_hash FROM audit_events WHERE stream = ? "
-                "ORDER BY id DESC LIMIT 1",
-                (stream,),
-            ).fetchone()
-            previous_hash = str(row[0]) if row is not None else checkpoint_hash
+            state = self._read_state(conn, stream)
+            if state is None and self._hmac_key is not None and self._is_untouched(conn):
+                # Premier événement du journal : signer l'état initial des deux flux.
+                genesis = _ChainState(last_event_id=0, last_event_hash=GENESIS_HASH)
+                for name in (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION):
+                    self._sign_state(conn, name, genesis, self._hmac_key)
+                state = self._read_state(conn, stream)
+            trusted = state is not None and self._state_is_authentic(state, stream)
+            if state is not None and trusted:
+                # Chaîner sur la queue signée, pas sur la dernière ligne présente :
+                # une troncature reste visible après les écritures suivantes.
+                previous_hash = str(state.last_event_hash)
+            else:
+                row = conn.execute(
+                    "SELECT entry_hash FROM audit_events WHERE stream = ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (stream,),
+                ).fetchone()
+                checkpoint = state.checkpoint_hash if state else GENESIS_HASH
+                previous_hash = str(row[0]) if row is not None else checkpoint
             payload = _canonical_payload(
                 occurred_at=occurred_at,
                 key_id=safe_key_id,
@@ -711,6 +863,19 @@ class SqliteAuditLog(AuditLog):
                 ),
             )
             event_id = int(cursor.lastrowid or 0)
+            if state is not None and trusted and self._hmac_key is not None:
+                self._sign_state(
+                    conn,
+                    stream,
+                    replace(state, last_event_id=event_id, last_event_hash=entry_hash),
+                    self._hmac_key,
+                )
+            elif self._hmac_key is not None and stream not in self._warned_streams:
+                self._warned_streams.add(stream)
+                logger.error(
+                    "État de chaîne d'audit non vérifiable : lancer "
+                    "'heimdall vault audit verify'."
+                )
             limit = (
                 MAX_REJECTION_EVENTS
                 if stream == _AUDIT_STREAM_REJECTION
@@ -763,48 +928,112 @@ class SqliteAuditLog(AuditLog):
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def _verify_stream(self, conn: Any, stream: str) -> tuple[bool, int | None]:
-        previous_hash, _pruned = self._checkpoint(conn, stream)
+    def _walk_stream(self, conn: Any, stream: str) -> tuple[int | None, int, str, int]:
+        """Parcourt la chaîne : ``(id_invalide, dernier_id, dernier_hash, nombre)``."""
+        state = self._read_state(conn, stream)
+        previous_hash = state.checkpoint_hash if state else GENESIS_HASH
+        last_id = 0
+        count = 0
         for row in conn.execute(
             "SELECT * FROM audit_events WHERE stream = ? ORDER BY id ASC", (stream,)
         ):
-            event_id = int(row["id"])
-            if str(row["previous_hash"]) != previous_hash:
-                return False, event_id
-            payload = _canonical_payload(
-                occurred_at=str(row["occurred_at"]),
-                key_id=row["key_id"],
-                key_fingerprint_value=row["key_fingerprint"],
-                project=row["project"],
-                peer=str(row["peer"]),
-                action=str(row["action"]),
-                target=row["target"],
-                status_code=int(row["status_code"]),
-                outcome=str(row["outcome"]),
-                previous_hash=str(row["previous_hash"]),
-            )
-            if _entry_hash(payload, self._hmac_key) != str(row["entry_hash"]):
-                return False, event_id
+            last_id = int(row["id"])
+            if str(row["previous_hash"]) != previous_hash or _row_hash(
+                row, previous_hash, self._hmac_key
+            ) != str(row["entry_hash"]):
+                return last_id, last_id, previous_hash, count
             previous_hash = str(row["entry_hash"])
-        return True, None
+            count += 1
+        return None, last_id, previous_hash, count
+
+    def _state_matches(self, conn: Any, stream: str, last_id: int, last_hash: str) -> bool:
+        """L'état est signé et désigne bien le dernier événement présent."""
+        state = self._read_state(conn, stream)
+        if state is None:
+            return self._is_untouched(conn)
+        if not self._state_is_authentic(state, stream):
+            return False
+        # Flux vide : identifiant 0 et, pour empreinte, le point de contrôle.
+        return (state.last_event_id, state.last_event_hash) == (last_id, last_hash)
+
+    def _verify_stream(self, conn: Any, stream: str) -> tuple[int | None, bool]:
+        """Retourne ``(premier_id_invalide, état_signé_cohérent)`` pour un flux."""
+        invalid, last_id, last_hash, _count = self._walk_stream(conn, stream)
+        if invalid is not None:
+            return invalid, False
+        # Sans clé (lecture pré-F-16), les états n'ont jamais été signés.
+        state_ok = self._hmac_key is None or self._state_matches(conn, stream, last_id, last_hash)
+        return None, state_ok
+
+    @staticmethod
+    def _verdict(results: list[tuple[int | None, bool]]) -> tuple[bool, int | None]:
+        """Une ligne fautive, plus précise, prime sur un état incohérent."""
+        for invalid, _state_ok in results:
+            if invalid is not None:
+                return False, invalid
+        return all(state_ok for _invalid, state_ok in results), None
 
     def verify_chain(self) -> tuple[bool, int | None]:
+        """Vérifie lignes et états ; ``(False, None)`` si seul l'état est en cause."""
+        results: list[tuple[int | None, bool]] = []
+        for stream in (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION):
+            # Un instantané par flux : une écriture concurrente entre la lecture
+            # de l'état et celle des lignes ne doit pas passer pour une
+            # altération, sans bloquer les écritures pendant les deux parcours.
+            with db_session(self._db_path) as conn:
+                conn.execute("BEGIN")
+                results.append(self._verify_stream(conn, stream))
+        return self._verdict(results)
+
+    def is_unsealed(self) -> bool:
+        """True si des événements existent sans aucun état signé (base ancienne)."""
         with db_session(self._db_path) as conn:
-            valid, invalid = self._verify_stream(conn, _AUDIT_STREAM_ACCESS)
-            if not valid:
-                return valid, invalid
-            return self._verify_stream(conn, _AUDIT_STREAM_REJECTION)
+            states = (
+                self._read_state(conn, _AUDIT_STREAM_ACCESS),
+                self._read_state(conn, _AUDIT_STREAM_REJECTION),
+            )
+            has_events = conn.execute("SELECT 1 FROM audit_events LIMIT 1").fetchone()
+        unsigned = all(state is None or state.state_hmac is None for state in states)
+        return unsigned and (has_events is not None or any(states))
+
+    def seal_chain_state(self) -> int:
+        """Signe l'état d'un journal antérieur au #287 ; retourne le nombre d'événements.
+
+        Décision explicite de l'exploitant : ce qui a été supprimé **avant** le
+        scellement ne peut pas être détecté. Refus si un flux porte déjà un tag
+        (valide : rien à faire ; invalide : altération) ou si une chaîne est rompue.
+        """
+        if self._hmac_key is None:
+            raise ValueError("clé HMAC d'audit requise pour sceller le journal.")
+        with db_session(self._db_path) as conn:
+            if self._is_untouched(conn):
+                return 0  # Journal vide : le premier événement signera l'état.
+        if not self.is_unsealed():
+            raise ValueError(
+                "l'état porte déjà une signature : rien n'est re-signé ; lancer "
+                "'heimdall vault audit verify'."
+            )
+        total = 0
+        with db_session(self._db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for stream in (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION):
+                invalid, last_id, last_hash, count = self._walk_stream(conn, stream)
+                state = self._read_state(conn, stream) or _ChainState()
+                if invalid is not None or state.state_hmac is not None:
+                    raise ValueError("chaîne d'audit non vérifiable : scellement refusé.")
+                sealed = replace(state, last_event_id=last_id, last_event_hash=last_hash)
+                self._sign_state(conn, stream, sealed, self._hmac_key)
+                total += count
+        return total
 
     def resign_chain(self, new_hmac_key: bytes) -> int:
         """Re-signe tout le journal avec ``new_hmac_key`` (migration F-16).
 
-        Bascule dérivé → explicite : la chaîne est d'abord vérifiée avec la
-        clé courante, puis chaque ``entry_hash`` est recalculé avec la nouvelle
-        clé, flux par flux, dans une seule transaction ``BEGIN IMMEDIATE``. Les
-        points de contrôle de purge restent inchangés (ils ne sont qu'une
-        valeur de ``previous_hash``). Une chaîne invalide n'est jamais
-        re-signée : ``ValueError`` et aucune écriture. Retourne le nombre
-        d'événements re-signés.
+        Bascule dérivé → explicite : lignes et états sont d'abord vérifiés avec
+        la clé courante, puis re-signés avec la nouvelle, dans une seule
+        transaction ``BEGIN IMMEDIATE``. Une chaîne invalide ou un état non
+        scellé n'est jamais re-signé : ``ValueError`` et aucune écriture.
+        Retourne le nombre d'événements re-signés.
 
         Limite documentée : après une purge, le point de contrôle
         (``checkpoint_hash`` = dernier ``entry_hash`` purgé) reste celui
@@ -819,39 +1048,34 @@ class SqliteAuditLog(AuditLog):
         resigned = 0
         with db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            streams = (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION)
+            if not self._verdict([self._verify_stream(conn, name) for name in streams])[0]:
+                raise ValueError(
+                    "chaîne d'audit non vérifiable avec la clé actuelle : "
+                    "re-signature refusée (vérifier la KEK courante et "
+                    "HEIMDALL_VAULT_SERVER_HMAC_KEY si le serveur l'utilisait ; "
+                    "journal antérieur au #287 : 'heimdall vault audit seal')."
+                )
+            untouched = self._is_untouched(conn)
             for stream in (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION):
-                valid, _invalid = self._verify_stream(conn, stream)
-                if not valid:
-                    raise ValueError(
-                        "chaîne d'audit non vérifiable avec la clé actuelle : "
-                        "re-signature refusée (vérifier la KEK courante et "
-                        "HEIMDALL_VAULT_SERVER_HMAC_KEY si le serveur l'utilisait)."
-                    )
-            for stream in (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION):
-                previous_hash, _pruned = self._checkpoint(conn, stream)
+                state = self._read_state(conn, stream) or _ChainState()
+                previous_hash = state.checkpoint_hash
+                last_id = 0
                 rows = conn.execute(
                     "SELECT * FROM audit_events WHERE stream = ? ORDER BY id ASC", (stream,)
                 ).fetchall()
                 for row in rows:
-                    payload = _canonical_payload(
-                        occurred_at=str(row["occurred_at"]),
-                        key_id=row["key_id"],
-                        key_fingerprint_value=row["key_fingerprint"],
-                        project=row["project"],
-                        peer=str(row["peer"]),
-                        action=str(row["action"]),
-                        target=row["target"],
-                        status_code=int(row["status_code"]),
-                        outcome=str(row["outcome"]),
-                        previous_hash=previous_hash,
-                    )
-                    entry_hash = _entry_hash(payload, new_hmac_key)
+                    entry_hash = _row_hash(row, previous_hash, new_hmac_key)
                     conn.execute(
                         "UPDATE audit_events SET previous_hash = ?, entry_hash = ? WHERE id = ?",
                         (previous_hash, entry_hash, int(row["id"])),
                     )
                     previous_hash = entry_hash
+                    last_id = int(row["id"])
                     resigned += 1
+                if not untouched:
+                    signed = replace(state, last_event_id=last_id, last_event_hash=previous_hash)
+                    self._sign_state(conn, stream, signed, new_hmac_key)
         self._hmac_key = new_hmac_key
         return resigned
 
@@ -878,7 +1102,16 @@ class SqliteAuditLog(AuditLog):
             return True
         # Table absente (base très ancienne ou incomplète) : même diagnostic
         # « migration requise » plutôt qu'une OperationalError générique.
-        return not columns or "stream" not in columns
+        if not columns or "stream" not in columns:
+            return True
+        with db_session(self._db_path) as conn:
+            return any(
+                "state_hmac" not in {str(row[1]) for row in conn.execute(pragma).fetchall()}
+                for pragma in (
+                    "PRAGMA table_info(audit_chain_state);",
+                    "PRAGMA table_info(audit_rejection_chain_state);",
+                )
+            )
 
     def is_legacy_sha256_chain(self) -> bool:
         """True si le journal est une chaîne SHA-256 historique valide (pré-F-16).
@@ -888,6 +1121,7 @@ class SqliteAuditLog(AuditLog):
         """
         if self._hmac_key is None or self.count() == 0:
             return False
+        # Sans clé, seules les lignes sont vérifiées (états non signés à l'époque).
         legacy = SqliteAuditLog(self._db_path, create=False, hmac_key=None)
         return legacy.verify_chain() == (True, None)
 
@@ -900,11 +1134,11 @@ class SqliteAuditLog(AuditLog):
     def pruned_count(self) -> int:
         """Nombre d'événements purgés par la rétention (diagnostic)."""
         with db_session(self._db_path) as conn:
-            _access_hash, access_pruned = self._checkpoint(conn, _AUDIT_STREAM_ACCESS)
-            _rej_hash, rejection_pruned = self._checkpoint(
-                conn, _AUDIT_STREAM_REJECTION
+            states = (
+                self._read_state(conn, _AUDIT_STREAM_ACCESS),
+                self._read_state(conn, _AUDIT_STREAM_REJECTION),
             )
-        return access_pruned + rejection_pruned
+        return sum(state.pruned_events for state in states if state is not None)
 
     def clear(self) -> None:
         """Réinitialise le journal (tests isolés)."""

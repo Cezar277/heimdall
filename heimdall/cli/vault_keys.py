@@ -336,8 +336,9 @@ def _resolve_audit_hmac_key() -> bytes:
 
 
 _SCHEMA_MIGRATION_MESSAGE = (
-    "Erreur : journal d'audit antérieur à M-03, migration requise : démarrer une "
-    "fois le serveur Vault (migration du schéma) puis relancer la commande."
+    "Erreur : schéma du journal d'audit antérieur, migration requise : démarrer une "
+    "fois le serveur Vault (ou lancer 'heimdall vault audit seal') puis relancer "
+    "la commande."
 )
 
 
@@ -490,6 +491,39 @@ def rekey_audit_chain(
     typer.echo(f"Journal d'audit re-signé avec la clé explicite ({count} événements).")
 
 
+@audit_app.command(
+    "seal",
+    help=(
+        "Signe l'état d'un journal d'audit créé avant la signature des chaînes.\n\n"
+        "À lancer une seule fois après la mise à jour, serveur arrêté, avec la même\n"
+        "clé que 'audit verify'. Ce qui a été supprimé avant le scellement ne peut\n"
+        "pas être détecté. Un état déjà signé n'est jamais re-signé."
+    ),
+)
+def seal_audit_chain(
+    db_path: Path | None = _DB_PATH_OPTION,
+) -> None:
+    """Initialise la signature d'état d'un journal existant (#287)."""
+    try:
+        resolved = _resolve_db_path(db_path)
+        if not resolved.is_file():
+            raise FileNotFoundError
+        key = _resolve_audit_hmac_key()
+        # ``create=True`` : ajoute les colonnes d'état si la base ne les a pas.
+        audit_log = SqliteAuditLog(resolved, hmac_key=key)
+        count = audit_log.seal_chain_state()
+    except ValueError as exc:
+        typer.echo(f"Erreur : {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    except FileNotFoundError:
+        typer.echo("Erreur : base du journal d'audit introuvable.", err=True)
+        raise typer.Exit(code=1) from None
+    except Exception:
+        typer.echo("Erreur : échec du scellement du journal d'audit.", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"Journal d'audit scellé ({count} événements).")
+
+
 @audit_app.command("verify")
 def verify_audit_chain(
     db_path: Path | None = _DB_PATH_OPTION,
@@ -505,6 +539,7 @@ def verify_audit_chain(
         _exit_if_audit_schema_outdated(audit_log)
         valid, invalid_id = audit_log.verify_chain()
         legacy = not valid and audit_log.is_legacy_sha256_chain()
+        unsealed = not valid and invalid_id is None and audit_log.is_unsealed()
         total = audit_log.count()
         pruned = audit_log.pruned_count()
     except ValueError as exc:
@@ -522,6 +557,20 @@ def verify_audit_chain(
         typer.echo(
             "Erreur : journal d'audit historique SHA-256 (pré-F-16), migration "
             "requise : archiver la base puis réinitialiser le journal d'audit.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if unsealed:
+        typer.echo(
+            "Erreur : état de chaîne non signé. Après une mise à jour, serveur arrêté, "
+            "lancer 'heimdall vault audit seal' ; sinon, considérer le journal altéré.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    if not valid and invalid_id is None:
+        typer.echo(
+            "Erreur : état de chaîne d'audit invalide (événements supprimés, point "
+            "de contrôle modifié ou mauvaise clé).",
             err=True,
         )
         raise typer.Exit(code=1)
@@ -665,7 +714,8 @@ def _require_rotation_audit_key(resolved: Path) -> bytes:
             "le journal d'audit existant n'est pas vérifiable avec "
             "HEIMDALL_VAULT_AUDIT_HMAC_KEY : migrer le journal avec 'heimdall vault "
             "audit rekey' (serveur arrêté, KEK courante dans l'environnement), puis "
-            "relancer la rotation."
+            "relancer la rotation. Journal créé avant la signature d'état : lancer "
+            "d'abord 'heimdall vault audit seal'."
         )
     return audit_key
 
