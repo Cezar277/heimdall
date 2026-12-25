@@ -1047,3 +1047,180 @@ class UnauthenticatedEvictionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [event["status_code"] for event in self._stream(app, "access")], [200]
         )
+
+
+class ChainStateSignatureTests(unittest.IsolatedAsyncioTestCase):
+    """Constat V-21 (#287) : l'état des chaînes est signé et ancre la queue."""
+
+    KEY = b"state-signature-test-key-0123456"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db_path = Path(tmp.name) / "vault.db"
+        init_db(self.db_path)
+        self.log = SqliteAuditLog(self.db_path, hmac_key=self.KEY)
+
+    async def _record(self, count: int, status_code: int = 200) -> None:
+        for index in range(count):
+            await self.log.record(
+                peer="127.0.0.1",
+                action=f"GET /{index}",
+                target=None,
+                status_code=status_code,
+                key_id="key_test",
+            )
+
+    def _sql(self, statement: str) -> None:
+        with db_session(self.db_path) as conn:
+            conn.execute(statement)
+
+    def _unsign(self) -> None:
+        """Ramène la base à l'état d'avant #287 : aucun tag d'état."""
+        for table in ("audit_chain_state", "audit_rejection_chain_state"):
+            # Constantes de test uniquement.
+            self._sql(f"UPDATE {table} SET state_hmac = NULL, last_event_id = NULL")  # noqa: S608
+
+    async def test_tail_truncation_is_detected_and_not_laundered_by_new_events(self) -> None:
+        await self._record(10)
+        self._sql("DELETE FROM audit_events WHERE id > 4")
+        self.assertEqual(self.log.verify_chain()[0], False)
+        await self._record(3)
+        self.assertEqual(self.log.verify_chain()[0], False)
+
+    async def test_emptied_stream_and_removed_state_are_detected(self) -> None:
+        for statements in (
+            ("DELETE FROM audit_events",),
+            ("DELETE FROM audit_chain_state",),
+            ("DELETE FROM audit_events", "DELETE FROM audit_chain_state"),
+            ("UPDATE audit_chain_state SET state_hmac = NULL",),
+        ):
+            with self.subTest(statements=statements):
+                self.log.clear()
+                await self._record(3)
+                await self._record(2, status_code=401)
+                for statement in statements:
+                    self._sql(statement)
+                self.assertEqual(self.log.verify_chain()[0], False)
+                await self._record(1)
+                self.assertEqual(self.log.verify_chain()[0], False)
+
+    async def test_forged_state_fields_are_detected(self) -> None:
+        for column, value in (
+            ("checkpoint_hash", "'" + "a" * 64 + "'"),
+            ("pruned_events", "7"),
+            ("last_event_id", "999"),
+            ("last_event_hash", "'" + "b" * 64 + "'"),
+            ("state_hmac", "'é'"),
+        ):
+            for table, status in (
+                ("audit_chain_state", 200),
+                ("audit_rejection_chain_state", 401),
+            ):
+                with self.subTest(table=table, column=column):
+                    self.log.clear()
+                    await self._record(3, status_code=status)
+                    self._sql(f"UPDATE {table} SET {column} = {value}")  # noqa: S608
+                    self.assertEqual(self.log.verify_chain()[0], False)
+
+    async def test_prefix_truncation_with_moved_checkpoint_is_detected(self) -> None:
+        await self._record(6)
+        self._sql(
+            "UPDATE audit_chain_state SET checkpoint_hash = "
+            "(SELECT entry_hash FROM audit_events WHERE id = 3), pruned_events = 3"
+        )
+        self._sql("DELETE FROM audit_events WHERE id <= 3")
+        self.assertEqual(self.log.verify_chain()[0], False)
+
+    async def test_rotation_keeps_the_signed_state_valid(self) -> None:
+        with patch.object(audit_module, "MAX_AUDIT_EVENTS", 5):
+            await self._record(12)
+            self.assertEqual(self.log.verify_chain(), (True, None))
+            self.assertEqual(self.log.pruned_count(), 7)
+
+    async def test_retention_never_launders_a_removed_row(self) -> None:
+        await self._record(4)
+        self._sql("DELETE FROM audit_events WHERE id = 2")
+        with patch.object(audit_module, "MAX_AUDIT_EVENTS", 2):
+            await self._record(5)
+        self.assertEqual(self.log.verify_chain()[0], False)
+
+    async def test_resign_updates_the_state_tag(self) -> None:
+        await self._record(3)
+        new_key = b"another-state-signature-key-6543"
+        self.assertEqual(self.log.resign_chain(new_key), 3)
+        reader = SqliteAuditLog(self.db_path, create=False, hmac_key=new_key)
+        self.assertEqual(reader.verify_chain(), (True, None))
+        old = SqliteAuditLog(self.db_path, create=False, hmac_key=self.KEY)
+        self.assertEqual(old.verify_chain()[0], False)
+
+    async def test_resign_refuses_a_truncated_log(self) -> None:
+        await self._record(3)
+        self._sql("DELETE FROM audit_events WHERE id = 3")
+        with self.assertRaises(ValueError):
+            self.log.resign_chain(b"another-state-signature-key-6543")
+
+    async def test_existing_database_is_migrated_then_sealed_explicitly(self) -> None:
+        await self._record(3)
+        with db_session(self.db_path) as conn:
+            for table in ("audit_chain_state", "audit_rejection_chain_state"):
+                for column in ("last_event_id", "last_event_hash", "state_hmac"):
+                    conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        reader = SqliteAuditLog(self.db_path, create=False, hmac_key=self.KEY)
+        self.assertTrue(reader.needs_schema_migration())
+
+        init_db(self.db_path)
+        self.log = SqliteAuditLog(self.db_path, hmac_key=self.KEY)
+        self.assertFalse(self.log.needs_schema_migration())
+        # Un redémarrage ne signe jamais de lui-même un historique non signé.
+        await self._record(1)
+        self.assertEqual(self.log.verify_chain()[0], False)
+        self.assertTrue(self.log.is_unsealed())
+
+        self.assertEqual(self.log.seal_chain_state(), 4)
+        self.assertEqual(self.log.verify_chain(), (True, None))
+        await self._record(2)
+        self.assertEqual(self.log.verify_chain(), (True, None))
+
+    async def test_seal_refuses_to_bless_a_tampered_log(self) -> None:
+        await self._record(4)
+        self._sql("DELETE FROM audit_events WHERE id = 4")
+        with self.assertRaises(ValueError):
+            self.log.seal_chain_state()
+
+        # Un seul flux dé-signé : ce n'est pas une base ancienne.
+        self.log.clear()
+        await self._record(3)
+        self._sql("UPDATE audit_chain_state SET state_hmac = NULL")
+        with self.assertRaises(ValueError):
+            self.log.seal_chain_state()
+
+        # Chaîne cassée au milieu d'une base ancienne.
+        self.log.clear()
+        await self._record(3)
+        self._unsign()
+        self._sql("DELETE FROM audit_events WHERE id = (SELECT MIN(id) + 1 FROM audit_events)")
+        with self.assertRaises(ValueError):
+            self.log.seal_chain_state()
+
+    def test_sealing_an_empty_log_is_a_no_op(self) -> None:
+        self.assertEqual(self.log.seal_chain_state(), 0)
+        self.assertEqual(self.log.verify_chain(), (True, None))
+
+    async def test_cli_seal_then_verify(self) -> None:
+        await self._record(3)
+        self._unsign()
+        env = {"HEIMDALL_VAULT_AUDIT_HMAC_KEY": self.KEY.decode("ascii")}
+        args = ["vault", "audit", "verify", "--db-path", str(self.db_path)]
+        runner = CliRunner()
+        with patch("heimdall.cli.vault_keys.validate_server_hmac_key", return_value=self.KEY):
+            unsealed = runner.invoke(cli_app, args, env=env)
+            self.assertEqual(unsealed.exit_code, 1, unsealed.output)
+            self.assertIn("audit seal", unsealed.output)
+            sealed = runner.invoke(
+                cli_app, ["vault", "audit", "seal", "--db-path", str(self.db_path)], env=env
+            )
+            self.assertEqual(sealed.exit_code, 0, sealed.output)
+            self.assertIn("3 événements", sealed.output)
+            verified = runner.invoke(cli_app, args, env=env)
+            self.assertEqual(verified.exit_code, 0, verified.output)

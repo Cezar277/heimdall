@@ -380,6 +380,35 @@ Colonnes persistées : `occurred_at`, `key_id`, `key_fingerprint`, `project`,
   pas « inviolable » : un attaquant qui contrôle toute la base peut recalculer
   la chaîne ou le point de contrôle. La protection contre la suppression
   totale relève de la sauvegarde externe.
+- **État de chaîne signé** (#287, constat V-21) : chaque table d'état porte un
+  `state_hmac` (HMAC avec la clé d'audit) couvrant le flux, `checkpoint_hash`,
+  `pruned_events`, `last_event_id` et `last_event_hash`, mis à jour dans la même
+  transaction que l'insertion, la purge ou la re-signature. `verify` échoue si
+  le tag est absent ou faux, ou si la dernière ligne présente n'est pas celle
+  annoncée : troncature de queue ou de préfixe, flux vidé, point de contrôle ou
+  compteur modifiés. Les identifiants sont communs aux deux flux et purgés
+  séparément : la contiguïté est prouvée par le chaînage, de `checkpoint_hash`
+  jusqu'à la queue signée, et non par la suite des `id`. Un état non vérifiable
+  n'est jamais re-signé par une écriture, et la purge contrôle les liens avant
+  de supprimer. Le serveur continue alors de journaliser et signale l'anomalie
+  dans ses logs.
+- **Ce que la signature ne couvre pas** : un attaquant qui peut écrire la base
+  **et** connaît la clé d'audit (`HEIMDALL_VAULT_AUDIT_HMAC_KEY`, ou celle dont
+  elle dérive) peut réécrire lignes et états. Sans la clé, il peut encore
+  restaurer un ancien instantané cohérent de la base, ou tout effacer (lignes et
+  états), ce qui ressemble à un journal neuf. Pour le détecter, exporter
+  périodiquement une **ancre** vers un support hors de la machine (ou un syslog
+  distant) et la comparer ensuite : les compteurs de `audit verify` et la
+  dernière ligne de chaque flux (`id` et `entry_hash`), obtenue par
+  `heimdall vault audit list --stream access --limit 1 --json`, puis
+  `--stream rejection`. Heimdall n'automatise pas cet export.
+- **Base antérieure au #287** : les colonnes sont ajoutées au démarrage, mais
+  aucun historique n'est signé automatiquement, sinon retirer un tag puis
+  redémarrer suffirait à le blanchir. Jusqu'au scellement, `verify` échoue
+  (« état de chaîne non signé ») et `rotate-kek` est refusé ; le serveur
+  fonctionne. Lancer une fois `heimdall vault audit seal`, serveur arrêté, avec
+  la même clé que `verify`. Le scellement fait confiance au contenu présent :
+  ce qui a été supprimé avant n'est pas détectable.
 - **Deux flux** : `access` n'accepte que les événements authentifiés (`key_id`
   d'une clé active) ou internes au serveur (`VAULT KEK ROTATE`). Tout le reste
   va dans `rejection` : 400 (dont `Host` forgé), 401, 403, 404, 405, 500, 503

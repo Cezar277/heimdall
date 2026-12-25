@@ -273,13 +273,19 @@ CREATE TABLE IF NOT EXISTS audit_chain_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     checkpoint_hash TEXT NOT NULL,
     pruned_events INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_event_id INTEGER,
+    last_event_hash TEXT,
+    state_hmac TEXT
 );
 CREATE TABLE IF NOT EXISTS audit_rejection_chain_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     checkpoint_hash TEXT NOT NULL,
     pruned_events INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_event_id INTEGER,
+    last_event_hash TEXT,
+    state_hmac TEXT
 );
 """
 
@@ -1220,6 +1226,55 @@ def _ensure_secret_kek_version_column(conn: sqlite3.Connection) -> None:
             raise
 
 
+# Requêtes écrites en toutes lettres : aucun nom de table ou de colonne
+# interpolé dans du SQL (bandit B608).
+_AUDIT_STATE_MIGRATIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "PRAGMA table_info(audit_chain_state);",
+        (
+            ("last_event_id", "ALTER TABLE audit_chain_state ADD COLUMN last_event_id INTEGER"),
+            ("last_event_hash", "ALTER TABLE audit_chain_state ADD COLUMN last_event_hash TEXT"),
+            ("state_hmac", "ALTER TABLE audit_chain_state ADD COLUMN state_hmac TEXT"),
+        ),
+    ),
+    (
+        "PRAGMA table_info(audit_rejection_chain_state);",
+        (
+            (
+                "last_event_id",
+                "ALTER TABLE audit_rejection_chain_state ADD COLUMN last_event_id INTEGER",
+            ),
+            (
+                "last_event_hash",
+                "ALTER TABLE audit_rejection_chain_state ADD COLUMN last_event_hash TEXT",
+            ),
+            (
+                "state_hmac",
+                "ALTER TABLE audit_rejection_chain_state ADD COLUMN state_hmac TEXT",
+            ),
+        ),
+    ),
+)
+
+
+def ensure_audit_state_columns(conn: sqlite3.Connection) -> None:
+    """Ajoute les colonnes d'état signé aux bases créées avant le ticket #287.
+
+    Migration additive et idempotente. Les colonnes restent ``NULL`` : signer un
+    historique existant est une décision explicite (``vault audit seal``).
+    """
+    for pragma_sql, statements in _AUDIT_STATE_MIGRATIONS:
+        columns = {str(row[1]) for row in conn.execute(pragma_sql).fetchall()}
+        for column, statement in statements:
+            if column not in columns:
+                try:
+                    conn.execute(statement)
+                except sqlite3.OperationalError:
+                    # Un autre worker a pu ajouter la colonne entre-temps.
+                    if column not in {str(row[1]) for row in conn.execute(pragma_sql)}:
+                        raise
+
+
 def _ensure_server_hmac_canary_table(conn: sqlite3.Connection) -> None:
     """Crée la table server_hmac_canary si elle n'existe pas (idempotent, ticket #116)."""
     conn.execute(
@@ -1289,6 +1344,7 @@ def init_db(db_path: Path | str | None = None) -> None:
             conn.executescript(SCHEMA_SQL)
             _ensure_secret_envelope_column(conn)
             _ensure_secret_kek_version_column(conn)
+            ensure_audit_state_columns(conn)
             _verify_schema(conn)
     finally:
         conn.close()

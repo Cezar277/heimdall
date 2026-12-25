@@ -348,6 +348,23 @@ pour la mettre à jour, relever le digest avec
 `docker buildx imagetools inspect python:3.12-slim`, remplacer les deux
 `FROM ...@sha256:...`, puis reconstruire et rejouer le test à froid.
 
+### Sceller le journal d'audit après la mise à jour (#287)
+
+Une base créée avant la signature des états de chaîne doit être scellée **une
+seule fois**, serveur arrêté et base sauvegardée. Exporter les mêmes variables
+que le serveur (`HEIMDALL_VAULT_AUDIT_HMAC_KEY`, ou à défaut la KEK ou la paire
+clé maîtresse et sel), puis :
+
+```sh
+heimdall vault audit seal --db-path <chemin absolu de la base>
+heimdall vault audit verify --db-path <chemin absolu de la base>
+```
+
+Sans cette étape le serveur fonctionne, mais `verify` échoue et `rotate-kek` est
+refusé. Après `vault init`, les variables sont dans
+`~/.config/heimdall/server/server.env`. Avec Docker, lancer la commande avec un
+compte autorisé à écrire `data/vault.db`.
+
 ### Sauvegarde chiffrée
 
 La sauvegarde contient la clé maîtresse, le pepper et la clé TLS : elle doit
@@ -456,7 +473,8 @@ rotation, serveur arrêté et base sauvegardée :
    `HEIMDALL_VAULT_NEW_KEK_SALT` (nouvelles) ;
 2. exporter `HEIMDALL_VAULT_AUDIT_HMAC_KEY`, obligatoire ; si le serveur n'en
    avait pas, migrer d'abord le journal avec `heimdall vault audit rekey` (voir
-   son `--help`) ;
+   son `--help`) ; un journal non encore scellé (#287) demande `audit seal`
+   avant, lancé sans la nouvelle clé d'audit ;
 3. lancer `heimdall vault rotate-kek --db-path <chemin absolu de la base>` ;
 4. reporter la nouvelle clé et le nouveau sel dans `.env`, puis redémarrer.
 
