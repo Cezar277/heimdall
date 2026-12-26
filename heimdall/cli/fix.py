@@ -7,6 +7,7 @@ la journalisation à :func:`heimdall.cli.review.review_proposals`.
 
 from __future__ import annotations
 
+import hmac
 import itertools
 import json
 import os
@@ -45,12 +46,20 @@ from heimdall.remediation.templates import (
     ReplacementPlan,
     TemplateError,
     detect_language,
+    literal_mismatch_plan,
     plan_for_finding,
 )
 from heimdall.scanner.allowlist import Allowlist
+from heimdall.scanner.entropy_detection import find_line_matches
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.finding import Finding
-from heimdall.vault.atomic import parse_env_file, parse_example_names, read_file_secure_no_follow
+from heimdall.scanner.hashing import SnippetHasher
+from heimdall.vault.atomic import (
+    _bounded_error_message,
+    parse_env_file,
+    parse_example_names,
+    read_file_secure_no_follow,
+)
 
 _FIX_ERROR_MESSAGE: Final[str] = "heimdall fix : remédiation impossible (erreur d'outillage)."
 _INCOMPATIBLE_OPTIONS_MESSAGE: Final[str] = "options incompatibles : --config et --no-allowlist"
@@ -60,6 +69,10 @@ _NON_INTERACTIVE_HINT: Final[str] = (
     "ou utilisez `--ci` pour un simple rapport."
 )
 _MAX_LINE_CHARS: Final[int] = 4096
+_LITERAL_MISMATCH_MESSAGE: Final[str] = (
+    "le littéral quoté sur la ligne ne correspond pas au secret détecté — "
+    "remédiation manuelle requise"
+)
 _ASSIGNMENT_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*[:=]")
 
 
@@ -122,8 +135,17 @@ def _scan_quoted(line_text: str, quote_index: int) -> tuple[str, int] | None:
 
 
 def _find_single_quoted_literal(line_text: str, comment_marker: str | None = None) -> str | None:
+    """Valeur décodée de l'unique littéral quoté de la ligne, ou ``None``."""
+    located = _locate_single_quoted_literal(line_text, comment_marker)
+    return None if located is None else located[0]
+
+
+def _locate_single_quoted_literal(
+    line_text: str, comment_marker: str | None = None
+) -> tuple[str, int, int] | None:
     """Extrait l'unique littéral quoté d'une ligne en temps linéaire borné (O(n)).
 
+    Rend ``(valeur, guillemet_ouvrant, guillemet_fermant)``.
     La valeur rendue est **décodée** (``\\"`` → ``"``) comme le font l'AST
     Python et le parseur JS des templates. Hors littéral, ``comment_marker``
     termine l'analyse : une apostrophe dans un commentaire (« clé d'API ») ne
@@ -131,7 +153,7 @@ def _find_single_quoted_literal(line_text: str, comment_marker: str | None = Non
     """
     if len(line_text) > _MAX_LINE_CHARS:
         return None
-    found: str | None = None
+    found: tuple[str, int, int] | None = None
     index = 0
     length = len(line_text)
     while index < length:
@@ -144,11 +166,38 @@ def _find_single_quoted_literal(line_text: str, comment_marker: str | None = Non
             literal, cursor = scanned
             if not literal or found is not None:
                 return None
-            found = literal
+            found = (literal, index, cursor)
             index = cursor + 1
             continue
         index += 1
     return found
+
+
+def _literal_holds_finding(
+    line_text: str, located: tuple[str, int, int], finding: Finding
+) -> bool:
+    """Vrai si le secret du Finding est le littéral, ou se trouve à l'intérieur.
+
+    ``snippet_hash`` porte sur la valeur capturée par la règle, qui peut n'être
+    qu'une partie du littéral (mot de passe d'une URL, jeton après ``Bearer``).
+    Les règles du scanner sont rejouées sur la ligne, et la correspondance de
+    même empreinte doit être située **entre les guillemets** : un secret en
+    commentaire ne fait jamais déplacer un littéral voisin (V-10, #288).
+    """
+    literal, opening, closing = located
+    hasher = SnippetHasher()
+    expected = finding.snippet_hash
+    if hmac.compare_digest(hasher.hash(literal), expected):
+        return True
+    for match in find_line_matches(line_text):
+        position = line_text.find(match.value, match.start)
+        if (
+            opening < position
+            and position + len(match.value) <= closing
+            and hmac.compare_digest(hasher.hash(match.value), expected)
+        ):
+            return True
+    return False
 
 
 def _extract_secret_for_finding(
@@ -156,16 +205,24 @@ def _extract_secret_for_finding(
     finding: Finding,
     variable: str,
 ) -> tuple[str, ReplacementPlan] | None:
-    """Extrait le littéral secret unique sur ``finding.line`` (fail-closed si ambigu)."""
+    """Extrait le littéral secret unique sur ``finding.line`` (fail-closed si ambigu).
+
+    Si le littéral ne porte pas le secret du Finding, le plan rendu est marqué
+    ``manual_remediation`` : l'appelant ne doit rien déplacer.
+    """
     lines = source.splitlines()
     if not 1 <= finding.line <= len(lines):
         return None
     language = detect_language(finding.file)
     marker = _LINE_COMMENT_MARKERS.get(language) if language is not None else None
-    raw_literal = _find_single_quoted_literal(lines[finding.line - 1], marker)
-    if raw_literal is None:
+    line_text = lines[finding.line - 1]
+    located = _locate_single_quoted_literal(line_text, marker)
+    if located is None:
         return None
+    raw_literal = located[0]
     try:
+        if not _literal_holds_finding(line_text, located, finding):
+            return raw_literal, literal_mismatch_plan(finding.file, source, finding.line, variable)
         plan = plan_for_finding(finding, source, raw_literal, variable)
     except TemplateError:
         return None
@@ -247,7 +304,7 @@ def _physical_findings(findings: Iterable[Finding]) -> list[Finding]:
     return list(unique.values())
 
 
-def run_fix(  # noqa: PLR0913, PLR0915
+def run_fix(  # noqa: PLR0912, PLR0913, PLR0915
     root: Path,
     *,
     config_path: Path | None = None,
@@ -306,6 +363,11 @@ def run_fix(  # noqa: PLR0913, PLR0915
             unfixable += 1
             continue
         secret_value, plan = extracted
+        if plan.manual_remediation:
+            location = _bounded_error_message(f"{finding.file}:{finding.line}")
+            typer.echo(f"heimdall fix : {location} — {_LITERAL_MISMATCH_MESSAGE}.", err=True)
+            unfixable += 1
+            continue
         try:
             proposal = Proposal(
                 finding=finding,

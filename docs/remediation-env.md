@@ -183,6 +183,13 @@ Lors de la proposition d'un nom, les affectations `export FOO="…"` et
 avant déduplication. Cela ne change pas les restrictions sur les noms
 acceptés pour la remédiation et l'exécution.
 
+`fix` ne déplace un littéral que s'il porte le secret du finding (#288) : son
+empreinte est celle du littéral, ou les règles du scanner retrouvent le secret
+**entre ses guillemets** (mot de passe d'une URL, jeton après `Bearer`). Sinon,
+par exemple quand le secret est en commentaire à côté d'une URL, rien n'est
+écrit : le finding reste à corriger à la main et `fix` l'annonce sur la sortie
+d'erreur (`fichier:ligne`, sans valeur), y compris avec `--ci` ou `--json`.
+
 Après une remédiation appliquée par `fix`, l'identité de la racine
 (`st_dev`, `st_ino`, `st_ctime_ns`) est contrôlée avant et après le rescan.
 Une disparition, redirection ou substitution du dossier refuse le bilan
