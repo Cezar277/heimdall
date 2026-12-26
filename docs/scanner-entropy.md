@@ -44,6 +44,17 @@ même sans candidat entropie. Chaque fenêtre de deux lignes contiguës est
 également analysée une fois, puis son résultat est réutilisé pour dédupliquer
 l'entropie des deux fragments concernés. La fenêtre est calculée avant la
 ligne courante afin d'éviter de signaler le premier fragment comme jeton court.
+La déduplication compare des **positions**, jamais des textes (#289) : un
+candidat entropie n'est écarté que s'il est inclus dans la valeur d'une
+signature au même endroit, ou s'il la contient. Un marqueur allowlisté ailleurs
+(`pwd = "dummy"` avant, après, en commentaire ou sur la ligne voisine) ne masque
+donc plus un secret. Les positions d'une fenêtre sont ramenées à celles de
+chaque ligne. Une même valeur écrite à deux endroits, dont un seul reconnu par
+une signature, donne deux Findings de types différents et de même empreinte.
+Allowlister la valeur du secret la fait toujours taire partout.
+Seule exception : les fenêtres qu'un jeton hors borne produit en mode tolérant
+([politique](scanner-tolerance.md)) recopient le même secret. Entre elles, et
+avec les seules signatures qu'elles contiennent, le texte est comparé.
 Les valeurs brutes de ce cache temporaire
 restent internes au scan de la cible et ne sont ni rendues ni journalisées.
 Une échéance déjà expirée est refusée avant tout parcours ; elle est

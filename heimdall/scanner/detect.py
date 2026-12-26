@@ -68,6 +68,7 @@ from heimdall.scanner.signatures import (
     SignatureMatch,
     crosses_into_own_assignment,
     find_signature_matches,
+    shift_spans,
 )
 
 
@@ -956,8 +957,8 @@ class Scanner:
                 self._append(findings, seen, match, line_number, relative, deadline=deadline)
             # Les deux fragments d'un jeton reconnu dans la fenêtre ne doivent
             # pas devenir des candidats entropie indépendants.
-            preceding = current_window
-            for match in preceding:
+            preceding = shift_spans(current_window, -len(line))
+            for match in current_window:
                 self._append(
                     findings,
                     seen,

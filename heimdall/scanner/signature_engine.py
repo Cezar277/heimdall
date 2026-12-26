@@ -39,6 +39,7 @@ from heimdall.scanner.signatures import (
     SignatureMatch,
     crosses_into_own_assignment,
     find_signature_matches,
+    shift_spans,
 )
 
 #: Plafond du nombre de Findings rendus en une passe (#29). Les bornes
@@ -170,8 +171,8 @@ class SignatureEngine:
                 line, self._entropy_config, preceding + current_window, deadline=self._deadline
             ):
                 self._append(findings, seen, match, line_number, cible.path)
-            preceding = current_window
-            for match in preceding:
+            preceding = shift_spans(current_window, -len(line))
+            for match in current_window:
                 self._append(findings, seen, match, line_number, cible.path)
         return findings
 

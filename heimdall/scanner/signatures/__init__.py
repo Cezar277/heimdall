@@ -14,7 +14,7 @@ des ``Finding`` avec une empreinte HMAC (voir ``signature_engine``).
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
 from heimdall.scanner.signatures.aws_cloud import RULES as AWS_CLOUD_RULES
@@ -73,6 +73,8 @@ class SignatureMatch:
     start: int = 0
     source: Literal["regex", "entropy"] = "regex"
     context_end: int = 0  # fin de la clé ; elle ne doit pas traverser une jointure
+    #: Bornes ``[début, fin)`` de la valeur, pour **chaque** occurrence dédupliquée.
+    spans: tuple[tuple[int, int], ...] = ()
 
     def __repr__(self) -> str:
         """Résumé sans la valeur candidate (jamais de secret dans un ``repr``)."""
@@ -90,6 +92,20 @@ class SignatureMatch:
     def type(self) -> str:
         """Type Finding du candidat (alias de ``secret_type``)."""
         return self.secret_type
+
+
+def shift_spans(
+    matches: tuple[SignatureMatch, ...], offset: int
+) -> tuple[SignatureMatch, ...]:
+    """Ramène les bornes d'une fenêtre jointe aux coordonnées d'une autre ligne.
+
+    Une fenêtre « ligne N + ligne N+1 » compte ses positions depuis la ligne N.
+    Pour les comparer à la ligne N+1, il faut retrancher la longueur de N (#289).
+    """
+    return tuple(
+        replace(match, spans=tuple((start + offset, end + offset) for start, end in match.spans))
+        for match in matches
+    )
 
 
 def rules_for_family(family: str) -> tuple[Rule, ...]:
@@ -168,8 +184,10 @@ def find_signature_matches(line: str) -> tuple[SignatureMatch, ...]:
     # neutralisation ne teste pas le seul préfixe `xoxe.`, elle exige que la
     # charge complète (longueur et frontière avale) ait été reconnue.
     bornes_rotatives = {(match.start("value"), match.end("value")) for match in rotatifs}
-    matches: list[SignatureMatch] = []
-    seen: set[tuple[str, str]] = set()
+    matches: list[tuple[Rule, RuleMatch]] = []
+    # Une occurrence dédupliquée garde ses bornes : l'entropie doit savoir que
+    # cette position-là est déjà couverte par une signature (#289).
+    seen: dict[tuple[str, str], list[tuple[int, int]]] = {}
     for rule in RULES:
         rule_matches = rotatifs if rule.id == ROTATING_RULE_ID else rule.matches(line)
         for match in rule_matches:
@@ -178,21 +196,24 @@ def find_signature_matches(line: str) -> tuple[SignatureMatch, ...]:
                 fin = match.end("value")
                 if (debut - ROTATING_PREFIX_LEN, fin) in bornes_rotatives:
                     continue
-            value = match.group("value")
-            key = (rule.secret_type, value)
+            key = (rule.secret_type, match.group("value"))
+            span = (match.start("value"), match.end("value"))
             if key in seen:
+                seen[key].append(span)
                 continue
-            seen.add(key)
-            matches.append(
-                SignatureMatch(
-                    secret_type=rule.secret_type,
-                    signature=rule.id,
-                    value=value,
-                    start=match.start(),
-                    context_end=match.end("key") if "key" in rule.pattern.groupindex else 0,
-                )
-            )
-    return tuple(matches)
+            seen[key] = [span]
+            matches.append((rule, match))
+    return tuple(
+        SignatureMatch(
+            secret_type=rule.secret_type,
+            signature=rule.id,
+            value=match.group("value"),
+            start=match.start(),
+            context_end=match.end("key") if "key" in rule.pattern.groupindex else 0,
+            spans=tuple(seen[rule.secret_type, match.group("value")]),
+        )
+        for rule, match in matches
+    )
 
 
 # ``find_signature_matches`` reste importable explicitement depuis ce module,
