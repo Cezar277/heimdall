@@ -127,6 +127,7 @@ class ManualReason(str, Enum):
     AMBIGUOUS_CONCATENATION = "ambiguous_concatenation"
     AMBIGUOUS_CONTEXT = "ambiguous_context"
     SHADOWED_MODULE = "shadowed_module"
+    LITERAL_MISMATCH = "literal_mismatch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +306,18 @@ def _manual(  # noqa: PLR0913 - champs explicites du plan, tous nommés
         reason=reason,
         import_added=False,
         line_after=line,
+    )
+
+
+def literal_mismatch_plan(file: str, source: str, line: int, variable: str) -> ReplacementPlan:
+    """Refus : le littéral de la ligne ne porte pas le secret du Finding (#288)."""
+    return _manual(
+        file=file,
+        source=source,
+        line=line,
+        variable=variable,
+        language=detect_language(file),
+        reason=ManualReason.LITERAL_MISMATCH,
     )
 
 

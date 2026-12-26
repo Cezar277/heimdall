@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import sqlite3
 import subprocess  # nosec B404
 from contextlib import closing
@@ -39,6 +38,7 @@ from heimdall.remediation.apply import ApplyError, apply_replacement
 from heimdall.remediation.env import EnvRemediationError
 from heimdall.remediation.templates import build_replacement
 from heimdall.scanner.finding import Finding
+from heimdall.scanner.hashing import SnippetHasher
 from heimdall.vault import store as vault_store
 from heimdall.vault.app import VaultSettings, create_app
 from heimdall.vault.atomic import format_env_value
@@ -90,19 +90,20 @@ def test_literal_finder_stays_fail_closed(line: str, marker: str | None) -> None
     assert _find_single_quoted_literal(line, marker) is None
 
 
-def _finding(file: str) -> Finding:
+def _finding(file: str, secret: str) -> Finding:
     return Finding(
         file=file,
         line=1,
         type="generic_api_key",
         entropy=4.5,
-        snippet_hash=hashlib.sha256(b"x").hexdigest(),
+        snippet_hash=SnippetHasher().hash(secret),
     )
 
 
 def test_extract_secret_python_comment_with_apostrophe_is_fixable() -> None:
     source = 'API_KEY = "sk_live_1234567890abcdef"  # clé d\'API de prod\n'
-    extracted = _extract_secret_for_finding(source, _finding("app.py"), "API_KEY")
+    finding = _finding("app.py", "sk_live_1234567890abcdef")
+    extracted = _extract_secret_for_finding(source, finding, "API_KEY")
     assert extracted is not None
     literal, plan = extracted
     assert literal == "sk_live_1234567890abcdef"
@@ -111,7 +112,7 @@ def test_extract_secret_python_comment_with_apostrophe_is_fixable() -> None:
 
 def test_extract_secret_decodes_escape_to_match_ast_value() -> None:
     source = 'API_KEY = "sk_live_12\\"34567890abcdef"\n'
-    extracted = _extract_secret_for_finding(source, _finding("app.py"), "API_KEY")
+    extracted = _extract_secret_for_finding(source, _finding("app.py", "sk_live_12\\"), "API_KEY")
     assert extracted is not None
     literal, _ = extracted
     # Valeur décodée (celle que le code verrait), jamais la forme source.
@@ -120,7 +121,8 @@ def test_extract_secret_decodes_escape_to_match_ast_value() -> None:
 
 def test_extract_secret_javascript_line_comment_with_apostrophe() -> None:
     source = 'const apiKey = "sk_live_1234567890abcdef"; // clé d\'API\n'
-    extracted = _extract_secret_for_finding(source, _finding("app.js"), "API_KEY")
+    finding = _finding("app.js", "sk_live_1234567890abcdef")
+    extracted = _extract_secret_for_finding(source, finding, "API_KEY")
     assert extracted is not None
     assert extracted[0] == "sk_live_1234567890abcdef"
 
@@ -578,3 +580,93 @@ def test_fix_generated_env_example_is_clean_after_two_variables(tmp_path: Path) 
         report, remaining = run_fix(tmp_path, interactive=True)
     assert report.applied == 2
     assert remaining == 0
+
+
+# -- V-10 (#288) : le littéral déplacé est celui du finding -------------------
+
+# Valeurs factices assemblées à l'exécution : aucun motif complet dans le dépôt.
+_PAT = "ghp_" + "Fake0123456789" * 2 + "Fake0123"
+_URL_PASSWORD = "Fake" + "-Pw!" + "0nly42"
+_BEARER = "Fake" + "BearerToken" + "0123456789"
+_AWS_SECRET = "Fake0123456789/+Fake" * 2
+_PLAIN = "Fake" + "-Passw0rd!" + "Only"
+
+
+def _fix_one(tmp_path: Path, name: str, content: str) -> tuple[int, int, str, str]:
+    """Lance ``fix`` en validant tout ; ``(appliqués, restants, source, .env)``."""
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)  # noqa: S603, S607  # nosec B603, B607
+    source = tmp_path / name
+    source.write_text(content, encoding="utf-8")
+    with patch("heimdall.cli.fix.review_proposals", side_effect=_validate_all):
+        report, remaining = run_fix(tmp_path, interactive=True)
+    env = tmp_path / ".env"
+    return (
+        report.applied,
+        remaining,
+        source.read_text(encoding="utf-8"),
+        env.read_text(encoding="utf-8") if env.exists() else "",
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("app.py", f'url = "https://api.internal/v1" # token {_PAT}\n'),
+        ("app.js", f'const url = "https://api.internal/v1"; // token {_PAT}\n'),
+        # Le mot de passe en commentaire apparaît aussi dans le littéral.
+        ("app.py", 'url = "https://api.internal/admin-panel" # password: admin-panel\n'),
+        ("app.py", f'url = "https://api.internal/v1" # Authorization: Bearer {_BEARER}\n'),
+    ],
+)
+def test_fix_never_moves_a_literal_that_is_not_the_secret(
+    tmp_path: Path, name: str, content: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    applied, remaining, source, env = _fix_one(tmp_path, name, content)
+    assert (applied, env, source) == (0, "", content)
+    assert remaining >= 1
+    error = capsys.readouterr().err
+    assert "ne correspond pas au secret détecté" in error
+    assert f"{name}:1" in error
+    assert _PAT not in error and _BEARER not in error
+
+
+@pytest.mark.parametrize(
+    ("content", "secret"),
+    [
+        (f'aws_secret_access_key = "{_AWS_SECRET}"\n', _AWS_SECRET),
+        (f'DSN = "postgres://admin:{_URL_PASSWORD}@db.internal/app"\n', _URL_PASSWORD),
+        (f'Authorization = "Bearer {_BEARER}"\n', _BEARER),
+        (f'GITHUB_TOKEN = "{_PAT}"  # jeton de test\n', _PAT),
+    ],
+)
+def test_fix_still_moves_composite_and_direct_literals(
+    tmp_path: Path, content: str, secret: str
+) -> None:
+    applied, remaining, source, env = _fix_one(tmp_path, "app.py", content)
+    assert (applied, remaining) == (1, 0)
+    assert secret not in source
+    assert secret in env
+
+
+def test_fix_moves_the_matching_literal_and_keeps_the_commented_secret(tmp_path: Path) -> None:
+    content = f'DB_PASSWORD = "{_PLAIN}" # ancien jeton {_PAT}\n'
+    applied, remaining, source, env = _fix_one(tmp_path, "app.py", content)
+    assert (applied, remaining) == (1, 1)
+    assert _PLAIN in env and _PAT not in env
+    assert _PAT in source
+
+
+def test_extract_secret_marks_a_mismatch_as_manual() -> None:
+    source = 'url = "https://api.internal/v1"  # ' + _PAT + "\n"
+    finding = Finding(
+        file="app.py",
+        line=1,
+        type="pat",
+        entropy=4.5,
+        snippet_hash=SnippetHasher().hash(_PAT),
+    )
+    extracted = _extract_secret_for_finding(source, finding, "URL")
+    assert extracted is not None
+    _, plan = extracted
+    assert plan.manual_remediation
+    assert plan.after == source
