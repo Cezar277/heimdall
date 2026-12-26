@@ -171,7 +171,8 @@ reste sur le nom exact, jamais sur une sous-chaîne.
    s'il existe, puis `finditer()`.
 2. Les correspondances sont dédupliquées par `(type, valeur)` : une même
    valeur répétée sur la même ligne ne produit qu'un candidat, mais deux
-   valeurs distinctes du même type restent deux candidats.
+   valeurs distinctes du même type restent deux candidats. Le candidat garde
+   les positions de toutes ses occurrences (`spans`), pour l'entropie.
 3. `SignatureEngine.analyser(cible)` analyse chaque ligne de la cible, puis
    joint la ligne suivante **si elle est contiguë et si la somme fait au plus
    4 Kio (4096 octets UTF-8)** (voir ci-dessous).

@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 import re
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import accumulate
 
 from heimdall.scanner.entropy import shannon_entropy
 from heimdall.scanner.errors import ScanError
@@ -16,6 +18,8 @@ from heimdall.scanner.signatures import SignatureMatch, find_signature_matches
 MIN_TOKEN_LENGTH = 16
 SHORT_TOKEN_MIN = 20
 SHORT_TOKEN_MAX = 22
+#: Début de fenêtre comparé à la précédente (le recouvrement est bien plus long).
+_WINDOW_PROBE = 64
 _SCAN_ERROR = "scan impossible : entrée non analysable"
 
 # Un caractère sentinelle au-delà du plafond : refus avant calcul d'entropie.
@@ -83,10 +87,81 @@ def _tokens(line: str, deadline: float | None) -> Iterator[re.Match[str]]:
         yield token
 
 
+class _SignatureSpans:
+    """Positions des valeurs de signatures sur la ligne analysée (V-18, #289).
+
+    Un candidat entropie n'est un doublon que s'il désigne **le même endroit**
+    qu'une signature, jamais parce que les textes se ressemblent : un marqueur
+    allowlisté ailleurs sur la ligne masquait sinon un vrai secret.
+
+    L'inclusion est exigée, pas un simple chevauchement : deux fragments qui se
+    croisent restent deux candidats. Bornes triées et extrêmes cumulés : chaque
+    question coûte O(log n), même sur une ligne très dense.
+    """
+
+    __slots__ = ("_max_ends", "_min_ends", "_spans", "_starts")
+
+    def __init__(self, signatures: tuple[SignatureMatch, ...]) -> None:
+        spans = sorted(span for match in signatures for span in match.spans)
+        self._spans = spans
+        self._starts = [start for start, _end in spans]
+        ends = [end for _start, end in spans]
+        self._max_ends = list(accumulate(ends, max))
+        self._min_ends = list(accumulate(reversed(ends), min))[::-1]
+
+    def cover(self, start: int, end: int) -> bool:
+        """Vrai si une valeur de signature contient tout ``[start, end)``."""
+        index = bisect_right(self._starts, start)
+        return index > 0 and self._max_ends[index - 1] >= end
+
+    def lie_within(self, start: int, end: int) -> bool:
+        """Vrai si ``[start, end)`` contient toute une valeur de signature."""
+        index = bisect_left(self._starts, start)
+        return index < len(self._starts) and self._min_ends[index] <= end
+
+    def values_within(self, line: str, start: int, end: int) -> frozenset[str]:
+        """Valeurs de signatures situées dans ``[start, end)``."""
+        first, last = bisect_left(self._starts, start), bisect_left(self._starts, end)
+        return frozenset(line[s:e] for s, e in self._spans[first:last] if e <= end)
+
+
+def _window_copies(
+    tokens: list[re.Match[str]], spans: _SignatureSpans
+) -> dict[int, frozenset[str]]:
+    """Signatures à comparer par texte, par position de fenêtre **recopiée**.
+
+    Le mode tolérant remplace un jeton hors borne par des fenêtres qui se
+    chevauchent (``policy.prepare_text``) : un même secret y figure plusieurs
+    fois, parfois tronqué, à des positions qui n'existent pas dans le fichier.
+    Dans une telle suite, et là seulement, le texte est comparé, avec les seules
+    signatures trouvées dans cette suite. Celle-ci commence par une fenêtre
+    pleine ; chaque fenêtre suit la précédente d'une espace et la recouvre.
+    """
+    copies: dict[int, frozenset[str]] = {}
+    index = 0
+    while index < len(tokens):
+        first = index
+        index += 1
+        if tokens[first].end() - tokens[first].start() != MAX_TOKEN_LENGTH:
+            continue
+        while (
+            index < len(tokens)
+            and tokens[index].start() == tokens[index - 1].end() + 1
+            and tokens[index].group()[:_WINDOW_PROBE] in tokens[index - 1].group()
+        ):
+            index += 1
+        if index - first > 1:
+            line, start, end = tokens[first].string, tokens[first].start(), tokens[index - 1].end()
+            values = spans.values_within(line, start, end)
+            copies.update((token.start(), values) for token in tokens[first:index])
+    return copies
+
+
 def _hex_matches(
     token: re.Match[str],
     config: EntropyConfig,
-    signatures: tuple[SignatureMatch, ...],
+    spans: _SignatureSpans,
+    copies: frozenset[str],
     deadline: float | None,
 ) -> Iterator[SignatureMatch]:
     """Cherche les suites hex maximales même dans un jeton d'alphabet mixte.
@@ -98,14 +173,17 @@ def _hex_matches(
         if deadline is not None and time.monotonic() > deadline:
             raise ScanError(_SCAN_ERROR)
         value = fragment.group()
-        if len(value) < config.min_length or any(value in match.value for match in signatures):
+        start = token.start() + fragment.start()
+        if len(value) < config.min_length or spans.cover(start, start + len(value)):
+            continue
+        if any(value in known for known in copies):
             continue
         if shannon_entropy(value.encode("ascii")) >= config.hex_threshold:
             yield SignatureMatch(
                 "high_entropy_hex",
                 "entropy",
                 value,
-                token.start() + fragment.start(),
+                start,
                 source="entropy",
             )
 
@@ -143,17 +221,22 @@ def _entropy_matches(
     signatures: tuple[SignatureMatch, ...],
     deadline: float | None,
 ) -> Iterator[SignatureMatch]:
+    spans = _SignatureSpans(signatures)
+    window_copies = _window_copies(tokens, spans)
     for token in tokens:
         if deadline is not None and time.monotonic() > deadline:
             raise ScanError(_SCAN_ERROR)
         value = token.group()
         found_hex = False
-        for match in _hex_matches(token, config, signatures, deadline):
+        copies = window_copies.get(token.start(), frozenset())
+        for match in _hex_matches(token, config, spans, copies, deadline):
             found_hex = True
             yield match
         if found_hex:
             continue
-        if any(value in match.value or match.value in value for match in signatures):
+        if spans.cover(*token.span()) or spans.lie_within(*token.span()):
+            continue
+        if any(value in known or known in value for known in copies):
             continue
         hexadecimal = _HEX.fullmatch(value) is not None or _UUID.fullmatch(value) is not None
         threshold = config.hex_threshold if hexadecimal else config.base64_threshold
@@ -194,6 +277,8 @@ def find_line_matches(
 ) -> Iterator[SignatureMatch]:
     """Entropie puis signatures, calculées une seule fois pour cette ligne.
 
+    ``preceding_matches`` porte les signatures des fenêtres jointes ; leurs
+    ``spans`` doivent être exprimés dans les coordonnées de ``line``.
     Surface interne sensible : les moteurs hachent les valeurs immédiatement.
     Le préflight borné précède toujours les signatures, même sans candidat
     entropie ; la deadline est revérifiée après les signatures.

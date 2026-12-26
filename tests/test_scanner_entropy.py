@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 import heimdall.scanner.entropy_detection as module
 import heimdall.scanner.signatures as registry
 from heimdall.scanner import DiffTarget, EntropyConfig, FileTarget, Finding, Scanner
+from heimdall.scanner.allowlist import Allowlist, AllowlistRule
 from heimdall.scanner.detect import Scanner as TreeScanner
 from heimdall.scanner.entropy import shannon_entropy
 from heimdall.scanner.entropy_detection import (
@@ -20,6 +22,7 @@ from heimdall.scanner.entropy_detection import (
 )
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.hashing import SnippetHasher
+from heimdall.scanner.policy import prepare_text
 from heimdall.scanner.signature_engine import SignatureEngine
 from heimdall.scanner.signatures import SignatureMatch
 from heimdall.scanner.signatures.model import ALLOWED_SECRET_TYPES
@@ -496,3 +499,106 @@ def test_dense_line_checks_deadline_after_its_single_signature_scan(monkeypatch)
     with pytest.raises(ScanError, match="^scan impossible : entrée non analysable$"):
         tuple(find_line_matches("a " * 500_000, deadline=1.0))
     assert signature_calls == 1
+
+
+# -- V-18 (#289) : déduplication entropie/signature par position ---------------
+
+#: Valeurs synthétiques du ticket : elles contiennent le marqueur ``dummy``.
+_CONN = "Zx8Q" + "dummy" + "Lp9Rt4Vb7Kq3Wz9Tg"
+_HEX = synthetic_value("hex")[:40]
+
+
+def _scan_both(tmp_path: Path, text: str, *exact: str) -> list[tuple[int, str, str]]:
+    """``(ligne, type, empreinte)`` rendus à l'identique par les deux moteurs."""
+    hasher = SnippetHasher(key=b"T" * 32)
+    rule = AllowlistRule(name="marqueurs", description="test", exact_keywords=exact or ("-",))
+    allowlist = Allowlist(rules=(rule,) if exact else ())
+    (tmp_path / "config.py").write_text(text, encoding="utf-8")
+    tree = TreeScanner(tmp_path, hasher=hasher, allowlist=allowlist).scan()
+    engine = Scanner(SignatureEngine(hasher, allowlist=allowlist)).scan(
+        FileTarget("config.py", text)
+    )
+    assert tree == engine
+    return sorted((f.line, f.type, f.snippet_hash) for f in tree)
+
+
+def _hash(value: str) -> str:
+    return SnippetHasher(key=b"T" * 32).hash(value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'pwd = "dummy"; conn = "{_CONN}"',
+        f'conn = "{_CONN}"; pwd = "dummy"',
+        f'conn = "{_CONN}" # pwd = "dummy"',
+        # Marqueur sur la ligne voisine : la fenêtre de deux lignes compte aussi.
+        f'pwd = "dummy"\nconn = "{_CONN}"',
+        f'conn = "{_CONN}"\npwd = "dummy"',
+    ],
+)
+def test_allowlisted_marker_elsewhere_never_hides_a_secret(tmp_path: Path, text: str) -> None:
+    line = text.split("\n").index(next(part for part in text.split("\n") if _CONN in part)) + 1
+    assert _scan_both(tmp_path, text, "dummy") == [(line, "high_entropy_base64", _hash(_CONN))]
+
+
+@pytest.mark.parametrize("separator", ["; ", " # ", "\n"])
+def test_allowlisted_value_elsewhere_never_hides_a_hex_secret(
+    tmp_path: Path, separator: str
+) -> None:
+    """Côté hex : la valeur de signature **contient** le secret posé ailleurs."""
+    marker = f"zz!{_HEX}!zz"
+    text = f'pwd = "{marker}"{separator}digest = "{_HEX}"'
+    expected = [(text.count("\n") + 1, "high_entropy_hex", _hash(_HEX))]
+    assert _scan_both(tmp_path, text, marker) == expected
+
+
+@pytest.mark.parametrize("value", [_CONN, _HEX, f"zz!{_CONN}!zz", f"zz!{_HEX}!zz"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        'pwd = "{0}"',
+        "PWD={0}",
+        # Même valeur reconnue deux fois par la même règle : un seul finding.
+        'pwd = "{0}"; api_key = "{0}"',
+        'pwd = "{0}"; api_key = "{0}"; token = "{0}"',
+    ],
+)
+def test_same_occurrence_is_reported_once(tmp_path: Path, value: str, template: str) -> None:
+    text = template.format(value)
+    assert _scan_both(tmp_path, text) == [(1, "credential", _hash(value))]
+    # Allowlister le vrai secret continue de le faire taire entièrement.
+    assert _scan_both(tmp_path, text, value) == []
+
+
+def test_secret_split_over_two_lines_is_reported_once(tmp_path: Path) -> None:
+    """Les positions d'une fenêtre sont ramenées à celles de chaque ligne."""
+    for text in (f"api_key:\n  {_CONN}", f"padding = 1; api_key = \n{_CONN}"):
+        assert _scan_both(tmp_path, text) == [(1, "credential", _hash(_CONN))]
+        assert _scan_both(tmp_path, text, _CONN) == []
+
+
+def test_position_check_stays_fast_on_a_dense_line() -> None:
+    """Une ligne dense ne rend pas la comparaison des positions quadratique."""
+    line = f'pwd = "dummy"; c = "{_CONN}"; ' * 6000
+    matches = tuple(find_line_matches(line, deadline=time.monotonic() + 20))
+    assert sum(match.source == "entropy" for match in matches) == 6000
+
+
+@pytest.mark.parametrize("secret", ["ghp_" + _CONN + "Fake012345", "ghp_" + _HEX[:36]])
+def test_windows_of_one_long_token_report_the_secret_once(secret: str) -> None:
+    """Mode tolérant : les fenêtres recopient le secret, un seul finding."""
+    long_token = "A" * 4095 + secret
+    text = prepare_text(long_token, "x.py", strict=False, skipped=[])
+    assert [(m.secret_type, m.value) for m in find_line_matches(text)] == [("pat", secret)]
+    # Une signature hors de ces fenêtres n'y masque rien, et réciproquement.
+    for line in (f'pwd = "dummy" {text} "{_CONN}"', f'{text} "{_CONN}" # pwd = "dummy"'):
+        found = [m.value for m in find_line_matches(line) if m.source == "entropy"]
+        assert found == [_CONN]
+        assert secret in [m.value for m in find_line_matches(line)]
+
+
+def test_adjacent_token_is_not_mistaken_for_a_window(tmp_path: Path) -> None:
+    """Un jeton plein suivi d'un secret n'ouvre pas la comparaison par texte."""
+    text = "A" * 4096 + f' {_CONN} pwd = "dummy"'
+    assert _scan_both(tmp_path, text, "dummy") == [(1, "high_entropy_base64", _hash(_CONN))]
