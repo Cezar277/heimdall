@@ -38,6 +38,9 @@ _FIXTURE_ROOT = "tests/"
 _CREDENTIAL_NOISE = ("tests/", "docs/", "heimdall/")
 _SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _MAX_SHOWN = 40
+#: La configuration du dépôt peut faire lancer une commande à git : `core.fsmonitor`
+#: à chaque lecture de l'index, un hook `post-checkout` à chaque `worktree add`.
+_GIT_OVERRIDES = ("-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}")
 _FINDINGS = 1
 
 
@@ -52,7 +55,7 @@ def _run(argv: list[str], cwd: Path, env: dict[str, str]) -> subprocess.Complete
 
 
 def _git(root: Path, *args: str) -> str:
-    done = _run(["git", *args], root, dict(os.environ))
+    done = _run(["git", *_GIT_OVERRIDES, *args], root, dict(os.environ))
     if done.returncode != 0:
         raise SelfScanError(f"git {args[0]} a échoué")
     return done.stdout
@@ -90,13 +93,15 @@ def new_findings(root: Path, base: str) -> list[dict[str, Any]]:
         config = temporary / "heimdall.toml"
         config.write_text(_git(root, "show", f"{base_sha}:heimdall.toml"), encoding="utf-8")
         config.chmod(0o600)
+        changed = _findings(root, env, "--diff", base_sha, "--config", str(config))
+        if not changed:
+            return []  # rien à comparer : inutile d'analyser toute la base
         tree = temporary / "base"
         _git(root, "worktree", "add", "--quiet", "--detach", str(tree), base_sha)
         try:
             known = _findings(tree, env, "--no-allowlist")
         finally:
             _git(root, "worktree", "remove", "--force", str(tree))
-        changed = _findings(root, env, "--diff", base_sha, "--config", str(config))
     hashes = {item["snippet_hash"] for item in known}
     return [item for item in changed if item["snippet_hash"] not in hashes]
 

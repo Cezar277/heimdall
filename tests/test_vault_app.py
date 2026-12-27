@@ -3115,9 +3115,12 @@ class VaultSizedRejectionKeepAliveTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        # Serveur sans TLS : refusé par la fabrique hors d'un environnement de test.
+        with patch.dict(os.environ, {"HEIMDALL_ENV": "test"}, clear=False):
+            app = get_app()
         cls.server = uvicorn.Server(
             uvicorn.Config(
-                app=get_app(),
+                app=app,
                 host="127.0.0.1",
                 port=0,
                 log_level="error",
