@@ -332,6 +332,28 @@ class StagedChange:
     blob: str
 
 
+# Signature d'un tag (`git tag -s`) : base64 public, jamais un secret.
+_TAG_SIGNATURE: Final[re.Pattern[str]] = re.compile(
+    r"-----BEGIN (?P<kind>PGP SIGNATURE|SSH SIGNATURE|SIGNED MESSAGE)-----\n"
+    r"[A-Za-z0-9+/=:., \n-]{0,20000}?-----END (?P=kind)-----\s*\Z"
+)
+
+
+def _parse_commits(raw: bytes, max_commits: int) -> list[tuple[str, tuple[str, ...]]]:
+    """Sortie de ``rev-list --parents`` ; refus au-delà de ``max_commits``."""
+    entries = raw.splitlines()
+    if len(entries) > max_commits:
+        raise ToolFailure("INTERNAL")
+    commits: list[tuple[str, tuple[str, ...]]] = []
+    for entry in entries:
+        try:
+            commit, *parents = entry.decode("ascii").split()
+        except (UnicodeDecodeError, ValueError):
+            raise ToolFailure("INTERNAL") from None
+        commits.append((_checked_object(commit), tuple(map(_checked_object, parents))))
+    return commits
+
+
 class GitAccess:
     """Accès git en lecture seule, confiné à une racine de dépôt.
 
@@ -844,17 +866,7 @@ class GitAccess:
             MAX_STAGED_RAW_BYTES,
             timeout=timeout,
         )
-        entries = raw.splitlines()
-        if len(entries) > max_commits:
-            raise ToolFailure("INTERNAL")
-        commits = []
-        for entry in entries:
-            try:
-                commit, *parents = entry.decode("ascii").split()
-            except (UnicodeDecodeError, ValueError):
-                raise ToolFailure("INTERNAL") from None
-            commits.append((_checked_object(commit), tuple(map(_checked_object, parents))))
-        return commits
+        return _parse_commits(raw, max_commits)
 
     def require_full_history(self, *, timeout: float = GIT_TIMEOUT_SECONDS) -> None:
         raw = self._read_capped(("rev-parse", "--is-shallow-repository"), 16, timeout=timeout)
@@ -886,6 +898,76 @@ class GitAccess:
             timeout=timeout,
         )
         return parse_staged_raw(raw)
+
+    def commit_message(
+        self,
+        commit: str,
+        *,
+        max_bytes: int,
+        timeout: float = GIT_TIMEOUT_SECONDS,
+    ) -> str:
+        """Message d'un commit, sans ses en-têtes (auteur, signature GPG)."""
+        raw = self._read_capped(
+            ("--no-replace-objects", "cat-file", "commit", _checked_object(commit)),
+            max_bytes,
+            timeout=timeout,
+        )
+        return raw.partition(b"\n\n")[2].decode("utf-8", errors="replace")
+
+    def tag_message(
+        self,
+        tag: str,
+        *,
+        max_bytes: int,
+        timeout: float = GIT_TIMEOUT_SECONDS,
+    ) -> tuple[str, str]:
+        """Message d'un tag annoté sans sa signature, et objet qu'il désigne."""
+        raw = self._read_capped(
+            ("--no-replace-objects", "cat-file", "tag", _checked_object(tag)),
+            max_bytes,
+            timeout=timeout,
+        )
+        headers, _separator, message = raw.partition(b"\n\n")
+        target = headers.partition(b"\n")[0].removeprefix(b"object ")
+        text = message.decode("utf-8", errors="replace")
+        return _TAG_SIGNATURE.sub("", text), _checked_object(target.decode("ascii", "replace"))
+
+    def object_type(self, value: str, *, timeout: float = GIT_TIMEOUT_SECONDS) -> str | None:
+        """Type d'un objet Git, ou ``None`` s'il est absent du dépôt local."""
+        completed = self.execute(
+            ("--no-replace-objects", "cat-file", "-t", _checked_object(value)), timeout=timeout
+        )
+        if completed.returncode != 0:
+            return None
+        return completed.stdout.strip().decode("ascii", "replace")
+
+    def outgoing_commits(
+        self,
+        tips: Sequence[str],
+        known: Sequence[str],
+        *,
+        max_commits: int,
+        timeout: float = GIT_TIMEOUT_SECONDS,
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """Commits de ``tips`` absents des distants connus et de ``known``."""
+        raw = self._read_capped(
+            (
+                "--no-replace-objects",
+                "rev-list",
+                "--topo-order",
+                "--reverse",
+                "--parents",
+                f"--max-count={max_commits + 1}",
+                *(_checked_object(tip) for tip in tips),
+                "--not",
+                "--remotes",
+                *(_checked_object(item) for item in known),
+                "--",
+            ),
+            MAX_STAGED_RAW_BYTES,
+            timeout=timeout,
+        )
+        return _parse_commits(raw, max_commits)
 
     def _read_capped(
         self,

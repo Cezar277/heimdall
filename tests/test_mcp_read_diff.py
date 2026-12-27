@@ -88,7 +88,17 @@ class GitRepoTestCase(unittest.TestCase):
 
 class ReadDiffToolTests(GitRepoTestCase):
     def test_forbidden_tracked_files_are_listed_without_content(self) -> None:
-        paths = (".env", "id_rsa", "nested/example.pem", ".git-credentials", "infra/prod.tfstate")
+        paths = (
+            ".env",
+            "prod.env",
+            "env.production",
+            "secrets.yaml",
+            "terraform.tfvars",
+            "id_rsa",
+            "nested/example.pem",
+            ".git-credentials",
+            "infra/prod.tfstate",
+        )
         baseline = "première version de la fixture\n"
         for path in paths:
             self.write(path, baseline)
@@ -236,8 +246,8 @@ class ReadDiffToolTests(GitRepoTestCase):
         le nom évocateur. Test de bout en bout (dépôt git réel + vrai client
         MCP), donc la réponse sérialisée est bien celle qui est vérifiée.
         """
-        self.write("court.env", "SECRET=abc12\nPASSWORD=1234\nTOKEN=x1\nMODE=read\n")
-        self.stage("court.env")
+        self.write("court.conf", "SECRET=abc12\nPASSWORD=1234\nTOKEN=x1\nMODE=read\n")
+        self.stage("court.conf")
         payload = self.call_read_diff()
         content = json.dumps(payload)
         for secret in ("abc12", "1234", "x1"):
@@ -254,8 +264,8 @@ class ReadDiffToolTests(GitRepoTestCase):
         Dépôt git réel + vrai client MCP : c'est la réponse sérialisée qui est
         vérifiée. La forme non quotée l'était déjà, la quotée partait en clair.
         """
-        self.write("court.env", 'TOKEN="x1"\nSECRET="ab1"\nMODE="read"\n')
-        self.stage("court.env")
+        self.write("court.conf", 'TOKEN="x1"\nSECRET="ab1"\nMODE="read"\n')
+        self.stage("court.conf")
         payload = self.call_read_diff()
         content = json.dumps(payload)
         for secret in ("x1", "ab1"):
@@ -306,10 +316,10 @@ class ReadDiffToolTests(GitRepoTestCase):
         `test_generic_names_keep_ordinary_code_readable`.
         """
         self.write(
-            "deploy.env",
+            "deploy.conf",
             'KEY=hunter2\nAWS_KEY="aws_secret_value1"\nMYKEY=ab12\nMODE=production\n',
         )
-        self.stage("deploy.env")
+        self.stage("deploy.conf")
         payload = self.call_read_diff()
         content = json.dumps(payload)
         for secret in ("hunter2", "aws_secret_value1", "ab12"):
@@ -326,8 +336,8 @@ class ReadDiffToolTests(GitRepoTestCase):
         queue partir en clair ; la valeur est désormais masquée en entier.
         """
         value = "b" * 5000
-        self.write("long.env", f"SECRET={value}\n")
-        self.stage("long.env")
+        self.write("long.conf", f"SECRET={value}\n")
+        self.stage("long.conf")
         content = json.dumps(self.call_read_diff())
         self.assertNotIn("b" * 60, content)
         self.assertIn("<REDACTED:generic_secret:len=5000>", content)
@@ -340,8 +350,8 @@ class ReadDiffToolTests(GitRepoTestCase):
         vérifiée. Le mot de passe seul était déjà masqué ; le user secret
         partait en clair (règle userinfo seul écartée par fusion).
         """
-        self.write("deploy.env", "REMOTE=https://mysecretuser123:longpassword123@host\n")
-        self.stage("deploy.env")
+        self.write("deploy.conf", "REMOTE=https://mysecretuser123:longpassword123@host\n")
+        self.stage("deploy.conf")
         payload = self.call_read_diff()
         content = json.dumps(payload)
         self.assertNotIn("mysecretuser123", content)

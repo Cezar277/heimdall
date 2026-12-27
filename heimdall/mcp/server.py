@@ -68,6 +68,8 @@ MAX_MAX_BYTES: Final[int] = 65536
 DEFAULT_MAX_LINES: Final[int] = 200
 MAX_SANITIZE_LINES: Final[int] = 400
 MAX_FILE_BYTES: Final[int] = 1024 * 1024
+#: Volume total relu pour masquer un diff en contexte : quelques secondes au plus.
+MAX_DIFF_CONTEXT_BYTES: Final[int] = 4 * 1024 * 1024
 MAX_CONTENT_CHARS: Final[int] = 100_000
 
 # Fichiers de credentials exclus de `sanitize_file` et de `read_diff`, en plus de
@@ -87,6 +89,29 @@ _FORBIDDEN_FILENAMES: Final[frozenset[str]] = frozenset(
         "npmrc",
         ".pypirc",
         ".vault-token",
+        ".boto",
+        ".s3cfg",
+        ".terraformrc",
+        "terraform.rc",
+        "kubeconfig",
+        "rclone.conf",
+        "wp-config.php",
+        ".yarnrc.yml",
+        "vault.db",
+        ".ssh",
+        ".gnupg",
+        "wireguard",
+        "keys.txt",
+        "vault.db-journal",
+        ".vault_pass",
+        "vault_pass.txt",
+        "auth.json",
+        "secring.gpg",
+        ".bash_history",
+        ".zsh_history",
+        ".psql_history",
+        ".mysql_history",
+        ".python_history",
         "pypirc",
         "credentials",
         "credential",
@@ -134,7 +159,7 @@ _BACKUP_INFIX: Final[re.Pattern[str]] = re.compile(
 # `_strip_backup_suffixes`.
 _CREDENTIALS_VARIANTS: Final[tuple[str, ...]] = tuple(
     f"{stem}{suffix}"
-    for stem in ("credentials", "credential")
+    for stem in ("credentials", "credential", "secrets", "secret")
     for suffix in (
         ".json",
         ".yaml",
@@ -153,8 +178,26 @@ _CREDENTIALS_VARIANTS: Final[tuple[str, ...]] = tuple(
     )
 )
 
-# Clés privées et états Terraform, y compris les sauvegardes normalisées.
-_FORBIDDEN_SUFFIXES: Final[tuple[str, ...]] = (".pem", ".key", ".tfstate")
+# Clés privées et états/variables Terraform, y compris les sauvegardes normalisées.
+_FORBIDDEN_SUFFIXES: Final[tuple[str, ...]] = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".keystore",
+    ".kdbx",
+    ".ovpn",
+    ".gpg",
+    ".pgp",
+    ".asc",
+    ".age",
+    ".dump",
+    ".ppk",
+    ".tfstate",
+    ".tfvars",
+    ".tfvars.json",
+)
 
 # Préfixes de clés SSH : `id_rsa.pub` est public, mais le sur-blocage est
 # bénin et une clé privée sans suffixe ne doit pas passer par variante.
@@ -167,6 +210,9 @@ _FORBIDDEN_PREFIXES: Final[tuple[str, ...]] = ("id_rsa", "id_ed25519")
 _FORBIDDEN_CONFIG_PATHS: Final[tuple[tuple[str, str], ...]] = (
     (".docker", "config.json"),
     (".kube", "config"),
+    ("gh", "hosts.yml"),
+    (".m2", "settings.xml"),
+    ("rclone", "rclone.conf"),
 )
 
 
@@ -444,7 +490,7 @@ def _tools(root: Path) -> dict[str, Callable[..., str]]:
             raise errors.ToolFailure("NOT_A_GIT_REPO")
         raw, truncated = access.staged_diff(max_bytes)
         entries, parse_truncated = gitdiff.parse_diff(raw.decode("utf-8", errors="replace"))
-        files, mask_truncated = _masked_files(entries)
+        files, mask_truncated = _masked_files(entries, _StagedContext(access).masked_lines)
         if _fit_budget(files, max_bytes):
             truncated = True
         return errors.dumps(
@@ -476,7 +522,7 @@ def _tools(root: Path) -> dict[str, Callable[..., str]]:
             raise errors.ToolFailure("FORBIDDEN_PATH")
         content, total_lines, truncated = _read_extract(confined.absolute, start_line, max_lines)
         pieces: list[str] = []
-        for masked_line in masking.mask_lines(content):
+        for masked_line in content:
             bounded, cut = _bound_line(masked_line)
             truncated = truncated or cut
             pieces.append(bounded)
@@ -546,6 +592,41 @@ def _is_forbidden_segment(segment: str) -> bool:
     )
 
 
+_WIREGUARD_CONFIG: Final[re.Pattern[str]] = re.compile(r"wg[0-9]{0,3}\.conf")
+_DATA_DUMP: Final[re.Pattern[str]] = re.compile(r"(?<![a-z])(?:dump|backup|sauvegarde)(?![a-z])")
+_SOURCE_SUFFIXES: Final[tuple[str, ...]] = (
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".php",
+    ".java", ".kt", ".c", ".h", ".cpp", ".hpp", ".cs", ".swift", ".md", ".rst", ".html",
+)
+
+
+def _is_forbidden_filename(filename: str) -> bool:
+    """Règles propres au nom de fichier final (``prod.env``, ``env.production``)."""
+    normalized = _strip_backup_suffixes(filename)
+    if normalized.endswith(".env") or normalized.startswith(".htpasswd"):
+        return True
+    # `env.production` porte des valeurs ; `env.py` ou `env.d.ts` est du code.
+    if normalized.startswith("env.") and not normalized.endswith(_SOURCE_SUFFIXES):
+        return True
+    # `id_ecdsa_work` est une clé privée ; `id_ecdsa.pub` reste public.
+    if normalized.startswith(("id_ecdsa", "id_dsa")) and not normalized.endswith(".pub"):
+        return True
+    # `wg0.conf` porte une clé privée ; `prod_dump.sql`, des données réelles.
+    if _WIREGUARD_CONFIG.fullmatch(normalized) or (
+        # Nom complet : le retrait des suffixes efface justement « -backup ».
+        ".sql" in filename and _DATA_DUMP.search(filename)
+    ):
+        return True
+    # `terraform.tfstate.1700000000.backup` : sauvegarde horodatée.
+    if ".tfstate." in normalized:
+        return True
+    # `serviceAccountKey.json`, `service_account-prod.json` : clé Google Cloud.
+    compact = "".join(character for character in normalized if character not in "-_")
+    return normalized.endswith(".json") and (
+        compact.startswith(("serviceaccount", "clientsecret")) or "firebaseadminsdk" in compact
+    )
+
+
 def is_forbidden_path(relative: str) -> bool:
     """Segments que le contrat interdit de lire, élargis par l'audit F-09.
 
@@ -574,13 +655,14 @@ def is_forbidden_path(relative: str) -> bool:
     segments = relative.split("/")
     lowered = [segment.lower() for segment in segments]
     forbidden_segment = any(_is_forbidden_segment(segment) for segment in lowered)
+    forbidden_filename = bool(lowered) and _is_forbidden_filename(lowered[-1])
     forbidden_config = any(
         _strip_backup_suffixes(segment) == directory
         and _strip_backup_suffixes(lowered[index + 1]).startswith(basename)
         for index, segment in enumerate(lowered[:-1])
         for directory, basename in _FORBIDDEN_CONFIG_PATHS
     )
-    return forbidden_segment or forbidden_config
+    return forbidden_segment or forbidden_filename or forbidden_config
 
 
 def _absent_or_internal(error: OSError) -> ToolFailure:
@@ -647,7 +729,9 @@ def _read_extract(absolute: Path, start_line: int, max_lines: int) -> tuple[list
     total_lines = len(lines)
     if start_line > total_lines:
         return [], total_lines, False
-    selected = lines[start_line - 1 : start_line - 1 + max_lines]
+    # Masquer tout le fichier AVANT d'extraire : une plage choisie juste après
+    # `password: |` cacherait au masquage le nom qui rend la valeur sensible.
+    selected = masking.mask_lines(lines)[start_line - 1 : start_line - 1 + max_lines]
     truncated = start_line + len(selected) - 1 < total_lines
     return selected, total_lines, truncated
 
@@ -673,7 +757,48 @@ def _split_lines(text: str) -> list[str]:
     return lines
 
 
-def _masked_files(entries: list[gitdiff.DiffEntry]) -> tuple[list[dict[str, object]], bool]:
+class _StagedContext:
+    """Contenu indexé complet des fichiers du diff, masqué.
+
+    Un diff qui ne change que la valeur sous `password: |` ne montre pas le nom :
+    masquer ses seules lignes ajoutées laisserait passer le secret.
+    """
+
+    def __init__(self, access: gitdiff.GitAccess) -> None:
+        self._access = access
+        self._budget = MAX_DIFF_CONTEXT_BYTES
+
+    def masked_lines(self, entry: gitdiff.DiffEntry) -> list[str] | None:
+        """Lignes ajoutées masquées en contexte, ou ``None`` s'il est inaccessible."""
+        try:
+            staged = self._access.index_entry(entry.path)
+            if staged is None:
+                return None
+            size = self._access.blob_size(staged[1])
+            if size > min(MAX_FILE_BYTES, self._budget):
+                return None
+            self._budget -= size
+            data = self._access.blob_bytes(staged[1])
+        except errors.ToolFailure:
+            return None  # Ce fichier seulement : les autres restent lisibles.
+        lines = data.decode("utf-8", errors="replace").split("\n")
+        if any(
+            number > len(lines) or lines[number - 1] != raw for number, raw in entry.lines
+        ):
+            return None  # Index modifié entre les deux lectures.
+        masked = masking.mask_lines(lines)
+        return [masked[number - 1] for number, _ in entry.lines]
+
+
+def _mask_alone(entry: gitdiff.DiffEntry) -> list[str]:
+    """Masque les seules lignes ajoutées, sans le reste du fichier."""
+    return masking.mask_lines([raw_text for _, raw_text in entry.lines])
+
+
+def _masked_files(
+    entries: list[gitdiff.DiffEntry],
+    mask: Callable[[gitdiff.DiffEntry], list[str] | None] = _mask_alone,
+) -> tuple[list[dict[str, object]], bool]:
     """Construit les ``DiffFile`` du contrat, masquage puis bornes.
 
     Ordre delegates à ``_masked_line`` : on masque **avant** de tronquer
@@ -707,7 +832,14 @@ def _masked_files(entries: list[gitdiff.DiffEntry]) -> tuple[list[dict[str, obje
             continue
         added: list[dict[str, object]] = []
         finals: list[str] = []
-        masked_lines = masking.mask_lines([raw_text for _, raw_text in entry.lines])
+        masked_lines = mask(entry) if entry.lines else []
+        if masked_lines is None:
+            # Contexte absent (fichier ou diff trop gros) : rien plutôt qu'un secret.
+            truncated = True
+            files.append(
+                {"file": entry.path, "binary": entry.binary, "redactions": 0, "added_lines": []}
+            )
+            continue
         for (number, _), masked_raw in zip(entry.lines, masked_lines, strict=True):
             masked, cut = _bound_line(masked_raw)
             truncated = truncated or cut

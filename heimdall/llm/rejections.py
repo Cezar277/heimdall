@@ -16,7 +16,7 @@ import stat
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -211,7 +211,7 @@ class RejectionJournal:
                 entry = {
                     "schema": SCHEMA,
                     "sequence": len(entries) + 1,
-                    "date": datetime.now(timezone.utc).isoformat(),
+                    "date": datetime.now(UTC).isoformat(),
                     "file": finding.file,
                     "line": finding.line,
                     "snippet_hash": finding.snippet_hash,

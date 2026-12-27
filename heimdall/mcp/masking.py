@@ -19,9 +19,24 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from heimdall.scanner.entropy_detection import entropy_spans
+from heimdall.scanner.lookalikes import drop_invisible, fold
+from heimdall.scanner.signatures import RULES as _SCANNER_RULES
+from heimdall.scanner.signatures.model import Rule as _ScannerRule
+from heimdall.scanner.tabular import secret_cells
+
 # Marqueur de masquage. Le compte ``redactions`` des contrats est le nombre
 # de valeurs remplacées, jamais le nombre de lignes touchées.
 REDACTION_MARKER: Final[str] = "<REDACTED:"
+
+#: Après un retour à la ligne, `cle:` est un enfant YAML, pas une valeur : le
+#: prendre pour celle de `data:` cachait `data:\n  password: ...` au masquage.
+_NOT_A_CHILD_KEY: Final[str] = r"(?![\"']?[A-Za-z_][A-Za-z0-9_.\-]{0,63}[\"']?[ \t]{0,8}:(?:\s|$))"
+#: De même sur une ligne : `{password: ...}` et `a = password = ...`.
+_NOT_A_NESTED_KEY: Final[str] = (
+    r"(?!\{[ \t]{0,4}[\"']?[A-Za-z_][A-Za-z0-9_.\-]{0,63}[\"']?[ \t]{0,8}[:=]"
+    r"|[A-Za-z_][A-Za-z0-9_.\-]{0,63}[ \t]{1,8}=[^=])"
+)
 
 # clé = "valeur"  /  clé: 'valeur'  (Python, PHP, JSON, YAML, .env)
 #
@@ -53,7 +68,7 @@ REDACTION_MARKER: Final[str] = "<REDACTED:"
 # car le caractère qui les précède n'est pas une lettre.
 _QUOTED_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z])[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})[\"']?"
-    r"\s*(?:=>|[:=])\s*"
+    rf"\s*(?:=>|[:=])(?:[ \t]*|\s*{_NOT_A_CHILD_KEY})"
     r'"(?P<value>(?:[^"\\\n]|\\.){4,})"'
 )
 
@@ -63,7 +78,7 @@ _QUOTED_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
 # le veut la syntaxe.
 _SINGLE_QUOTED_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z])[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})[\"']?"
-    r"\s*(?:=>|[:=])\s*"
+    rf"\s*(?:=>|[:=])(?:[ \t]*|\s*{_NOT_A_CHILD_KEY})"
     r"'(?P<value>(?:[^'\\\n]|\\.){4,})'"
 )
 
@@ -81,7 +96,7 @@ _SINGLE_QUOTED_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
 # `MaskingPerformanceTests`).
 _UNQUOTED_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z])[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})[\"']?"
-    r"\s*(?:=>|[:=])\s*"
+    rf"\s*(?:=>|[:=])(?:[ \t]*|\s*{_NOT_A_CHILD_KEY}){_NOT_A_NESTED_KEY}"
     r"(?P<value>[^\s\"'`,;)}\]]{6,})"
 )
 
@@ -107,7 +122,7 @@ _UNQUOTED_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
 # match partiel qui masquerait du code).
 _EVOCATIVE_SHORT_VALUE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z])[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})[\"']?"
-    r"\s*(?:=>|[:=])\s*"
+    rf"\s*(?:=>|[:=])(?:[ \t]*|\s*{_NOT_A_CHILD_KEY}){_NOT_A_NESTED_KEY}"
     r"(?P<quote>[\"']?)"
     r"(?P<value>[^\s\"'`,;)}\]]{1,5})"
     r"(?P=quote)"
@@ -144,6 +159,42 @@ _UNCLOSED_QUOTED_VALUE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z])[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})[\"']?"
     r"\s*(?:=>|[:=])\s*"
     r"(?P<quote>[\"'])(?P<value>[^\n]*?)(?=[ \t]+#|\n|$)"
+)
+
+# Valeur sur la ligne suivante : bloc YAML (`passwd: |`), triples guillemets,
+# ou élément suivant d'une liste (`"password",\\n"valeur"`).
+_YAML_BLOCK_VALUE: Final[re.Pattern[str]] = re.compile(
+    r"(?m)^(?P<indent>[ \t]{0,64})(?:-[ \t]{1,8})?[\"']?"
+    r"(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})[\"']?"
+    r"[ \t]{0,8}:[ \t]{0,8}[|>][+\-0-9]{0,2}[ \t]{0,8}\r?\n"
+    r"(?P<value>(?:(?P=indent)[ \t]+[^\n]*(?:\n|\Z)|[ \t]*\r?\n)+)"
+)
+_TRIPLE_QUOTED_VALUE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z])[\"']?(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})[\"']?[ \t]{0,8}[:=][ \t]{0,8}"
+    r"(?P<quote>\"{3}|'{3})"
+)
+_LISTED_SECRET: Final[re.Pattern[str]] = re.compile(
+    r"(?P<keyquote>[\"'])(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})(?P=keyquote)[ \t]{0,8},"
+    r"[ \t]{0,8}(?:\r?\n[ \t]{0,64})?(?P<quote>[\"'])(?P<value>[^\"'\n]{4,256})(?P=quote)"
+)
+# Appel ou couple d'identifiants : `login('bob', 'valeur')`,
+# `credentials = ('bob', 'valeur')`. Seul le second littéral est masqué.
+_CREDENTIAL_PAIR: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:log_?in|sign_?in|authenticate|basic_?auth|auth|credentials?|creds)"
+    r"[ \t]{0,8}=?[ \t]{0,8}\([ \t]{0,8}[\"'][^\"'\n]{1,64}[\"'][ \t]{0,8},[ \t]{0,8}"
+    r"(?P<quote>[\"'])(?P<value>[^\"'\n]{4,256})(?P=quote)"
+)
+# Suite d'un littéral concaténé : `password = "abc" + "def"`.
+_LITERAL_CONTINUATION: Final[re.Pattern[str]] = re.compile(
+    r"[\"'][ \t]{0,8}[+.]?[ \t]{0,8}(?:\\?\r?\n[ \t]{0,64})?[+.]?[ \t]{0,8}"
+    r"(?P<quote>[\"'])(?P<value>[^\"'\n]{1,4096})(?=(?P=quote))"
+)
+# « mot de passe : valeur », écrit avec des espaces dans une note.
+_SPACED_FRENCH_NAME: Final[re.Pattern[str]] = re.compile(
+    r"(?i)mot de passe[ \t]{0,8}[:=][ \t]{0,8}[\"'`]?(?P<value>[^\s\"'`]{4,256})"
+)
+_PERCENT_ASSIGNMENT: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z])(?P<key>[A-Za-z_][A-Za-z0-9_.\-]{0,63})%3[Dd](?P<value>[^\s\"'`&;%]{4,})"
 )
 
 # Balise XML sensible : `<password>…</password>`, `<api_key>…</api_key>`.
@@ -191,8 +242,9 @@ _DEFINE_CLOSERS: Final[dict[str, str]] = {"(": ")", "[": "]", "{": "}"}
 # doit pas être pris pour la valeur (revue) ; `(?<!\S)` couvre aussi
 # `<ns:password>` et `data-password`.
 _NETRC_PASSWORD: Final[re.Pattern[str]] = re.compile(
-    r"(?i)(?<!\S)(?P<key>password|passwd|pwd|secret|tokens?(?!izer\b)|api[-_.]?key)"
-    r"[ \t]+(?![ \t]*[=:])"
+    r"(?i)(?<!\S)(?P<key>password|passwd|pwd|secret|tokens?(?!izer\b)|api[-_.]?key"
+    r"|mot[-_.]?de[-_.]?passe|motdepasse|mdp|cle[-_.]?api|jeton)"
+    r"[ \t]+(?![ \t=:])"
     r"(?:"
     r"(?P<quote>[\"'`])(?P<quoted>(?:[^\\\n]|\\.)*?)(?P=quote)"
     r"|[\"'`](?P<unclosed>[^\n]*?)(?=[ \t]+#|\n|$)"
@@ -204,7 +256,7 @@ _NETRC_PASSWORD: Final[re.Pattern[str]] = re.compile(
 # La valeur peut être citée (`--password "my secret"`).
 _CLI_SECRET_OPTION: Final[re.Pattern[str]] = re.compile(
     r"(?<![\w-])--(?P<key>[A-Za-z][A-Za-z0-9_-]{0,63})"
-    r"(?:\s*=\s*|\s+)"
+    r"(?:[ \t]*=[ \t]*|[ \t]+(?![ \t=]))"
     r"(?:(?P<quote>[\"'])(?P<quoted>(?:[^\\\n]|\\.)*?)(?P=quote)"
     r"|(?P<value>[^\s\"']+))"
 )
@@ -215,7 +267,7 @@ _CLI_SECRET_OPTION: Final[re.Pattern[str]] = re.compile(
 # `_UNCLOSED_QUOTED_VALUE`.
 _CLI_UNCLOSED_QUOTED_OPTION: Final[re.Pattern[str]] = re.compile(
     r"(?<![\w-])--(?P<key>[A-Za-z][A-Za-z0-9_-]{0,63})"
-    r"(?:\s*=\s*|\s+)"
+    r"(?:[ \t]*=[ \t]*|[ \t]+(?![ \t=]))"
     r"(?P<quote>[\"'])(?P<value>[^\n]*?)(?=[ \t]+#|\n|$)"
 )
 
@@ -224,7 +276,7 @@ _CLI_UNCLOSED_QUOTED_OPTION: Final[re.Pattern[str]] = re.compile(
 # `-u user:"pass"` (mot de passe seul cité) sont usuelles dès qu'un caractère
 # spécial est présent ; seuls `user:pass` nus étaient vus (revue).
 _CLI_USER_PASSWORD: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\w-])-u[ \t]+"
+    r"(?<![\w-])-u[ \t]+(?![ \t])"
     r"(?:"
     # Guillemets shell autour du couple user:pass, refermés.
     r"(?P<wholequote>[\"'])[^\s:\"']{1,64}:"
@@ -280,6 +332,9 @@ _PEM_BOUNDARY: Final[re.Pattern[str]] = re.compile(
 _PEM_METADATA: Final[re.Pattern[str]] = re.compile(
     r"(?:Proc-Type|DEK-Info|Version|Comment|Charset|MessageID|Hash):", re.IGNORECASE
 )
+# Citation, commentaire et ponctuation autour d'une ligne de clé recopiée.
+# `/` et `+` appartiennent à l'alphabet base64 : ils ne sont pas retirés.
+_PEM_DECORATION: Final[str] = " \t#>*\"'`|;,()[]-"
 _STRICT_BASE64: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9+/=]+")
 
 # Jeton nu à préfixe connu : tableau JSON, secret collé seul, copier-coller
@@ -318,9 +373,36 @@ _BARE_PREFIXES: Final[tuple[str, ...]] = (
     r"dop_v1_",
     r"AIza",
     r"ya29\.",
+    r"sk-ant-",
+    r"sk-proj-",
+    r"sk-svcacct-",
+    r"hf_",
+    r"pypi-",
+    r"SG\.",
+    r"xapp-",
+    r"xwfp-",
+    r"xoxe\.",
+    r"xoxr-",
+    r"xoxs-",
+    r"acca",
+    r"abia",
 )
+# Regex factorisée par préfixe initial (trie) pour un balayage linéaire rapide
+# en C sur de longues lignes (64 Kio+) tout en couvrant exactement `_BARE_PREFIXES`.
 _BARE_KNOWN_TOKEN: Final[re.Pattern[str]] = re.compile(
-    r"(?:" + r"|".join(_BARE_PREFIXES) + r")[A-Za-z0-9_\-+=/]{8,256}",
+    r"(?:"
+    r"a(?:kia|sia|cca|bia|iza)|"
+    r"d(?:op_v1_)|"
+    r"g(?:h[pousr]_|ithub_pat_|lpat-)|"
+    r"h(?:f_)|"
+    r"n(?:pm_)|"
+    r"p(?:k_(?:live|test)_|ypi-)|"
+    r"r(?:k_(?:live|test)_)|"
+    r"s(?:k_(?:live|test)_|k-(?:ant|proj|svcacct)-|hpat_|g\.)|"
+    r"w(?:hsec_)|"
+    r"x(?:ox[abprs]-|oxe\.|app-|wfp-)|"
+    r"y(?:a29\.)"
+    r")[A-Za-z0-9_\-+=/]{8,256}",
     re.IGNORECASE,
 )
 
@@ -343,6 +425,12 @@ _DENSE_PATH: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
+# Reste d'URL sans userinfo, paramètre, chiffre ni casse mélangée : aucun
+# segment ne peut être un jeton. Tout le reste garde le jugement habituel.
+_PLAIN_URL_REST: Final[re.Pattern[str]] = re.compile(
+    r"//[a-z]{1,20}(?:[.\-][a-z]{1,20}){1,6}(?:/[a-z]{1,20}(?:[._\-][a-z]{1,20}){0,6}){0,12}/?[.)]?"
+)
+
 # Une valeur qui n'est qu'une référence d'environnement n'est pas un secret.
 _ENV_REFERENCE: Final[re.Pattern[str]] = re.compile(
     r"^(?:\$\{[^}\s]{1,128}\}|\$[A-Za-z_][A-Za-z0-9_]{0,63}|%[A-Za-z0-9_]{1,64}%|"
@@ -361,7 +449,10 @@ _ENV_REFERENCE: Final[re.Pattern[str]] = re.compile(
 _SECRET_KEY: Final[re.Pattern[str]] = re.compile(
     r"(?i)(passwd|password|pwd|secret|token(?!izer\b)|api[-_.]?key|access[-_.]?key|"
     r"private[-_.]?key|credential|authorization|auth(?!or(?:s|ities|ity)?\b)|salt|"
-    r"signature|licen[cs]e|bearer|session|cert|webhook|connection[-_.]?string)"
+    r"signature|licen[cs]e|bearer|session|cert|webhook|connection[-_.]?string|"
+    r"mot[-_.]?de[-_.]?passe|motdepasse|(?:^|[-_.])mdp(?=$|[-_.])|"
+    r"cle[-_.]?(?:api|secrete|privee)|jeton|"
+    r"passwort|kennwort|contrase(?:n|ñ)a|code[-_.]?pin|pin[-_.]?code)"
 )
 
 # Noms GÉNÉRIQUES de second rang : un nom qui se TERMINE par `key`/`pass`/
@@ -379,7 +470,10 @@ _SECRET_KEY: Final[re.Pattern[str]] = re.compile(
 # `nonce` et `pin` ont été essayés puis retirés, ils sont trop fréquents
 # hors secret (`cnonce = md5(…)`, `best_key = max(…, key=…)`) pour un gain
 # de couverture réel — le bruit se mesure, il ne se devine pas.
-_GENERIC_SECRET_KEY: Final[re.Pattern[str]] = re.compile(r"(?i)(?:key|pass|passphrase)\Z")
+_GENERIC_SECRET_KEY: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(?:key|pass|passphrase)"
+    r"(?:[-_.]?(?:prod|production|preprod|staging|dev|test|qa|uat|live|old|new|backup|v?[0-9]{1,4}))?\Z"
+)
 
 # Littéraux de langage : jamais un secret, et roadblocks du bruit de la
 # règle des valeurs COURTES (`session = None`, `auth = None`, `cert = null`
@@ -440,12 +534,15 @@ def _secret_type(key: str | None, value: str) -> str:
         for prefixes, secret_type in (  # pragma: no branch
             (("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"), "github"),
             (("glpat-",), "gitlab"),
-            (("xoxb-", "xoxp-", "xoxa-"), "slack"),
+            (("xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-", "xwfp-", "xoxe."), "slack"),
             (("sk_live_", "sk_test_", "pk_live_", "pk_test_", "rk_live_", "rk_test_"), "stripe"),
             (("shpat_", "whsec_"), "webhook_secret"),
-            (("npm_", "dop_v1_"), "package_token"),
+            (("npm_", "dop_v1_", "hf_", "pypi-"), "package_token"),
             (("aiza", "ya29."), "google_api_key"),
-            (("akia", "asia"), "aws"),
+            (("akia", "asia", "acca", "abia"), "aws"),
+            (("sk-proj-", "sk-svcacct-"), "openai"),
+            (("sk-ant-",), "anthropic"),
+            (("sg.",), "sendgrid"),
         ):
             if token.startswith(prefixes):
                 return secret_type
@@ -683,6 +780,83 @@ def _xml_sensitive_spans(match: re.Match[str]) -> list[_Match]:
     return [_Match(start, start + len(value), _secret_type(key, value), len(value))]
 
 
+def _trimmed_span(text: str, start: int, end: int, key: str) -> list[_Match]:
+    """Intervalle sans ses espaces de bord, si le nom désigne un secret."""
+    raw = text[start:end]
+    value = raw.strip()
+    if not value or _SECRET_KEY.search(key) is None and not _looks_like_secret(key, value):
+        return []
+    start += len(raw) - len(raw.lstrip())
+    return [_Match(start, start + len(value), _secret_type(key, value), len(value))]
+
+
+def _multiline_spans(text: str) -> list[_Match]:
+    """Valeurs portées par les lignes qui suivent un nom sensible."""
+    spans: list[_Match] = []
+    if "|" in text or ">" in text:
+        for match in _YAML_BLOCK_VALUE.finditer(text):
+            spans.extend(_trimmed_span(text, *match.span("value"), match.group("key")))
+    for quote in ('"""', "'''"):
+        position = 0
+        while (opening := text.find(quote, position)) != -1:
+            closing = text.find(quote, opening + 3)
+            end = len(text) if closing == -1 else closing
+            line_start = text.rfind("\n", max(0, opening - 256), opening) + 1
+            prefix = _TRIPLE_QUOTED_VALUE.search(text, max(line_start, opening - 256), opening + 3)
+            if prefix is not None and prefix.end() == opening + 3:
+                spans.extend(_trimmed_span(text, opening + 3, end, prefix.group("key")))
+            position = end + 3
+    return spans
+
+
+def _listed_spans(text: str) -> list[_Match]:
+    """Nom et valeur séparés par une virgule, couples d'identifiants, `%3D`."""
+    spans = [
+        _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
+        for match in _LISTED_SECRET.finditer(text)
+        if _SECRET_KEY.search(match.group("key"))
+        and _SECRET_KEY.search(match.group("value")) is None
+        and any(character.isdigit() for character in match.group("value"))
+    ]
+    spans.extend(
+        _span_match(match, "value", _secret_type("password", match.group("value")))
+        for match in _CREDENTIAL_PAIR.finditer(text)
+        if _looks_like_secret("password", match.group("value"))
+    )
+    spans.extend(
+        _span_match(match, "value", _secret_type("password", match.group("value")))
+        for match in _SPACED_FRENCH_NAME.finditer(text)
+        if _looks_like_secret("password", match.group("value"))
+    )
+    if "%3" in text:
+        spans.extend(
+            _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
+            for match in _PERCENT_ASSIGNMENT.finditer(text)
+            if _looks_like_secret(match.group("key"), match.group("value"))
+        )
+    return spans
+
+
+def _continuation_spans(text: str, quoted: list[_Match]) -> list[_Match]:
+    """Littéraux concaténés à une valeur déjà jugée secrète."""
+    spans: list[_Match] = []
+    covered = 0
+    for item in sorted(quoted, key=lambda match: match.start):
+        position = item.end
+        while position >= covered:
+            following = _LITERAL_CONTINUATION.match(text, position)
+            if following is None:
+                break
+            spans.append(_span_match(following, "value", item.secret_type))
+            position = covered = following.end("value")
+    return spans
+
+
+def _is_plain_url(key: str, value: str) -> bool:
+    """`https://exemple.com/docs/page` : rien d'autre que des mots ordinaires."""
+    return key.lower() in {"http", "https"} and _PLAIN_URL_REST.fullmatch(value) is not None
+
+
 def _define_expression_end(text: str, start: int, limit: int) -> int:
     """Fin de l'appel en tenant compte des délimiteurs de son expression."""
     closers: list[str] = []
@@ -838,6 +1012,149 @@ def _cli_user_password_spans(match: re.Match[str]) -> list[_Match]:
     return [_span_match(match, group, _secret_type("password", value))]
 
 
+_SCANNER_LABEL_BY_TYPE: Final[dict[str, str]] = {
+    "aws": "aws",
+    "stripe": "stripe",
+    "slack": "slack",
+    "pat": "github",
+    "pem": "private_key",
+    "url_credentials": "url_password",
+}
+_DEFAULT_MASK_LABEL: Final[str] = "generic_secret"  # noqa: S105  # nosec B105 - étiquette de catégorie
+
+#: Règles du scanner exécutées comme source unique de vérité avant envoi LLM.
+#: Les règles contextuelles génériques (`credential_*`) et `pem_*` sont déjà
+#: couvertes par les règles multilignes dédiées du masquage ; `url_password`
+#: et `authorization_header` sont déjà gérées avec plus de spécificité ci-dessus.
+_MASKING_SCANNER_RULES: Final[tuple[_ScannerRule, ...]] = tuple(
+    rule
+    for rule in _SCANNER_RULES
+    if not rule.id.startswith(("credential_", "pem_", "url_", "authorization_"))
+)
+
+#: Pré-filtre C compilé sensible à la casse (table de premier octet en C) pour
+#: éviter de parcourir les N regex du registre sur un texte dense sans ancre.
+_SCANNER_FAST_ANCHOR: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"A(?:KIA|SIA|BIA|CCA|Iza)|"
+    r"S(?:G\.)|"
+    r"d(?:op_v1_)|"
+    r"e(?:yJ)|"
+    r"g(?:h[pousr]_|ithub_pat_|lpat-)|"
+    r"h(?:f_|ooks\.slack\.com)|"
+    r"n(?:pm_)|"
+    r"p(?:ypi-|rivate_key)|"
+    r"r(?:k_(?:live|test)_)|"
+    r"s(?:k_(?:live|test)_|k-)|"
+    r"w(?:hsec_)|"
+    r"x(?:ox[abprs]-|oxe\.|app-|wfp-)|"
+    r"y(?:a29\.)"
+    r")"
+)
+#: Pré-filtre insensible à la casse déclenché uniquement si `=` ou `:` est présent,
+#: ou si une forme CLI/SQL/setter connue apparaît.
+_SCANNER_ASSIGN_ANCHOR: Final[re.Pattern[str]] = re.compile(
+    r"(?:aws_secret|secret_access_key|accountkey=|sharedaccesskey=|sharedaccesssignature=)",
+    re.IGNORECASE,
+)
+_SCANNER_CONTEXT_ANCHOR: Final[re.Pattern[str]] = re.compile(
+    r"(?:mysql|sshpass|curl|setx|openssl|define|value[\"']?[ \t]{0,8}[:=]|"
+    r"jwt\.|bcrypt|hmac|cipher|fernet|pbkdf2|scrypt|_password|password_|sign_?in|authenticate|"
+    r"basic_?auth|(?:mot de passe|cl[eé] api)[ \t]|[=!]=|cookie|requirepass|masterauth|"
+    r"(?:password|passwd|passphrase|secret|token|mdp|key)[ \t]{1,16}\S|"
+    r"^[^:\s]{1,253}:(?:[0-9]{4,5}|\*):|login|redis-cli|htpasswd|sudo|identified[ \t]+by|"
+    r"set_?(?:password|secret|api_?key|token|mot_?de_?passe)|"
+    r"connect|cred|%22|ldap|mongo|rootpw|bindpw|securestring|smbclient|lftp|psk[ \t]{0,4}=|"
+    r"set_?var|assword|create_(?:super)?user|pdo\(|insert[ \t]+into|"
+    r"useradd|usermod|ssh-keygen|zip|7z|psexec|net[ \t]+use|keytool|"
+    r"passphrase|aws[ \t]|passwd|kinit|cryptsetup|--password|"
+    r"(?<![a-z])pw[\"'\])]{0,3}[ \t]{0,4}[!:=]|"
+    r"mot de passe|passcode|wi-?fi|wpa|psw|(?<![a-z])pswd|case[ \t]|"
+    r"sp_addlogin|auth_basic|"
+    r"sign_?with|signedstring|tochararray|ftp|sequelize|rdesktop|xfreerdp|base64|"
+    r"acc[eè]s|compte|connexion|--user|getconnection|@(?:tcp|unix)?\(|alias|snmp|<<<|"
+    r"\((?:mdp|pw)\)|users|accounts|logins|identifiants|comptes|cargo|rabbitmq|rclone|"
+    r"identified|setenv|xh[ \t]|https?[ \t]|[ \t]--?u(?:ser(?:name)?)?[ \t=]|"
+    r"(?:pass|pwd|secret|token|key|mdp)[^\r\n]{0,60}[\"'?>`]|[\"'][^\r\n]{1,40}(?:pass|mdp)|"
+    r"(?:pass|pwd|secret|token|key|mdp|jeton|auth|cle)[A-Za-z0-9_.-]{0,48}[\"'\\\[\]*]{0,4}"
+    r"[ \t]{0,8}[:=({\n><]|<<<|://:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+_DIGIT: Final[re.Pattern[str]] = re.compile(r"[0-9]")
+#: Les autres règles exigent un chiffre dans la valeur : sans chiffre, inutile
+#: de les parcourir.
+_RULES_WITHOUT_DIGIT: Final[tuple[_ScannerRule, ...]] = tuple(
+    rule for rule in _MASKING_SCANNER_RULES if "{0,256}[0-9])" not in rule.regex
+)
+
+#: Forme sans laquelle la règle ne peut pas aboutir : bien moins coûteuse à
+#: chercher que le nom sensible, qu'il faut essayer à chaque position.
+_RULE_SHAPES: Final[dict[str, re.Pattern[str]]] = {
+    "context_connect_call": re.compile(r",[^\r\n\"'`]{0,40}[\"'][^\"'`\s:/]{8,256}[\"']"),
+    "context_commented": re.compile(r"\n[ \t]{0,64}(?:#|//|\r?\n)"),
+    "context_wrapped": re.compile(r"[(\[{\\=:]\s{0,64}[A-Za-z]?[\"'][^\"'\s]{8}"),
+    "context_fallback": re.compile(
+        r"(?:[,=?|:]|[oO][rR]|[eE][lL][sS][eE])\s{0,64}[A-Za-z]?[\"'][^\"'\s]{8}"
+    ),
+    "context_spaced_literal": re.compile(r"[A-Za-z0-9_-][ \t]{1,8}[\"'][^\"'\s]{8}|=\\\s"),
+}
+
+
+def _scanner_signature_matches(text: str) -> list[_Match]:
+    """Réutilise directement le registre de signatures du scanner (O(n), 1 passe)."""
+    if not text:
+        return []
+    has_prefix = _SCANNER_FAST_ANCHOR.search(text) is not None
+    has_assign = (
+        not has_prefix
+        and ("=" in text or ":" in text)
+        and _SCANNER_ASSIGN_ANCHOR.search(text) is not None
+    )
+    has_context = (
+        not has_prefix
+        and not has_assign
+        and _SCANNER_CONTEXT_ANCHOR.search(text) is not None
+    )
+    if not has_prefix and not has_assign and not has_context:
+        return []
+    lowered: str | None = None
+    found: list[_Match] = []
+    rules = _MASKING_SCANNER_RULES if _DIGIT.search(text) else _RULES_WITHOUT_DIGIT
+    for rule in rules:
+        if rule.keywords:
+            if lowered is None:
+                lowered = text.casefold()
+            if not any(kw in lowered for kw in rule.keywords):
+                continue
+        shape = _RULE_SHAPES.get(rule.id)
+        if shape is not None and shape.search(text) is None:
+            continue
+        for match in rule.pattern.finditer(text):
+            val = match.group("value")
+            if not val:
+                continue
+            start, end = match.span("value")
+            mask_type = _secret_type(rule.id, val)
+            if mask_type == _DEFAULT_MASK_LABEL:
+                mask_type = _SCANNER_LABEL_BY_TYPE.get(rule.secret_type, _DEFAULT_MASK_LABEL)
+            found.append(_Match(start, end, mask_type, end - start))
+    return found
+
+
+def _table_matches(text: str) -> list[_Match]:
+    """Valeurs d'une colonne dont l'en-tête désigne un secret (CSV, tableau)."""
+    lines = text.split("\n")
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+    return [
+        _Match(offsets[row] + start, offsets[row] + end, _DEFAULT_MASK_LABEL, end - start)
+        for row, start, end in secret_cells(lines)
+    ]
+
+
 def _bare_known_matches(text: str) -> list[_Match]:
     """Jetons nus à préfixe connu, où qu'ils apparaissent."""
     return [
@@ -846,22 +1163,31 @@ def _bare_known_matches(text: str) -> list[_Match]:
     ]
 
 
-def _pem_body_spans(
-    body: str, start: int, *, complete: bool, from_end: bool = False
-) -> list[_Match]:
+def _is_pem_candidate(content: str) -> bool:
+    """Ligne qui peut porter un fragment de clé, citation ou commentaire compris."""
+    value = content.replace("\\r", "").replace("\\n", "").strip(_PEM_DECORATION)
+    if value.startswith("//"):
+        value = value[2:].strip(_PEM_DECORATION)
+    if value.endswith(("' +", '" +')):
+        value = value[:-3].rstrip(_PEM_DECORATION)
+    return bool(value) and (
+        _STRICT_BASE64.fullmatch(value) is not None or _PEM_METADATA.match(value) is not None
+    )
+
+
+def _pem_body_spans(body: str, start: int, *, complete: bool) -> list[_Match]:
+    """Lignes d'un bloc de clé ; bloc tronqué : toutes les lignes candidates.
+
+    Quand une balise manque, rien ne dit où la clé commence ou finit : une
+    ligne de texte au milieu ne rend pas les autres fragments anodins (#275).
+    Un mot isolé masqué en trop ne coûte rien.
+    """
     spans: list[_Match] = []
     for line in body.split("\n"):
         content = line.rstrip("\r")
-        value = content.strip()
-        if value:
-            if complete or _STRICT_BASE64.fullmatch(value) or _PEM_METADATA.match(value):
-                length = len(content)
-                spans.append(_Match(start, start + length, "private_key", length))
-            elif from_end:
-                # Seul le suffixe contigu au pied de la clé est probant.
-                spans.clear()
-            else:
-                break
+        if content.strip() and (complete or _is_pem_candidate(content)):
+            length = len(content)
+            spans.append(_Match(start, start + length, "private_key", length))
         start += len(line) + 1
     return spans
 
@@ -872,9 +1198,9 @@ def _is_private_pem_label(label: str) -> bool:
 
 
 def has_private_pem_header(text: str) -> bool:
-    """Reconnaît une ouverture de bloc de clé privée, même sans pied."""
+    """Reconnaît une balise de clé privée, ouvrante ou fermante, même orpheline."""
     return any(
-        marker.group("kind") == "BEGIN" and _is_private_pem_label(marker.group("label"))
+        _is_private_pem_label(marker.group("label"))
         for marker in _PEM_BOUNDARY.finditer(text)
     )
 
@@ -907,7 +1233,6 @@ def _pem_spans(text: str) -> list[_Match]:
                     text[start : boundary.start()],
                     start,
                     complete=opened,
-                    from_end=ends_key and not opened,
                 )
             )
         if opened or private:
@@ -920,6 +1245,14 @@ def _pem_spans(text: str) -> list[_Match]:
     if opened:
         spans.extend(_pem_body_spans(text[start:], start, complete=False))
     return spans
+
+
+_BARE_UUID: Final[re.Pattern[str]] = re.compile(
+    r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+)
+_BASE64_SEGMENT: Final[re.Pattern[str]] = re.compile(
+    r"(?=[^a-z]*[a-z])(?=[^A-Z]*[A-Z])(?=[^0-9]*[0-9])[A-Za-z0-9+]{5,31}={0,2}"
+)
 
 
 def _bare_dense_matches(text: str) -> list[_Match]:
@@ -950,7 +1283,26 @@ def _bare_dense_matches(text: str) -> list[_Match]:
         token = match.group()
         if shannon_entropy(token) >= MIN_BARE_DENSE_BITS:
             found.append(_Match(match.start(), match.end(), "generic_secret", len(token)))
+    # Même jugement que le scanner pour les jetons plus courts ; un chemin ou une
+    # URL, que le scanner peut signaler, reste lisible.
+    found.extend(
+        _Match(start, end, "generic_secret", end - start)
+        for start, end in entropy_spans(text, skip=_stays_readable)
+    )
     return found
+
+
+def _stays_readable(token: re.Match[str]) -> bool:
+    """Vrai pour un UUID nu ou un jeton à barre oblique sans aspect de base64 court."""
+    value = token.group()
+    if "/" not in value:
+        return _BARE_UUID.fullmatch(value) is not None
+    if len(value) >= MIN_BARE_DENSE_LENGTH or token.string[token.start() - 1 : token.start()] in (
+        *(":", ".", "~", "@", "$"),
+    ):
+        return True
+    # Un chemin est fait de mots ; un base64 mêle chiffres et casse dans un segment.
+    return not any(_BASE64_SEGMENT.fullmatch(part) for part in value.split("/"))
 
 
 def _span_match(match: re.Match[str], group: str, secret_type: str) -> _Match:
@@ -1028,8 +1380,15 @@ def _iter_matches(text: str) -> list[_Match]:
     # Ces délimiteurs sont obligatoires dans les motifs correspondants.
     has_url = "://" in text
     has_long_option = "--" in text
+    quoted = [
+        _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
+        for pattern in (_QUOTED_ASSIGNMENT, _SINGLE_QUOTED_ASSIGNMENT)
+        for match in pattern.finditer(text)
+        if _looks_like_secret(match.group("key"), match.group("value"))
+    ]
     groups: list[list[_Match]] = [
         _pem_spans(text),
+        _multiline_spans(text),
         [
             _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
             for match in _AUTH_HEADER.finditer(text)
@@ -1045,16 +1404,9 @@ def _iter_matches(text: str) -> list[_Match]:
             for match in (_URL_USERINFO.finditer(text) if has_url else ())
             if _url_userinfo_looks_secret(match.group("value"))
         ],
-        [
-            _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
-            for match in _QUOTED_ASSIGNMENT.finditer(text)
-            if _looks_like_secret(match.group("key"), match.group("value"))
-        ],
-        [
-            _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
-            for match in _SINGLE_QUOTED_ASSIGNMENT.finditer(text)
-            if _looks_like_secret(match.group("key"), match.group("value"))
-        ],
+        quoted,
+        _continuation_spans(text, quoted),
+        _listed_spans(text),
         [
             span
             for match in _UNCLOSED_QUOTED_VALUE.finditer(text)
@@ -1091,6 +1443,7 @@ def _iter_matches(text: str) -> list[_Match]:
             _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
             for match in _UNQUOTED_ASSIGNMENT.finditer(text)
             if _looks_like_secret(match.group("key"), match.group("value"))
+            and not _is_plain_url(match.group("key"), match.group("value"))
         ],
         [
             _span_match(match, "value", _secret_type(match.group("key"), match.group("value")))
@@ -1098,6 +1451,8 @@ def _iter_matches(text: str) -> list[_Match]:
             if _short_evocative_looks_secret(match.group("key"), match.group("value"))
         ],
         _bare_known_matches(text),
+        _scanner_signature_matches(text),
+        _table_matches(text),
         _bare_dense_matches(text),
     ]
     coverage = _MaskCoverage(groups)
@@ -1139,7 +1494,9 @@ def mask_text(text: str) -> tuple[str, int]:
     inchangée avec un compteur nul : le schéma ne peut pas exiger de
     marqueur sur chaque ligne, la plupart n'en portent légitimement aucun.
     """
-    matches = _iter_matches(text)
+    text, _ = drop_invisible(text)
+    # Repérage sur la copie sans sosies, de même longueur ; rendu sur l'original.
+    matches = _iter_matches(fold(text))
     if not matches:
         return text, 0
     return _render_masked(text, matches, preserve_newlines=False), len(matches)
@@ -1149,8 +1506,8 @@ def mask_lines(lines: Sequence[str]) -> list[str]:
     """Masque des lignes jointes (motifs multilignes) en gardant leur nombre."""
     if not lines:
         return []
-    joined = "\n".join(lines)
-    matches = _iter_matches(joined)
+    joined, _ = drop_invisible("\n".join(lines))
+    matches = _iter_matches(fold(joined))
     if not matches:
-        return list(lines)
+        return joined.split("\n")
     return _render_masked(joined, matches, preserve_newlines=True).split("\n")
