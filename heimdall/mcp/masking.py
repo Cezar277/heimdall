@@ -1032,61 +1032,13 @@ _MASKING_SCANNER_RULES: Final[tuple[_ScannerRule, ...]] = tuple(
     if not rule.id.startswith(("credential_", "pem_", "url_", "authorization_"))
 )
 
-#: Pré-filtre C compilé sensible à la casse (table de premier octet en C) pour
-#: éviter de parcourir les N regex du registre sur un texte dense sans ancre.
-_SCANNER_FAST_ANCHOR: Final[re.Pattern[str]] = re.compile(
-    r"(?:"
-    r"A(?:KIA|SIA|BIA|CCA|Iza)|"
-    r"S(?:G\.)|"
-    r"d(?:op_v1_)|"
-    r"e(?:yJ)|"
-    r"g(?:h[pousr]_|ithub_pat_|lpat-)|"
-    r"h(?:f_|ooks\.slack\.com)|"
-    r"n(?:pm_)|"
-    r"p(?:ypi-|rivate_key)|"
-    r"r(?:k_(?:live|test)_)|"
-    r"s(?:k_(?:live|test)_|k-)|"
-    r"w(?:hsec_)|"
-    r"x(?:ox[abprs]-|oxe\.|app-|wfp-)|"
-    r"y(?:a29\.)"
-    r")"
-)
-#: Pré-filtre insensible à la casse déclenché uniquement si `=` ou `:` est présent,
-#: ou si une forme CLI/SQL/setter connue apparaît.
-_SCANNER_ASSIGN_ANCHOR: Final[re.Pattern[str]] = re.compile(
-    r"(?:aws_secret|secret_access_key|accountkey=|sharedaccesskey=|sharedaccesssignature=)",
-    re.IGNORECASE,
-)
-_SCANNER_CONTEXT_ANCHOR: Final[re.Pattern[str]] = re.compile(
-    r"(?:mysql|sshpass|curl|setx|openssl|define|value[\"']?[ \t]{0,8}[:=]|"
-    r"jwt\.|bcrypt|hmac|cipher|fernet|pbkdf2|scrypt|_password|password_|sign_?in|authenticate|"
-    r"basic_?auth|(?:mot de passe|cl[eé] api)[ \t]|[=!]=|cookie|requirepass|masterauth|"
-    r"(?:password|passwd|passphrase|secret|token|mdp|key)[ \t]{1,16}\S|"
-    r"^[^:\s]{1,253}:(?:[0-9]{4,5}|\*):|login|redis-cli|htpasswd|sudo|identified[ \t]+by|"
-    r"set_?(?:password|secret|api_?key|token|mot_?de_?passe)|"
-    r"connect|cred|%22|ldap|mongo|rootpw|bindpw|securestring|smbclient|lftp|psk[ \t]{0,4}=|"
-    r"set_?var|assword|create_(?:super)?user|pdo\(|insert[ \t]+into|"
-    r"useradd|usermod|ssh-keygen|zip|7z|psexec|net[ \t]+use|keytool|"
-    r"passphrase|aws[ \t]|passwd|kinit|cryptsetup|--password|"
-    r"(?<![a-z])pw[\"'\])]{0,3}[ \t]{0,4}[!:=]|"
-    r"mot de passe|passcode|wi-?fi|wpa|psw|(?<![a-z])pswd|case[ \t]|"
-    r"sp_addlogin|auth_basic|"
-    r"sign_?with|signedstring|tochararray|ftp|sequelize|rdesktop|xfreerdp|base64|"
-    r"acc[eè]s|compte|connexion|--user|getconnection|@(?:tcp|unix)?\(|alias|snmp|<<<|"
-    r"\((?:mdp|pw)\)|users|accounts|logins|identifiants|comptes|cargo|rabbitmq|rclone|"
-    r"identified|setenv|xh[ \t]|https?[ \t]|[ \t]--?u(?:ser(?:name)?)?[ \t=]|"
-    r"(?:pass|pwd|secret|token|key|mdp)[^\r\n]{0,60}[\"'?>`]|[\"'][^\r\n]{1,40}(?:pass|mdp)|"
-    r"(?:pass|pwd|secret|token|key|mdp|jeton|auth|cle)[A-Za-z0-9_.-]{0,48}[\"'\\\[\]*]{0,4}"
-    r"[ \t]{0,8}[:=({\n><]|<<<|://:)",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
 _DIGIT: Final[re.Pattern[str]] = re.compile(r"[0-9]")
 #: Les autres règles exigent un chiffre dans la valeur : sans chiffre, inutile
 #: de les parcourir.
 _RULES_WITHOUT_DIGIT: Final[tuple[_ScannerRule, ...]] = tuple(
-    rule for rule in _MASKING_SCANNER_RULES if "{0,256}[0-9])" not in rule.regex
+    rule
+    for rule in _MASKING_SCANNER_RULES
+    if "{0,256}[0-9])" not in rule.regex and "{0,64}[0-9])(?=" not in rule.regex
 )
 
 #: Forme sans laquelle la règle ne peut pas aboutir : bien moins coûteuse à
@@ -1103,21 +1055,12 @@ _RULE_SHAPES: Final[dict[str, re.Pattern[str]]] = {
 
 
 def _scanner_signature_matches(text: str) -> list[_Match]:
-    """Réutilise directement le registre de signatures du scanner (O(n), 1 passe)."""
+    """Réutilise directement le registre de signatures du scanner (O(n), 1 passe).
+
+    Aucune liste de mots déclencheurs ici : un oubli y laissait partir vers l'IA
+    un secret que le scanner, lui, voyait. Les ``keywords`` des règles suffisent.
+    """
     if not text:
-        return []
-    has_prefix = _SCANNER_FAST_ANCHOR.search(text) is not None
-    has_assign = (
-        not has_prefix
-        and ("=" in text or ":" in text)
-        and _SCANNER_ASSIGN_ANCHOR.search(text) is not None
-    )
-    has_context = (
-        not has_prefix
-        and not has_assign
-        and _SCANNER_CONTEXT_ANCHOR.search(text) is not None
-    )
-    if not has_prefix and not has_assign and not has_context:
         return []
     lowered: str | None = None
     found: list[_Match] = []

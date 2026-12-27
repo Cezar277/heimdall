@@ -12,6 +12,7 @@ from itertools import accumulate
 
 from heimdall.scanner.entropy import shannon_entropy
 from heimdall.scanner.errors import ScanError
+from heimdall.scanner.letter_pairs import common_pair_share
 from heimdall.scanner.limits import MAX_TOKEN_LENGTH
 from heimdall.scanner.signatures import SignatureMatch, find_signature_matches
 
@@ -42,6 +43,16 @@ _LOWER_WORD = re.compile(r"[a-z]{5,}")
 _LOWER_DIGITS = (0.1, 0.5)
 # Une empreinte hexadécimale précédée d'une ou deux lettres reste une empreinte.
 _HEX_AFFIX = 2
+# Jetons de 20 à 64 caractères dont les paires de lettres ne sont pas celles de
+# mots : seuil abaissé à 3,6 bits (au défaut).
+_UNUSUAL_MAX = 64
+_UNUSUAL_ADJUSTMENT = 0.9
+_UNUSUAL_PAIR_SHARE = 0.6
+_DIGIT_GROUPS = re.compile(r"[0-9]+")
+# En-tête JWT public (`{"alg":…`, `{"typ":…`) ou remplissage par un même caractère.
+_NOT_RANDOM = re.compile(r"eyJ(?:hbGci|0eXAi)|.*(.)\1{5}", re.DOTALL)
+# Un numéro de quatre chiffres reste possible s'il n'est pas seul.
+_NUMBER_GROUPS = 4
 _SCAN_ERROR = "scan impossible : entrée non analysable"
 
 # Un caractère sentinelle au-delà du plafond : refus avant calcul d'entropie.
@@ -210,8 +221,25 @@ def _word_share(pattern: re.Pattern[str], value: str) -> float:
     return sum(len(word.group()) for word in pattern.finditer(value)) / len(value)
 
 
+def _has_unusual_pairs(value: str) -> bool:
+    """Vrai si le jeton mêle chiffres et lettres sans ressembler à des mots."""
+    groups = len(_DIGIT_GROUPS.findall(value))
+    return (
+        SHORT_TOKEN_MIN <= len(value) <= _UNUSUAL_MAX
+        and groups >= _RANDOM_MIN_DIGITS
+        and "/" not in value
+        and _HEX.fullmatch(value, _HEX_AFFIX) is None
+        and (groups >= _NUMBER_GROUPS or _NUMBER.search(value) is None)
+        and _INTEGRITY.match(value) is None
+        and _NOT_RANDOM.match(value) is None
+        and common_pair_share(value) <= _UNUSUAL_PAIR_SHARE
+    )
+
+
 def _random_adjustment(value: str) -> float:
     """Baisse du seuil base64 pour un jeton court d'aspect aléatoire, sinon 0."""
+    if _has_unusual_pairs(value):
+        return _UNUSUAL_ADJUSTMENT
     digits = sum(char.isdigit() for char in value)
     if digits < _RANDOM_MIN_DIGITS:
         return 0.0
@@ -327,7 +355,13 @@ def _entropy_matches(
             and any(char.islower() for char in value) and any(char.isupper() for char in value)
             and any(char.isdigit() for char in value)
         ):
-            threshold = max(0.0, threshold - config.short_token_adjustment)
+            threshold = max(
+                0.0,
+                threshold - max(
+                    config.short_token_adjustment,
+                    _random_adjustment(value) if config.short_token_adjustment > 0 else 0.0,
+                ),
+            )
         elif not hexadecimal and config.short_token_adjustment > 0:
             threshold = max(0.0, threshold - _random_adjustment(value))
         if shannon_entropy(value.encode("ascii")) >= threshold:

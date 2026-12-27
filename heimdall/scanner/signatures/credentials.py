@@ -69,6 +69,20 @@ _CORE = (
     r"(?:pass(?:word|wd|phrase|code)|pwd|(?<![a-z])mdp(?![a-z])|secret(?!ary)|token(?!iz)"
     r"|api[_-]?key)"
 )
+# Valeur mêlant lettres et chiffres. Seule, elle ne distingue pas un mot de passe
+# d'un identifiant : `bob:soleil42bleu` a la forme de `branch:fix42login`.
+_WEAK_VALUE = (
+    r"(?![0-9a-f]{1,64}(?![^\s\"',;:|)]))"
+    r"(?=[^\s\"',;:|]{0,64}[0-9])(?=[^\s\"',;:|]{0,64}[A-Za-z])"
+    r"[^\s\"'`,;:<>(){}\[\]/\\=|]{8,64}"
+)
+# Avec un signe que les identifiants n'emploient pas, la forme devient parlante.
+_MARKED_VALUE = r"(?![$%^&])(?=[^\s\"',;:|]{1,64}[!$^&%])" + _WEAK_VALUE
+_ACCOUNT = (
+    r"(?:admin(?:istrat(?:or|eur))?|root|user[0-9]{0,3}|utilisateur|bob|alice|test|guest|demo"
+    r"|sa|postgres|mysql|oracle|deploy|ubuntu|operator|service|support|dev)"
+)
+_EMAIL = r"[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4}"
 _PATH_COMPONENT = r"[A-Za-z0-9_.-][A-Za-z0-9_. -]*"
 _FILE_REFERENCE: Final[re.Pattern[str]] = re.compile(
     r"(?:(?:\.\.?|~|\.config|\.ssh)[\\/]|[A-Za-z]:[\\/]"
@@ -683,7 +697,7 @@ RULES: Final[tuple[Rule, ...]] = (
             r"|create_?(?:de)?cipher(?:iv)?|cookie_?parser|fernet|pbkdf2(?:_?sync|_hmac)?"
             r"|scrypt(?:_?sync)?|check_?password(?:_hash)?|generate_password_hash|make_password"
             r"|sign_?with|signed_?string|(?<=\.)load(?=\([^\r\n]{1,300}toCharArray)"
-            r"|password_(?:verify|hash)|log_?in|sign_?in|authenticate|basic_?auth)\("
+            r"|(?<=wifi\.)begin|(?<![a-z])crypt|password_(?:verify|hash)|log_?in|sign_?in|authenticate|basic_?auth)\("
             r"[^\r\n\"'`]{0,120}(?:[\"'][^\"'\r\n]{0,64}[\"'][^\r\n\"'`]{0,40}){0,2}?b?[\"'`]"
             r"(?!(?:S?CRAM|PBKDF2|HMAC|AES|SHA|RSA|DES|CHACHA|BCRYPT|ARGON2)[-_:0-9]|\$[0-9a])"
             rf"(?P<value>{_MIXED}[^\"'`\s]{{8,256}})[\"'`]"
@@ -951,7 +965,13 @@ RULES: Final[tuple[Rule, ...]] = (
             r"[ \t]{1,4}|snmp-server[ \t]{1,4}community[ \t]{1,4}"
             r"|docker[ \t]{1,4}secret[ \t]{1,4}create[^\r\n<]{0,100}<<<[ \t]{0,4}"
             r"|(?:xfreerdp|rdesktop)[^\r\n]{0,200}[ \t][-/]p[: \t]"
-            r"|su[ \t][^\r\n<]{0,100}<<<[ \t]{0,4})"
+            r"|su[ \t][^\r\n<]{0,100}<<<[ \t]{0,4}"
+            r"|pre-shared-key[ \t]{1,4}(?:ascii-text[ \t]{1,4})?"
+            r"|(?:tacacs|radius)[^\r\n]{0,60}[ \t]key[ \t]{1,4}(?:[0-9][ \t]{1,4})?"
+            r"|(?:user|login|compte)[ \t:=]{1,4}[\w.@-]{1,40}[ \t,;]{1,4}pwd[ \t]{1,8})"
+            r"|(?:auth|become)_?pass[ \t=]{1,8}"
+            r"|(?<![a-z])(?:mdp|pwd|mot de passe|password)[ \t]{1,4}[\w.@-]{1,40}"
+            r"[ \t]{0,4}[-=]>[ \t]{0,4}"
             r"|(?:password|mot de passe|mdp|secret|token)[ \t]{0,4}"
             r"\([^()\r\n]{1,30}\)[ \t]{0,4}[:=]"
             r"[ \t]{0,4}"
@@ -967,7 +987,7 @@ RULES: Final[tuple[Rule, ...]] = (
         keywords=(
             *("pass", "secret", "token", "key", "--user", "acc", "login", "compte", "connexion"),
             *("mdp", "7z", "alias", "snmp", "<<<", "rdp", "rdesktop", "jeton", "clé", "masterauth"),
-            "bindpw",
+            *("bindpw", "pre-shared-key", "tacacs", "radius", "pwd"),
         ),
     ),
     make_rule(
@@ -990,11 +1010,81 @@ RULES: Final[tuple[Rule, ...]] = (
         regex=(
             rf"(?i){_CORE}[A-Za-z0-9_-]{{0,24}}[\"'\])]{{0,3}}"
             r"(?:[^\r\n\"'`;]|\"\"|''){1,40}[\"']"
-            rf"(?!0123|[^\s\"']{{0,200}}\.html){_MIXED}(?P<value>[^\s\"'`\\\[\]]{{8,256}})[\"']"
+            rf"(?!0123|/[A-Za-z0-9_{{}}:.-]{{1,40}}/|[^\s\"']{{0,200}}\.html){_MIXED}(?P<value>[^\s\"'`\\\[\]]{{8,256}})[\"']"
         ),
         finding_type="credential",
         positive='page.fill("#password", "' + "FAKE!only#42" + '")',
         negative='page.fill("#password", "obligatoire")',
         keywords=("pass", "pwd", "mdp", "secret", "token", "key"),
+    ),
+    # Comptes sans aucun nom sensible : la valeur doit porter un signe distinctif,
+    # sauf après une adresse (`adresse:valeur`, forme des listes de comptes).
+    make_rule(
+        id="context_bare_account",
+        description="Ligne `utilisateur:valeur` sans nom sensible.",
+        regex=(
+            r"(?m)^[ \t]{0,8}(?:[-*|][ \t]{1,4})?"
+            rf"(?:{_EMAIL}:|(?:{_ACCOUNT}|{_EMAIL})(?:[:,;/]|[ \t]{{1,8}}(?:[/|][ \t]{{1,8}})?)"
+            r"(?![$%^&])(?=[^\s\"',;:|]{1,64}[!$^&%]))"
+            rf"(?P<value>{_WEAK_VALUE})[ \t]*\|?[ \t]*\r?$"
+        ),
+        finding_type="credential",
+        positive="bob@exemple.fr:" + "FAKEonly42x",
+        negative="branch:fix42login",
+    ),
+    make_rule(
+        id="context_account_pair",
+        description="Compte courant suivi d'une valeur dans un littéral ou un couple.",
+        regex=(
+            rf"(?i:[\"'](?:{_ACCOUNT}|{_EMAIL}))"
+            r"(?::|[\"'][ \t]{0,4}(?:,|=>|:|and|et|with|avec)[ \t]{0,4}b?[\"'])"
+            rf"(?P<value>{_MARKED_VALUE})[\"']"
+        ),
+        finding_type="credential",
+        positive="('admin', '" + "FAKE!only42x" + "')",
+        negative="('admin', 'route2panel')",
+    ),
+    make_rule(
+        id="context_hashed_literal",
+        description="Littéral d'aspect mot de passe passé à une fonction de hachage.",
+        regex=(
+            r"(?i)(?<![a-z0-9])(?:sha_?(?:1|224|256|384|512)|md5|blake2[bs]|scrypt|bcrypt"
+            r"|pbkdf2\w{0,16}|argon2\w{0,4})"
+            r"(?:\.(?:new|hash|create|sum|hashpw|digest)|_hex|sum|hex)?(?:Sync)?\([ \t]{0,4}"
+            r"(?:(?:\[\]byte|utf8|str2bytes|Buffer\.from)\()?b?[\"']"
+            r"(?-i:(?P<value>" + _MARKED_VALUE + r"))[\"']"
+        ),
+        finding_type="credential",
+        positive="hashlib.sha256(b'" + "FAKE!only42x" + "')",
+        negative="hashlib.sha256(b'TestFixture2026')",
+        keywords=("sha", "md5", "blake2", "crypt", "pbkdf2", "argon2"),
+    ),
+    make_rule(
+        id="context_session_cookie",
+        description="Cookie de session écrit en clair.",
+        regex=(
+            r"(?i)cookies?[\"']?[ \t]{0,4}[:=,(][^\r\n]{0,200}?(?<![a-z])"
+            r"(?:(?:php|j|asp\.net_|connect\.)?sess(?:ion)?(?:_?id)?|sid|auth|jwt|remember\w{0,16})"
+            r"[\"']?[=:][ \t]{0,4}[\"']?(?-i:(?P<value>" + _WEAK_VALUE + r"))(?=$|[\s\"';,)])"
+        ),
+        finding_type="credential",
+        positive="Cookie: session=" + "FAKEonly42x" + "; a=b",
+        negative="Cookie: session=obligatoire; a=b",
+        keywords=("cookie",),
+    ),
+    make_rule(
+        id="context_test_case",
+        description="Valeur d'un cas de test dont un paramètre est un mot de passe.",
+        regex=(
+            r"(?i)(?:TestCase|InlineData|CsvSource|DataRow|parametrize)[^\r\n]{0,160}[\"', ]"
+            r"(?-i:(?P<value>" + _WEAK_VALUE + r"))[\"']"
+            r"(?=[^\r\n]{0,240}(?:password|passwd|pwd(?=[\"',)])|mdp|mot_?de_?passe))"
+        ),
+        finding_type="credential",
+        positive='[TestCase("x1", "'
+        + "FAKEonly42x"
+        + '")] public void ConnexionRefusee(string compte, string password)',
+        negative='[TestCase("x1", "obligatoire")] void Login(string a, string b)',
+        keywords=("testcase", "inlinedata", "csvsource", "datarow", "parametrize"),
     ),
 )

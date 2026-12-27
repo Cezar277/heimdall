@@ -396,6 +396,22 @@ tests : c'est pourquoi le test relit **aussi** la liste des mots-clés
 (`test_keywords_are_a_context_filter`) et que la règle ne déclare que des
 noms qu'elle reconnaît effectivement.
 
+## Comptes sans nom sensible
+
+`bob:soleil42bleu` a exactement la forme de `branch:fix42login`. Sans autre indice,
+le scanner ne tranche donc que si la valeur porte un signe étranger aux identifiants
+(`!`, `$`, `&`, `%`, `^`), en plus de lettres et de chiffres :
+
+- `context_bare_account` : ligne entière `compte:valeur` (aussi `,`, `;`, `/`, espace)
+  où le compte est courant (`admin`, `root`, `bob`...) ou une adresse. La forme
+  `adresse@domaine:valeur` est signalée même sans signe distinctif ;
+- `context_account_pair` : même chose dans un couple de littéraux ;
+- `context_hashed_literal` : littéral passé à une fonction de hachage.
+
+Deux règles ont un indice et acceptent toute valeur de 8 caractères ou plus mêlant
+lettres et chiffres : `context_session_cookie` (cookie de session) et
+`context_test_case` (cas de test dont un paramètre est un mot de passe).
+
 ## Limites explicites
 
 - Pas de parcours de dépôt ni d'exclusion : le moteur reçoit une cible déjà

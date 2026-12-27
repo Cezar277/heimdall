@@ -21,8 +21,23 @@ le jeton mêle les trois classes, porte au moins deux chiffres et n'est pas fait
 de mots (moins de 50 % de ses caractères), ce qui écarte `xmlSecKeyDataX509`,
 et n'a pas quatre chiffres de suite (`CVE-2021-39182`).
 Une suite de 24 à 64 minuscules et chiffres, ni hexadécimale ni faite de mots,
-bénéficie de 0,8 bit. Sur des tirages uniformes, la détection sans aucun nom
-devant passe d'environ 5 % à 70 % à 24 caractères et de 70 % à 90 % à 32.
+bénéficie de 0,8 bit.
+
+Dernier critère, de 20 à 64 caractères : les paires de lettres
+(`heimdall/scanner/letter_pairs.py`). Un identifiant est fait de mots, donc de
+paires courantes (`er`, `on`, `st`) ; un tirage aléatoire en compte bien moins. Si au
+plus 60 % des paires sont courantes, avec au moins deux groupes de chiffres, le
+seuil descend de 0,9 bit (3,6 au défaut). Sont écartés : jetons avec `/`, en-têtes
+JWT publics, empreintes SRI, remplissages et nombres de quatre chiffres isolés.
+
+Détection mesurée sur 500 tirages uniformes, sans aucun nom devant :
+
+| Longueur | Lettres mixtes + chiffres | Minuscules + chiffres |
+| --- | --- | --- |
+| 20 | 90 % | 64 % |
+| 24 | 86 % | 91 % |
+| 32 | 97 % | 92 % |
+
 Les autres longueurs et l'hexadécimal conservent leurs seuils. La correction peut être désactivée
 avec `short_token_adjustment=0` ; un seuil base64 de 6 reste trop élevé
 pour ces petits échantillons même avec la correction. Ce filet peut produire
@@ -147,18 +162,19 @@ Mesure reproductible sur le corpus T21, oracle inchangé (34 cas, dont
 
 | Périmètre | VP | FP | FN | Précision | Rappel |
 | --- | --- | --- | --- | --- | --- |
-| `core` (sans obfuscations) | 10 | 8 | 0 | 0,5556 | 1,00 |
-| `all` | 12 | 8 | 4 | 0,60 | 0,75 |
+| `core` (sans obfuscations) | 10 | 14 | 0 | 0,4167 | 1,00 |
+| `all` | 14 | 14 | 2 | 0,50 | 0,875 |
 
-Huit fausses alertes sur les 18 non-secrets (UUID, SHA-256, commit et intégrité,
-dans chaque langage). Le seuil de précision de 90 % de `measure_trap.py`
+Quatorze fausses alertes : UUID, SHA-256, commit et intégrité, noms sensibles avec
+`changeme` ou un mock, et un fragment de clé reconstruite, dans chaque langage. Le seuil de précision de 90 % de `measure_trap.py`
 reste inchangé : cette commande retourne **1**, car ce critère T21 n'est
 plus satisfait sans l'allowlist. L'oracle n'est ni modifié ni filtré et le
 test de régression vérifie ces comptes exacts ; une suite pytest verte ne
 signifie donc pas que le seuil de précision T21 est atteint.
 Les deux chaînes encodées sont
-repérées par leur entropie sans décodage. Les quatre cas restants sont les
-concaténations et reconstructions de variables Python/JavaScript ; aucun
+repérées par leur entropie sans décodage, et les deux concaténations par leur
+plus long fragment. Les deux cas restants sont les reconstructions de variables
+Python/JavaScript ; aucun
 interpréteur de code ni analyse de flux n'est ajouté. Le rappel global
 précédent était de 0,625 (10/16). Ces chiffres portent sur ce corpus, pas
 sur tous les dépôts possibles.
@@ -171,7 +187,7 @@ rendent `[]`, sans `ScanError`. Le secret reste reconstructible par suppression
 des séparateurs : le scanner ne réalise pas cette reconstruction. Ce cas est
 figé explicitement dans les tests et appartient à la même famille de limites
 que la concaténation/reconstruction de variables. Il n'est pas ajouté à l'oracle
-T21 ; ses quatre faux négatifs et les métriques ci-dessus restent distincts.
+T21 ; ses deux faux négatifs et les métriques ci-dessus restent distincts.
 
 ## Corrections demandées dans les commentaires de #23
 
