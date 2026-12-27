@@ -7,7 +7,7 @@ name = "heimdall"
 version = "0.1.0"
 description = "Heimdall: 100 % local DevSecOps sentry. Deterministic secret interception, local agentic remediation (MCP/Ollama), encrypted on-premise vault sync."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [
   { name = "Ardhaljian Cezar" },
@@ -22,12 +22,15 @@ classifiers = [
   "Intended Audience :: Developers",
   "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Security",
 ]
 dependencies = [
   # --- Runtime (versions verrouillées, voir docs/adr/002-stack-python.md) ---
-  "fastapi==0.162.5",       # API du Vault (#25). Dernière version compatible Python 3.10
+  "fastapi==0.162.5",       # API du Vault (#25)
   "pydantic==2.14.4",       # Modèles + génération OpenAPI comparée au contrat (#15)
   "pydantic-settings==2.15.0", # Settings via variables d'environnement (#25)
   "uvicorn==0.54.0",        # Serveur ASGI du Vault (#25), réseau privé + TLS uniquement
@@ -37,7 +40,7 @@ dependencies = [
   "argon2-cffi==25.1.0",    # Dérivation/hachage côté Vault — import confiné à heimdall/vault/crypto.py
   "httpx==0.29.0",          # Client HTTP (tests ASGI + futur client Vault avec verify obligatoire)
   "typer==0.29.1",          # CLI `heimdall` (Typer au-dessus de Click)
-  "tomli==2.5.0",            # lecture TOML (détection projet) sur Python 3.10 ; pin inconditionnel pour --require-hashes
+  "tomli==2.5.0",            # conservé pour compatibilité lock/tests (tomllib stdlib utilisé sur Python >= 3.11)
 ]
 
 [project.optional-dependencies]
@@ -81,7 +84,7 @@ markers = ["llm: preuve manuelle avec Ollama local (HEIMDALL_RUN_LLM_TESTS=1)"]
 
 # --- ruff: lint + format ---
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 # tests/contracts/ est gouverné par #14/#15/#16 (fixture + schémas gelés) :
 # T17 ne le reformate ni ne le relinte (preuves SAMM module + ligne stables).
@@ -104,7 +107,7 @@ ignore = ["S101"]  # assert autorisé dans les tests
 # --- mypy : typage strict sur le paquet ET la fixture de contrat ---
 # (le gel ruff format de tests/contracts/ reste justifié en ADR-002).
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 strict = true
 warn_unused_ignores = true
 show_error_codes = true

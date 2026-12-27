@@ -19,12 +19,8 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
-
-try:  # Python 3.11+
-    import tomllib  # type: ignore[import-not-found]
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
 
 RACINE = Path(__file__).resolve().parents[1]
 LOCK_DEV = RACINE / "requirements.lock"

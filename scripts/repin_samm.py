@@ -44,7 +44,7 @@ from pathlib import Path, PurePosixPath
 DEPOT_ATTENDU: tuple[str, str] = ("Cezar277", "heimdall")
 
 #: Fiche de preuves par défaut.
-FICHE_DEFAUT: Path = Path("docs/t22-samm.md")
+FICHE_DEFAUT: Path = Path("docs/internal/t22-samm.md")
 
 #: Permalien GitHub vers un fichier, avec son ancre de lignes optionnelle.
 PERMALIEN = re.compile(

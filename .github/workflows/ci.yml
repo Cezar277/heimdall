@@ -1,7 +1,8 @@
 name: CI Security & Quality
 
 # Ce workflow ne tourne volontairement PAS à chaque push de branche (#20) :
-# quota GitHub et bruit contenus. Les déclencheurs, tous explicites :
+# quota GitHub et bruit contenus. Seule la recherche de secrets, courte, voit
+# chaque branche poussée (`secret-scan.yml`). Les déclencheurs, tous explicites :
 #   1. issue_comment : commenter `/ci` (commande seule ou suivie d'un espace /
 #      saut de ligne) sur une PR non issue d'un fork, par un collaborateur de
 #      confiance, lance la CI complète — modèle /oc.
@@ -232,6 +233,26 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Avant toute exécution de code de la PR, et avec le scanner, le script et
+      # l'allowlist de la base : une PR ne peut pas affaiblir son propre contrôle.
+      # HEAD^1 est la base du commit de merge ; sur `main`, l'état avant le push.
+      - name: Auto-scan Heimdall des commits (nouveaux secrets)
+        env:
+          BASE_REF: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
+          PYTHONSAFEPATH: "1"
+        run: |
+          base="$(git rev-parse --verify "$BASE_REF^{commit}")"
+          tool="$RUNNER_TEMP/heimdall-base"
+          git worktree add --quiet --detach "$tool" "$base"
+          if [ ! -f "$tool/scripts/ci_self_scan.py" ]; then
+            echo "::warning::La base n'a pas encore l'auto-scan : version de la PR utilisée."
+            git -C "$tool" checkout --quiet --detach "$(git rev-parse HEAD)"
+          fi
+          python3 -m venv "$RUNNER_TEMP/scan-venv"
+          "$RUNNER_TEMP/scan-venv/bin/pip" install --quiet --require-hashes -r "$tool/requirements-runtime.lock"
+          PYTHONPATH="$tool" "$RUNNER_TEMP/scan-venv/bin/python" "$tool/scripts/ci_self_scan.py" --base "$base" --root .
+          git worktree remove --force "$tool"
+
       - name: Install (requirements.lock, hashes SHA-256)
         run: |
           rm -rf .venv-ci
@@ -247,6 +268,9 @@ jobs:
 
       - name: SAST (bandit)
         run: .venv-ci/bin/bandit -r heimdall scripts docker -q
+
+      - name: Benchmark détection secrets (seuil >= 95 %)
+        run: .venv-ci/bin/python -m pytest tests/test_secret_detection_benchmark.py -q
 
       - name: Tests + couverture >= 85 %
         run: >-

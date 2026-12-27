@@ -1,0 +1,216 @@
+name: Heimdall Secret Scan
+description: Local-first deterministic secret scanner (zero network egress at runtime).
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  path:
+    description: Path of the Git repository to scan.
+    required: false
+    default: "."
+  diff-base:
+    description: Git base ref for differential commit scanning (e.g. origin/main). Requires full history (fetch-depth 0).
+    required: false
+    default: ""
+  format:
+    description: Output format (text, json, or sarif).
+    required: false
+    default: "sarif"
+  output-file:
+    description: Filename (written inside a private directory in RUNNER_TEMP, never inside the scanned repository) for the JSON/SARIF report.
+    required: false
+    default: "heimdall-results.sarif"
+  baseline:
+    description: Optional path to a Heimdall baseline file stored OUTSIDE the scanned repo (CWE-345). Requires a shared snippet-hmac-key to match fingerprints across CI runs.
+    required: false
+    default: ""
+  snippet-hmac-key:
+    description: Optional 64-hex-char HMAC key (HEIMDALL_SNIPPET_HMAC_KEY) so baseline fingerprints match across ephemeral CI runners.
+    required: false
+    default: ""
+  config:
+    description: Optional path to an external allowlist configuration file (outside the scanned repo).
+    required: false
+    default: ""
+  no-allowlist:
+    description: Disable the deterministic allowlist.
+    required: false
+    default: "true"
+  strict:
+    description: Fail (exit 2) on excluded content (binaries, oversized files).
+    required: false
+    default: "false"
+
+outputs:
+  exit-code:
+    description: Heimdall exit code (0 clean, 1 findings, 2 tooling error).
+    value: ${{ steps.scan.outputs.exit-code }}
+  report-file:
+    description: Path to the written report file inside RUNNER_TEMP (when format is json or sarif).
+    value: ${{ steps.scan.outputs.report-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python 3.12
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+
+    - name: Install Heimdall (verified hashes)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        python3 -m venv "$RUNNER_TEMP/heimdall-venv"
+        "$RUNNER_TEMP/heimdall-venv/bin/pip" install --require-hashes -r "$ACTION_PATH/requirements-runtime.lock"
+        "$RUNNER_TEMP/heimdall-venv/bin/pip" install --no-deps --no-build-isolation "$ACTION_PATH"
+
+    - name: Run Heimdall scan
+      id: scan
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        DIFF_BASE: ${{ inputs.diff-base }}
+        OUT_FORMAT: ${{ inputs.format }}
+        OUT_FILE: ${{ inputs.output-file }}
+        BASELINE_FILE: ${{ inputs.baseline }}
+        INPUT_SNIPPET_HMAC_KEY: ${{ inputs.snippet-hmac-key }}
+        CONFIG_FILE: ${{ inputs.config }}
+        NO_ALLOWLIST: ${{ inputs.no-allowlist }}
+        STRICT_MODE: ${{ inputs.strict }}
+      run: |
+        "$RUNNER_TEMP/heimdall-venv/bin/python" -I - <<'PY'
+        import os
+        import secrets
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        def write_github_outputs(pairs: dict[str, str]) -> None:
+            gh_out = os.environ.get("GITHUB_OUTPUT", "")
+            if not gh_out:
+                return
+            delim = f"EOF_HEIMDALL_{secrets.token_hex(16)}"
+            with open(gh_out, "a", encoding="utf-8") as handle:
+                for key, value in pairs.items():
+                    if any(ch in value for ch in ("\r", "\n", "\x00")):
+                        raise ValueError("invalid control character in output value")
+                    handle.write(f"{key}<<{delim}\n{value}\n{delim}\n")
+
+        def fail(msg: str) -> "None":
+            sys.stderr.write(f"heimdall action error: {msg}\n")
+            write_github_outputs({"exit-code": "2"})
+            raise SystemExit(2)
+
+        def reject_ctrl(name: str, value: str) -> str:
+            if any(ch in value for ch in ("\r", "\n", "\x00")):
+                fail(f"invalid control character in {name}")
+            return value
+
+        runner_temp_raw = reject_ctrl("RUNNER_TEMP", os.environ.get("RUNNER_TEMP", ""))
+        if not runner_temp_raw:
+            fail("RUNNER_TEMP is required")
+        runner_temp = Path(runner_temp_raw).resolve(strict=True)
+
+        scan_path = reject_ctrl("path", os.environ.get("SCAN_PATH", "."))
+        diff_base = reject_ctrl("diff-base", os.environ.get("DIFF_BASE", ""))
+        out_format = reject_ctrl("format", os.environ.get("OUT_FORMAT", "sarif"))
+        out_file = reject_ctrl("output-file", os.environ.get("OUT_FILE", "heimdall-results.sarif"))
+        baseline_file = reject_ctrl("baseline", os.environ.get("BASELINE_FILE", ""))
+        hmac_key = reject_ctrl("snippet-hmac-key", os.environ.get("INPUT_SNIPPET_HMAC_KEY", ""))
+        config_file = reject_ctrl("config", os.environ.get("CONFIG_FILE", ""))
+        no_allowlist = os.environ.get("NO_ALLOWLIST", "true")
+        strict_mode = os.environ.get("STRICT_MODE", "false")
+
+        if out_format not in {"text", "json", "sarif"}:
+            fail("format must be text, json, or sarif")
+
+        # Reject option-like or non-directory scan paths before invoking CLI.
+        if not scan_path or scan_path.startswith("-"):
+            fail("path must be a valid repository directory, not an option")
+        scan_dir = Path(scan_path)
+        if not scan_dir.is_dir():
+            fail("path must point to an existing directory")
+        if not (scan_dir / ".git").exists():
+            # Verify via parent git repository only if it is a subdirectory? No: require valid repo root.
+            fail("path must be a valid Git repository root")
+
+        # Prepare report file strictly inside a private RUNNER_TEMP directory (never in workspace, never following symlinks).
+        report_path: Path | None = None
+        report_fd: int | None = None
+        if out_format in {"sarif", "json"}:
+            if not out_file:
+                fail("output-file must not be empty for json/sarif format")
+            workspace_real = Path(os.environ.get("GITHUB_WORKSPACE") or os.getcwd()).resolve(strict=True)
+            out_candidate = Path(out_file)
+            if out_candidate.is_absolute():
+                # Must stay inside RUNNER_TEMP, outside workspace, with no symlink component.
+                cur = Path(out_candidate.anchor)
+                for part in out_candidate.parts[1:]:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        fail("output-file must not traverse or target a symlink")
+                parent_real = out_candidate.parent.resolve(strict=True)
+                if not parent_real.is_relative_to(runner_temp) or parent_real.is_relative_to(workspace_real):
+                    fail("absolute output-file must reside inside RUNNER_TEMP and outside workspace")
+                report_path = parent_real / out_candidate.name
+            else:
+                if (
+                    out_file in {".", ".."}
+                    or "/" in out_file
+                    or "\\" in out_file
+                    or out_file.startswith("-")
+                ):
+                    fail("relative output-file must be a plain filename without path separators")
+                private_dir = Path(tempfile.mkdtemp(prefix="heimdall-report-", dir=str(runner_temp)))
+                os.chmod(private_dir, 0o700)
+                report_path = private_dir / out_file
+            try:
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                report_fd = os.open(str(report_path), flags, 0o600)
+            except OSError:
+                fail("unable to create report file safely (exists or symlink)")
+
+        env = dict(os.environ)
+        if hmac_key:
+            env["HEIMDALL_SNIPPET_HMAC_KEY"] = hmac_key
+        else:
+            env.pop("HEIMDALL_SNIPPET_HMAC_KEY", None)
+
+        heimdall_bin = str(runner_temp / "heimdall-venv" / "bin" / "heimdall")
+        args = [heimdall_bin, "scan", "--ci", "--format", out_format]
+        if diff_base:
+            args.extend(["--diff", diff_base])
+        if baseline_file:
+            args.extend(["--baseline", baseline_file])
+        if config_file:
+            args.extend(["--config", config_file])
+        elif no_allowlist == "true":
+            args.append("--no-allowlist")
+        if strict_mode == "true":
+            args.append("--strict")
+        args.extend(["--", scan_path])
+
+        outputs: dict[str, str] = {}
+        try:
+            if report_fd is not None and report_path is not None:
+                proc = subprocess.run(args, env=env, stdout=subprocess.PIPE, check=False)
+                with os.fdopen(report_fd, "wb") as handle:
+                    report_fd = None
+                    handle.write(proc.stdout)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                outputs["report-file"] = str(report_path)
+            else:
+                proc = subprocess.run(args, env=env, check=False)
+        finally:
+            if report_fd is not None:
+                os.close(report_fd)
+
+        outputs["exit-code"] = str(proc.returncode)
+        write_github_outputs(outputs)
+        raise SystemExit(proc.returncode)
+        PY

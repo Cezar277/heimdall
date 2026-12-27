@@ -1,0 +1,16 @@
+- id: heimdall-scan
+  name: Heimdall secret scan (staged)
+  description: Scan staged Git blobs for secrets locally with Heimdall (zero network egress).
+  entry: heimdall scan --staged --ci
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit, pre-merge-commit]
+- id: heimdall-scan-strict
+  name: Heimdall secret scan (staged, strict)
+  description: Scan staged Git blobs strictly (fail on binary or oversized files too).
+  entry: heimdall scan --staged --ci --strict
+  language: python
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit, pre-merge-commit]

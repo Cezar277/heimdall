@@ -204,7 +204,7 @@ class InstallGuideTests(unittest.TestCase):
             "curl --cacert secrets/vault_tls_cert.pem",
             "heimdall vault key create --project demo",
             "heimdall scan",
-            "docs/t122-cold-test.md",
+            "docs/internal/t122-cold-test.md",
             "chmod 700 data secrets",
             'chmod 600 "$ENV_TMP"',
             "test ! -L data",
@@ -338,14 +338,14 @@ class CliSnapshotInstallationTests(unittest.TestCase):
 
 class SamnAndPinTests(unittest.TestCase):
     def test_samm_scan_snippet_uses_mktemp(self) -> None:
-        text = (ROOT / "docs" / "t41-samm.md").read_text(encoding="utf-8")
+        text = (ROOT / "docs" / "internal" / "t41-samm.md").read_text(encoding="utf-8")
         self.assertIn("mktemp -d /tmp/heimdall-clean.XXXXXX", text)
         self.assertNotIn("mkdir -p /tmp/heimdall-clean", text)
 
     def test_install_and_samm_pin_the_same_audited_sha(self) -> None:
         sha = "49bb5ccce63a102e1f00a075f1cd6c83dfbe366e"
         install = INSTALL_GUIDE.read_text(encoding="utf-8")
-        samm = (ROOT / "docs" / "t41-samm.md").read_text(encoding="utf-8")
+        samm = (ROOT / "docs" / "internal" / "t41-samm.md").read_text(encoding="utf-8")
         self.assertIn("git checkout t41-audit", install)
         self.assertIn("git rev-parse --short HEAD", install)
         self.assertIn("49bb5ccce63a102e1f00a075f1cd6c83dfbe366e", install)
@@ -355,7 +355,7 @@ class SamnAndPinTests(unittest.TestCase):
     def test_pins_coherence_between_guide_and_samm(self) -> None:
         """Vérifie la cohérence des pins (install.md §2 == mise à jour == t41-samm.md:7)."""
         install = INSTALL_GUIDE.read_text(encoding="utf-8")
-        samm = (ROOT / "docs" / "t41-samm.md").read_text(encoding="utf-8")
+        samm = (ROOT / "docs" / "internal" / "t41-samm.md").read_text(encoding="utf-8")
         shas_install = re.findall(
             r'test "\$\(git rev-parse HEAD\)" = "([0-9a-f]{40})"',
             install,
@@ -385,7 +385,7 @@ class SamnAndPinTests(unittest.TestCase):
 
     def test_samm_cli_snippet_imposes_clean_status_and_snapshot(self) -> None:
         """Vérifie que la SAMM impose status propre + git archive + contrôle SHA_PRE."""
-        samm = (ROOT / "docs" / "t41-samm.md").read_text(encoding="utf-8")
+        samm = (ROOT / "docs" / "internal" / "t41-samm.md").read_text(encoding="utf-8")
         self.assertIn("git status --porcelain", samm)
         self.assertIn("git archive HEAD", samm)
         self.assertIn('SHA_PRE="$(git rev-parse HEAD)"', samm)
@@ -596,7 +596,7 @@ class UidGidGuardTests(unittest.TestCase):
         guide = INSTALL_GUIDE.read_text(encoding="utf-8")
         env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        cold = (ROOT / "docs" / "t122-cold-test.md").read_text(encoding="utf-8")
+        cold = (ROOT / "docs" / "internal" / "t122-cold-test.md").read_text(encoding="utf-8")
         compose = COMPOSE.read_text(encoding="utf-8")
         for doc in (guide, env_example, readme, cold, compose):
             with self.subTest(doc=doc[:40]):
