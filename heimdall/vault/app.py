@@ -72,7 +72,10 @@ import ipaddress
 import logging
 import os
 import re
+import sys
 import unicodedata
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
@@ -122,6 +125,7 @@ from heimdall.vault.database import (
     validate_db_path,
 )
 from heimdall.vault.ratelimit import RateLimiter, SqliteRateLimiter
+from heimdall.vault.server_lock import VaultDbLock
 from heimdall.vault.store import (
     InMemorySecretStore,
     QuotaExceededError,
@@ -2049,12 +2053,25 @@ def create_app(
     docs_url = "/docs" if effective_settings.enable_docs else None
     openapi_url = "/openapi.json" if effective_settings.enable_docs else None
 
+    @asynccontextmanager
+    async def _vault_lifespan(vault_app: FastAPI) -> Any:
+        db_lock: VaultDbLock | None = None
+        if getattr(vault_app.state, "storage_backend", None) == "sqlite":
+            db_lock = VaultDbLock(vault_app.state.db_path, exclusive=False)
+            db_lock.acquire()
+        try:
+            yield
+        finally:
+            if db_lock is not None:
+                db_lock.release()
+
     app = FastAPI(
         title="Heimdall Vault API",
         version="1.0.0",
         docs_url=docs_url,
         redoc_url=None,
         openapi_url=openapi_url,
+        lifespan=_vault_lifespan,
     )
     # Ne jamais journaliser ni sérialiser ``app.state.settings`` : il porte la
     # clé maîtresse (durée de vie du processus) et le pepper d'authentification.
@@ -2159,6 +2176,8 @@ def create_app(
 
 
 _APP_HOLDER: dict[str, FastAPI] = {}
+#: Posé par ``run_server`` seul : TLS et réglages uvicorn viennent d'être imposés.
+_launched_by_run_server: ContextVar[bool] = ContextVar("launched_by_run_server", default=False)
 _app_lock = Lock()
 
 
@@ -2172,13 +2191,38 @@ def get_app() -> FastAPI:
     accidentelle de `vault.db` par un import). La construction (backend SQLite,
     ``vault.db`` 600, pepper éphémère) n'a lieu qu'à l'appel explicite de
     cette factory, donc au démarrage du serveur via `run_server`.
+
+    En production, `run_server` (``heimdall vault serve``) est le point d'entrée :
+    il impose TLS et les réglages uvicorn durcis. Lancée directement
+    (``uvicorn --factory``), la fabrique ne peut pas les vérifier : elle refuse,
+    sauf ``HEIMDALL_VAULT_EXTERNAL_TLS=1`` qui confirme que TLS est terminé en
+    amont **et** qu'uvicorn reçoit ``--no-proxy-headers --no-server-header
+    --no-date-header --limit-concurrency 100`` (#295).
     """
+    # Avant le cache : une application déjà construite ne dispense pas du contrôle.
+    _require_hardened_launch(_require_valid_env_mode())
     if "app" not in _APP_HOLDER:
         with _app_lock:
             if "app" not in _APP_HOLDER:
-                _require_valid_env_mode()
                 _APP_HOLDER["app"] = create_app()
     return _APP_HOLDER["app"]
+
+
+def _require_hardened_launch(env_mode: str) -> None:
+    """Refuse la fabrique nue en production (code 2, message actionnable)."""
+    if (
+        env_mode not in _PRODUCTION_ENV_MODES
+        or _launched_by_run_server.get()
+        or os.environ.get("HEIMDALL_VAULT_EXTERNAL_TLS", "").strip() == "1"
+    ):
+        return
+    print(  # noqa: T201
+        "Erreur : en production, lancer `heimdall vault serve`. Derrière un proxy TLS, "
+        "confirmer avec HEIMDALL_VAULT_EXTERNAL_TLS=1 et les options uvicorn de "
+        "docs/contracts/vault-api.md.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 def _require_valid_env_mode() -> str:
@@ -2230,23 +2274,28 @@ def run_server() -> None:
             "HEIMDALL_VAULT_SSL_CERTFILE et HEIMDALL_VAULT_SSL_KEYFILE. "
             "Le HTTP en clair reste réservé au développement local."
         )
-    uvicorn.run(
-        get_app(),
-        host=server_settings.host,
-        port=server_settings.port,
-        # Épinglé par défaut : le backend mémoire est strictement mono-processus.
-        # Le backend SQLite partage ses buckets (lot #63), mais workers>1 reste une
-        # décision d'exploitation explicite hors de ce lanceur minimal.
-        workers=1,
-        ssl_certfile=server_settings.ssl_certfile,
-        ssl_keyfile=server_settings.ssl_keyfile,
-        proxy_headers=False,
-        forwarded_allow_ips="",
-        server_header=False,
-        date_header=False,
-        limit_concurrency=_UVICORN_LIMIT_CONCURRENCY,
-        timeout_keep_alive=_UVICORN_TIMEOUT_KEEP_ALIVE,
-    )
+    # Remis à zéro même en cas d'échec : sinon la fabrique nue resterait autorisée ensuite.
+    launched = _launched_by_run_server.set(True)
+    try:
+        uvicorn.run(
+            get_app(),
+            host=server_settings.host,
+            port=server_settings.port,
+            # Épinglé par défaut : le backend mémoire est strictement mono-processus.
+            # Le backend SQLite partage ses buckets (lot #63), mais workers>1 reste une
+            # décision d'exploitation explicite hors de ce lanceur minimal.
+            workers=1,
+            ssl_certfile=server_settings.ssl_certfile,
+            ssl_keyfile=server_settings.ssl_keyfile,
+            proxy_headers=False,
+            forwarded_allow_ips="",
+            server_header=False,
+            date_header=False,
+            limit_concurrency=_UVICORN_LIMIT_CONCURRENCY,
+            timeout_keep_alive=_UVICORN_TIMEOUT_KEEP_ALIVE,
+        )
+    finally:
+        _launched_by_run_server.reset(launched)
 
 
 __all__ = [

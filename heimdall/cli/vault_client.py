@@ -29,7 +29,11 @@ from typing import Final, NoReturn
 
 import typer
 
-from heimdall.remediation.naming import is_dangerous_env_var, is_dangerous_exec_env_var
+from heimdall.remediation.naming import (
+    is_dangerous_env_var,
+    is_dangerous_exec_env_var,
+    is_dangerous_storage_env_var,
+)
 from heimdall.vault import atomic
 from heimdall.vault.atomic import (
     _bounded_error_message,
@@ -233,7 +237,7 @@ def _filter_secrets(
     for key, value in secrets.items():
         if key not in target_names:
             continue
-        if is_dangerous_exec_env_var(key):
+        if is_dangerous_storage_env_var(key):
             # Même refus que pull/run : un nom interdit à l'injection ne doit
             # jamais être stocké (secret empoisonné, rotation crue mais
             # inexploitable). Code 2 = validation locale avant tout réseau ;
@@ -267,7 +271,7 @@ def _push_single_secret(
     Retourne ``True`` si le secret a été créé, ``False`` s'il existait déjà
     (409 : avertissement, non écrasé). Les autres erreurs sortent en `Exit`.
     """
-    if is_dangerous_exec_env_var(name):
+    if is_dangerous_storage_env_var(name):
         # Reflet borné et échappé : `_push_single_secret` peut être appelée
         # directement (défense en profondeur) avant tout contrôle de format.
         # Un nom non-str n'est jamais reflété : seul son type est affiché.
@@ -514,7 +518,7 @@ def _pull_secrets_from_vault(  # noqa: PLR0912, PLR0915
     retrieved: dict[str, str] = {}
     total_chars = 0
     for name in target_names:
-        if is_dangerous_exec_env_var(name):
+        if is_dangerous_storage_env_var(name):
             typer.echo(
                 f"Erreur de sécurité : le secret {preview_name(name)!r} "
                 "est une variable système interdite.",
@@ -848,7 +852,13 @@ def vault_run(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     child_env = {
         env_key: env_val
         for env_key, env_val in os.environ.items()
-        if env_key.upper() not in {"HEIMDALL_API_KEY", "HEIMDALL_API_KEY_FILE"}
+        if env_key.upper()
+        not in {
+            "HEIMDALL_API_KEY",
+            "HEIMDALL_API_KEY_FILE",
+            "HEIMDALL_SNIPPET_HMAC_KEY",
+            "HEIMDALL_SNIPPET_HMAC_KEY_FILE",
+        }
         and not env_key.upper().startswith("HEIMDALL_VAULT_")
     }
     child_env.update(injected_secrets)

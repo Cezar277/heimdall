@@ -34,6 +34,7 @@ import stat
 import time
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
+from itertools import accumulate
 from pathlib import Path
 from typing import Final
 
@@ -62,7 +63,14 @@ from heimdall.scanner.gitignore import GitExclusions, _PinnedRoot, collect_git_e
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import _open_flags, _resolve_root
 from heimdall.scanner.limits import MULTILINE_WINDOW
-from heimdall.scanner.policy import ScanSkip, SkipReason, prepare_text, skip_file
+from heimdall.scanner.policy import (
+    ScanSkip,
+    SkipReason,
+    prepare_binary,
+    prepare_text,
+    signatures_only,
+    skip_file,
+)
 from heimdall.scanner.public_digests import (
     PublicDigestKind,
     PublicDigestWarning,
@@ -75,6 +83,7 @@ from heimdall.scanner.signatures import (
     find_signature_matches,
     shift_spans,
 )
+from heimdall.scanner.tabular import MAX_SKIPPED_LINES, column_matches, next_content
 
 
 def _raise_walk_error(_error: OSError) -> None:
@@ -208,6 +217,7 @@ class Scanner:
 
     __slots__ = (
         "_allowlist",
+        "_binary",
         "_hasher",
         "_entropy_config",
         "_files_scanned",
@@ -255,6 +265,7 @@ class Scanner:
         self._max_findings = _checked_bound(max_findings, MAX_FINDINGS)
         self._max_file_bytes = _checked_bound(max_file_bytes, MAX_FILE_BYTES)
         self._skipped_files = skipped_files
+        self._binary: bytes | None = None
         self._skipped: list[ScanSkip] = []
         if type(strict) is not bool:
             raise ValueError("politique de contenu invalide")
@@ -590,6 +601,7 @@ class Scanner:
                 if total > self._max_bytes:
                     raise ScanError(_SCAN_ERROR)
                 if text is None:
+                    findings.extend(self._scan_binary(relative, deadline))
                     continue
                 before_skips = len(self._skipped)
                 text = prepare_text(text, relative, strict=self._strict, skipped=self._skipped)
@@ -930,8 +942,23 @@ class Scanner:
                 raise ScanError(_SCAN_ERROR) from None
         text = decode_text(data, strict=self._strict)
         if text is None:
-            self._skip(relative, "binary")
+            self._binary = data
         return text, len(data)
+
+    def _scan_binary(self, relative: str, deadline: float | None) -> list[Finding]:
+        """Signatures des chaînes imprimables du binaire qui vient d'être lu (#294)."""
+        data, self._binary = self._binary, None
+        if data is None:
+            return []
+        if len(self._skipped) >= self._max_files:
+            raise ScanError(_SCAN_ERROR)
+        before = len(self._skipped)
+        text = prepare_binary(data, relative, strict=self._strict, skipped=self._skipped)
+        if len(self._skipped) == before:
+            self._files_scanned += 1
+        elif self._skipped_files is not None:
+            self._skipped_files.append(relative)
+        return signatures_only(self._scan_text(text, relative, deadline=deadline))
 
     def _scan_text(
         self,
@@ -948,14 +975,19 @@ class Scanner:
         # identique, déjà émise sur la même ligne, est dédupliquée.
         seen: set[tuple[int, str, str]] = set()
         lines = text.splitlines()
+        # Analyse sur toutes les coupures, mais numéro de ligne Git : un saut de
+        # page ou un U+2028 ne doit pas décaler `fix` ni l'allowlist.
+        numbers = accumulate(
+            (piece.endswith("\n") for piece in text.splitlines(keepends=True)), initial=1
+        )
+        columns = column_matches(lines, relative)
         preceding: tuple[SignatureMatch, ...] = ()
-        for index, line in enumerate(lines):
+        for index, (line, line_number) in enumerate(zip(lines, numbers, strict=False)):
             # Contrôle périodique **intra-fichier** : un seul fichier de
             # 1 Mio dense (beaucoup de lignes ou de matches) ne doit pas
             # ignorer la deadline globale du mode arbre.
             if index % 256 == 0 and deadline is not None and time.monotonic() > deadline:
                 raise ScanError(_SCAN_ERROR)
-            line_number = index + 1
             following = self._joined_window(line, lines, index, deadline=deadline)
             current_window = () if following is None else tuple(
                 match for match in find_signature_matches(following[0])
@@ -979,7 +1011,7 @@ class Scanner:
             # Les deux fragments d'un jeton reconnu dans la fenêtre ne doivent
             # pas devenir des candidats entropie indépendants.
             preceding = shift_spans(current_window, -len(line))
-            for match in current_window:
+            for match in (*current_window, *columns.get(index, ())):
                 self._append(
                     findings,
                     seen,
@@ -998,9 +1030,9 @@ class Scanner:
         Au-delà de :data:`MULTILINE_WINDOW` octets, une affectation ou un
         jeton de longueur candidate refuse le scan au lieu d'être ignoré.
         """
-        if index + 1 >= len(lines):
+        following = next_content(line, lines[index + 1 : index + 1 + MAX_SKIPPED_LINES])
+        if following is None:
             return None
-        following = lines[index + 1]
         # Fenêtre en octets UTF-8 (doc 4 Kio), pas en caractères : l'écart
         # doc/implantation sur UTF-8 multioctets serait une borne contournable.
         if len((line + following).encode("utf-8")) > MULTILINE_WINDOW:
@@ -1066,7 +1098,12 @@ class Scanner:
             and match.source == "entropy"
         ):
             self._public_digest_warnings.append(
-                PublicDigestWarning(digest_kind, relative, line_number)
+                PublicDigestWarning(
+                    digest_kind,
+                    relative,
+                    line_number,
+                    snippet_hash=snippet_hash,
+                )
             )
 
 

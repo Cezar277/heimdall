@@ -50,7 +50,7 @@ from heimdall.llm.qualify import (
 from heimdall.mcp import prompts as prompts_module
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PROMPT_PATH = REPO_ROOT / "heimdall" / "mcp" / "prompts" / "qualify_v1.md"
+PROMPT_PATH = REPO_ROOT / "heimdall" / "mcp" / "prompts" / "qualify_v2.md"
 
 # Extrait synthétique déjà masqué (forme produite par le serveur MCP #27) :
 # jamais de valeur réelle, même factice réaliste, dans ces tests.
@@ -111,10 +111,10 @@ class HostileItem:
 
 
 class TestPromptContract:
-    """Le prompt et le schéma forment la version qualify_v1, chargée du dépôt."""
+    """Le prompt et le schéma forment la version qualify_v2, chargée du dépôt."""
 
     def test_prompt_file_is_versioned_and_loaded(self) -> None:
-        assert prompts_module.PROMPT_NAME == "qualify_v1"
+        assert prompts_module.PROMPT_NAME == "qualify_v2"
         assert PROMPT_PATH.is_file()
         assert prompts_module.load_qualify_prompt() == PROMPT_PATH.read_text(encoding="utf-8")
         # L'empreinte porte sur le texte envoyé, y compris avec un checkout CRLF.
@@ -190,7 +190,7 @@ class TestPromptContract:
         # en dur, preuve que le paquet l'expose comme donnée livrée.
         text = (
             importlib.resources.files("heimdall.mcp.prompts")
-            .joinpath("qualify_v1.md")
+            .joinpath("qualify_v2.md")
             .read_text(encoding="utf-8")
         )
         assert text == prompts_module.load_qualify_prompt()
@@ -199,7 +199,7 @@ class TestPromptContract:
         # Preuve rejouable (stdlib seule, sans construire de wheel : un test
         # qui builderait exigerait setuptools + isolation/réseau, donc une
         # suite non hermétique) que la déclaration package-data embarque
-        # qualify_v1.md : les motifs sont résolus comme setuptools (relatifs
+        # qualify_v2.md : les motifs sont résolus comme setuptools (relatifs
         # au dossier du paquet) et doivent attraper le fichier, dont le
         # paquet doit être couvert par packages.find. La preuve bout-en-bout
         # (wheel construit, SHA-256 identique au dépôt, lecture via
@@ -214,8 +214,8 @@ class TestPromptContract:
         assert any(
             fnmatch.fnmatchcase("heimdall.mcp.prompts", pattern) for pattern in includes
         ), includes
-        # 2. Les motifs package-data attrapent qualify_v1.md.
-        prompt_path = REPO_ROOT / "heimdall" / "mcp" / "prompts" / "qualify_v1.md"
+        # 2. Les motifs package-data attrapent qualify_v2.md.
+        prompt_path = REPO_ROOT / "heimdall" / "mcp" / "prompts" / "qualify_v2.md"
         hits = [
             hit
             for package, patterns in package_data.items()
@@ -274,7 +274,7 @@ class TestQualifyRequest:
         digest = prompts_module.prompt_digest()
         versioned = [line for line in lines if f"sha256={digest}" in line]
         assert len(versioned) == 2  # une trace de version par appel
-        assert all("prompt=qualify_v1" in line and DEFAULT_MODEL in line for line in versioned)
+        assert all("prompt=qualify_v2" in line and DEFAULT_MODEL in line for line in versioned)
 
     def test_success_logs_the_verdict(self, caplog: pytest.LogCaptureFixture) -> None:
         caplog.set_level(logging.INFO, logger="heimdall.llm.qualify")

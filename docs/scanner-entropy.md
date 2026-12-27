@@ -15,11 +15,54 @@ l'entropie par caractère est identique à l'entropie par octet du contrat.
 E-02 (#230) : pour un jeton non hexadécimal de 20 à 22 caractères portant
 minuscules, majuscules et chiffres, le seuil base64 effectif est diminué de
 `short_token_adjustment` (plancher zéro). Au défaut : 3,85 bits. Cela corrige
-le biais des petits échantillons : `log2(20) < 4,5`. Les autres longueurs et
-l'hexadécimal conservent leurs seuils. La correction peut être désactivée
+le biais des petits échantillons : `log2(20) < 4,5`. Même biais
+de 23 à 39 caractères (`log2(24) = 4,58`) : le seuil y est diminué de 0,5 bit si
+le jeton mêle les trois classes, porte au moins deux chiffres et n'est pas fait
+de mots (moins de 50 % de ses caractères), ce qui écarte `xmlSecKeyDataX509`,
+et n'a pas quatre chiffres de suite (`CVE-2021-39182`).
+Une suite de 24 à 64 minuscules et chiffres, ni hexadécimale ni faite de mots,
+bénéficie de 0,8 bit.
+
+Autre critère, de 20 à 64 caractères : les paires de lettres
+(`heimdall/scanner/letter_pairs.py`). Un identifiant est fait de mots, donc de
+paires courantes (`er`, `on`, `st`) ; un tirage aléatoire en compte bien moins. Si au
+plus 60 % des paires sont courantes, avec au moins deux groupes de chiffres, le
+seuil descend de 0,9 bit (3,6 au défaut). Sont écartés : jetons avec `/`, en-têtes
+JWT publics, empreintes SRI, remplissages et nombres de quatre chiffres isolés.
+
+Un littéral entier (`"…"`, `` `…` `` ou collé à `=`) de casse mixte avec un chiffre a droit à
+un critère plus souple (70 % de paires courantes, seuil abaissé d'un bit) : sa position
+exclut déjà les fragments de code. Sur 15 millions de lignes de code et de doc
+installées, ce réglage ajoute trois identifiants signalés à tort.
+
+Deux exclusions publiques : un identifiant fait uniquement de mots (75 % de paires
+courantes et presque aucun chiffre), et l'empreinte SRI complète d'un champ
+`integrity`. L'étiquette `sha384-` ailleurs n'exclut rien.
+
+Critère principal, de 20 à 64 caractères : l'enchaînement des caractères
+(`heimdall/scanner/randomness.py`). Chaque paire de voisins a un score, tiré d'une
+table figée apprise sur 4 millions de lignes de code et de doc. Un jeton qui contient
+un chiffre et dont le score moyen est d'au plus −0,8 (−0,6 pour un littéral entier)
+est jugé aléatoire : le seuil descend à 3 bits. Un seuil base64 relevé au-dessus de 4,6
+désactive ce critère. Sur 9,5 millions d'autres lignes, il ajoute environ 60 identifiants
+à tort, plus les blocs WebAssembly encodés en base64 dans quatre fichiers JavaScript.
+
+Détection mesurée sur 1 500 tirages uniformes par case, sans aucun nom devant :
+
+| Longueur | Lettres mixtes + chiffres | Même jeton en littéral `"…"` | Minuscules + chiffres |
+| --- | --- | --- | --- |
+| 20 | 96 % | 96 % | 91 % |
+| 24 | 98 % | 98 % | 94 % |
+| 28 | 99 % | 99 % | 96 % |
+| 32 | 99 % | 99 % | 97 % |
+
+À 24 caractères, environ 1,5 % des tirages n'ont aucun chiffre : ils restent
+indiscernables d'un identifiant pour ce critère.
+
+Les autres longueurs et l'hexadécimal conservent leurs seuils. La correction peut être désactivée
 avec `short_token_adjustment=0` ; un seuil base64 de 6 reste trop élevé
 pour ces petits échantillons même avec la correction. Ce filet peut produire
-des faux positifs et manquer des jetons ; voir le [corpus E-02](t230-scanner-allowlist.md).
+des faux positifs et manquer des jetons ; voir le [corpus E-02](internal/t230-scanner-allowlist.md).
 
 Un seuil est inclusif. Les booléens, NaN et infinis sont refusés. Les valeurs
 hexadécimales sont classées avant les valeurs base64/base64url. Dans chaque
@@ -40,7 +83,7 @@ n'appelle ni les signatures ni Shannon pour une ligne de micro-jetons.
 Les deux moteurs utilisent `find_line_matches` : un même résultat de signatures
 est partagé entre la déduplication de l'entropie et les Findings regex.
 Chaque ligne courante n'est donc analysée qu'une fois par les signatures,
-même sans candidat entropie. Chaque fenêtre de deux lignes contiguës est
+même sans candidat entropie. Chaque fenêtre de deux lignes jointes est
 également analysée une fois, puis son résultat est réutilisé pour dédupliquer
 l'entropie des deux fragments concernés. La fenêtre est calculée avant la
 ligne courante afin d'éviter de signaler le premier fragment comme jeton court.
@@ -140,18 +183,19 @@ Mesure reproductible sur le corpus T21, oracle inchangé (34 cas, dont
 
 | Périmètre | VP | FP | FN | Précision | Rappel |
 | --- | --- | --- | --- | --- | --- |
-| `core` (sans obfuscations) | 10 | 8 | 0 | 0,5556 | 1,00 |
-| `all` | 12 | 8 | 4 | 0,60 | 0,75 |
+| `core` (sans obfuscations) | 10 | 10 | 0 | 0,50 | 1,00 |
+| `all` | 14 | 10 | 2 | 0,5833 | 0,875 |
 
-Huit fausses alertes sur les 18 non-secrets (UUID, SHA-256, commit et intégrité,
-dans chaque langage). Le seuil de précision de 90 % de `measure_trap.py`
+Dix fausses alertes : UUID, SHA-256, commit (bloquants par décision, #298), nom sensible
+avec `changeme`, et un fragment de clé reconstruite, dans chaque langage. Le seuil de précision de 90 % de `measure_trap.py`
 reste inchangé : cette commande retourne **1**, car ce critère T21 n'est
 plus satisfait sans l'allowlist. L'oracle n'est ni modifié ni filtré et le
 test de régression vérifie ces comptes exacts ; une suite pytest verte ne
 signifie donc pas que le seuil de précision T21 est atteint.
 Les deux chaînes encodées sont
-repérées par leur entropie sans décodage. Les quatre cas restants sont les
-concaténations et reconstructions de variables Python/JavaScript ; aucun
+repérées par leur entropie sans décodage, et les deux concaténations par leur
+plus long fragment. Les deux cas restants sont les reconstructions de variables
+Python/JavaScript ; aucun
 interpréteur de code ni analyse de flux n'est ajouté. Le rappel global
 précédent était de 0,625 (10/16). Ces chiffres portent sur ce corpus, pas
 sur tous les dépôts possibles.
@@ -164,7 +208,7 @@ rendent `[]`, sans `ScanError`. Le secret reste reconstructible par suppression
 des séparateurs : le scanner ne réalise pas cette reconstruction. Ce cas est
 figé explicitement dans les tests et appartient à la même famille de limites
 que la concaténation/reconstruction de variables. Il n'est pas ajouté à l'oracle
-T21 ; ses quatre faux négatifs et les métriques ci-dessus restent distincts.
+T21 ; ses deux faux négatifs et les métriques ci-dessus restent distincts.
 
 ## Corrections demandées dans les commentaires de #23
 
@@ -185,7 +229,7 @@ T21 ; ses quatre faux négatifs et les métriques ci-dessus restent distincts.
 Les tests sont dans `tests/test_scanner_entropy.py`,
 `tests/test_scanner_detect.py`, `tests/test_scanner_signatures.py` et
 `tests/test_cli_scan.py`. Les preuves module + ligne sont archivées dans
-`t23-samm.md`.
+`internal/t23-samm.md`.
 
 Les imports directs valident également `preceding_matches` (tuple de
 `SignatureMatch`) et `deadline` (nombre fini, hors booléens). Les deux

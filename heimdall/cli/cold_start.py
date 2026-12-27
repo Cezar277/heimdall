@@ -22,13 +22,18 @@ from heimdall.mcp.errors import ToolFailure
 from heimdall.mcp.gitdiff import GitAccess
 from heimdall.mcp.masking import mask_text
 from heimdall.mcp.paths import PathEscape, confine
+from heimdall.mcp.prompts import CANDIDATE_PREFIX, CONTEXT_PREFIX, escape_forged_markers
 from heimdall.scanner.allowlist import Allowlist
 from heimdall.scanner.detect import MAX_FILE_BYTES
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.exclusions import decode_text
 from heimdall.scanner.finding import Finding
 from heimdall.scanner.interface import FileTarget, Scanner
-from heimdall.scanner.policy import ScanSkip, prepare_text
+from heimdall.scanner.policy import (
+    ScanSkip,
+    prepare_binary,
+    prepare_text,
+)
 from heimdall.scanner.signature_engine import SignatureEngine
 
 CONTEXT_LINES = 5
@@ -104,8 +109,15 @@ def candidate_context(target: FileTarget, finding: Finding, findings: list[Findi
     selected = lines[max(0, finding.line - CONTEXT_LINES - 1) : finding.line + CONTEXT_LINES]
     context = []
     for number, text in selected:
-        masked = "<REDACTED:candidate>" if number in sensitive else mask_text(text)[0]
-        context.append(f"{number}: {masked[:MAX_CONTEXT_LINE]}")
+        # Un `<REDACTED:` écrit dans le dépôt est neutralisé avant le masquage :
+        # seuls nos marqueurs arrivent au modèle (#293).
+        masked = (
+            "<REDACTED:candidate>"
+            if number in sensitive
+            else mask_text(escape_forged_markers(text))[0]
+        )
+        prefix = CANDIDATE_PREFIX if number == finding.line else CONTEXT_PREFIX
+        context.append(f"{prefix}{number}: {masked[:MAX_CONTEXT_LINE]}")
     return "\n".join(context)
 
 
@@ -237,9 +249,11 @@ def _collect_cold_start(  # noqa: PLR0912, PLR0913 - scan and qualification opti
             text = decode_text(raw, strict=strict) if raw is not None else None
         except ScanError:
             raise ScanError("contenu modifié depuis le scan déterministe") from None
+        reread_skipped: list[ScanSkip] = []
+        if text is None and raw is not None and not strict:
+            text = prepare_binary(raw, file, strict=strict, skipped=reread_skipped)
         if text is None:
             raise ScanError("contenu modifié depuis le scan déterministe")
-        reread_skipped: list[ScanSkip] = []
         text = prepare_text(text, file, strict=strict, skipped=reread_skipped)
         if any(item not in scan.skipped for item in reread_skipped):
             raise ScanError("contenu modifié depuis le scan déterministe")

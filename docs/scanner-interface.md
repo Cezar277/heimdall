@@ -257,4 +257,4 @@ Le moteur injecté doit :
 ```
 
 Les couples module + ligne et les liens permanents sont dans
-[t53-samm.md](t53-samm.md).
+[internal/t53-samm.md](internal/t53-samm.md).

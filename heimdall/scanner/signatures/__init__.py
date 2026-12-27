@@ -17,11 +17,13 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
+from heimdall.scanner.lookalikes import drop_invisible, fold
 from heimdall.scanner.signatures.aws_cloud import RULES as AWS_CLOUD_RULES
 from heimdall.scanner.signatures.credentials import RULES as CREDENTIAL_RULES
 from heimdall.scanner.signatures.github_jwt import RULES as GITHUB_JWT_RULES
 from heimdall.scanner.signatures.model import Rule, RuleMatch, validate_rules
 from heimdall.scanner.signatures.pem import RULES as PEM_RULES
+from heimdall.scanner.signatures.plausibility import is_named_noise, is_nearby_noise
 from heimdall.scanner.signatures.service_tokens import RULES as SERVICE_TOKEN_RULES
 from heimdall.scanner.signatures.stripe_slack import (
     ROTATING_INNER_RULE_IDS,
@@ -148,7 +150,14 @@ def crosses_into_own_assignment(match: SignatureMatch, boundary: int, joined: st
     ``.env.example`` (celui que ``heimdall fix`` génère). Une valeur seule sur
     la ligne suivante (bloc YAML ``api_key:`` puis la valeur) reste détectée.
     """
+    # Simple proximité : elle n'a de sens que sur une même ligne.
+    if match.signature == "context_near_literal":
+        return True
     if not 0 < match.context_end <= boundary:
+        return False
+    # `name: DB_PASSWORD` puis `value: ...` : la seconde ligne est justement la
+    # valeur de la première.
+    if match.signature == "context_name_value":
         return False
     # Entre la fin de la clé et la frontière : séparateur seul, donc la
     # valeur commence sur la ligne suivante.
@@ -158,6 +167,50 @@ def crosses_into_own_assignment(match: SignatureMatch, boundary: int, joined: st
 
 
 def find_signature_matches(line: str) -> tuple[SignatureMatch, ...]:
+    """Signatures d'une ligne, noms écrits avec des sosies compris.
+
+    Voir :func:`_find_in` ; bornes et valeurs se rapportent à ``line``.
+    """
+    if not isinstance(line, str) or line.isascii():
+        return _find_in(line)
+    visible, positions = drop_invisible(line)
+    folded = fold(visible)
+    if folded == line:
+        return _find_in(line)
+    origin = positions if positions is not None else range(len(line) + 1)
+    result = []
+    for match in _find_in(folded):
+        spans = tuple((origin[start], origin[end - 1] + 1) for start, end in match.spans)
+        result.append(
+            replace(
+                match,
+                value=line[spans[0][0] : spans[0][1]],
+                start=origin[match.start],
+                context_end=origin[match.context_end] if match.context_end else 0,
+                spans=spans,
+            )
+        )
+    return tuple(result)
+
+
+#: Type des règles fondées sur un nom ou un mot voisin, sans format dédié.
+HEURISTIC_TYPE: Final[str] = "credential"
+#: Aucune règle n'accepte moins de quatre caractères : une ligne vide ne coûte rien.
+_MIN_LINE = 4
+
+
+def _is_noise(rule: Rule, match: RuleMatch, line: str) -> bool:
+    """Second étage : seules les règles heuristiques (nom ou proximité) y passent."""
+    if rule.secret_type != HEURISTIC_TYPE:
+        return False
+    value, span = match.group("value"), match.span("value")
+    if "key" in rule.pattern.groupindex:
+        quoted = not rule.id.endswith("_unquoted")
+        return is_named_noise(match.group("key"), value, line, span, quoted=quoted)
+    return is_nearby_noise(value, line, span[0])
+
+
+def _find_in(line: str) -> tuple[SignatureMatch, ...]:
     """Signatures présentes dans une ligne, dédupliquées par (type, valeur).
 
     Une même valeur identique sur la même ligne n'est signalée qu'une fois ;
@@ -180,6 +233,8 @@ def find_signature_matches(line: str) -> tuple[SignatureMatch, ...]:
        hache immédiatement et ne rend que des ``Finding`` sans valeur.
     """
     rotatifs = _matches_rotatifs(line)
+    if len(line.strip()) < _MIN_LINE:
+        return ()
     # Bornes des formes rotatives **effectivement reconnues** : la
     # neutralisation ne teste pas le seul préfixe `xoxe.`, elle exige que la
     # charge complète (longueur et frontière avale) ait été reconnue.
@@ -191,6 +246,8 @@ def find_signature_matches(line: str) -> tuple[SignatureMatch, ...]:
     for rule in RULES:
         rule_matches = rotatifs if rule.id == ROTATING_RULE_ID else rule.matches(line)
         for match in rule_matches:
+            if _is_noise(rule, match, line):
+                continue
             if rule.id in ROTATING_INNER_RULE_IDS:
                 debut = match.start("value")
                 fin = match.end("value")

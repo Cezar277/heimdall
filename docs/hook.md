@@ -16,7 +16,7 @@ en code 2 si la racine n'est pas un dépôt, si le hook existant ne peut pas
 être conservé, ou si l'écriture échoue. Les messages sont statiques : aucun
 chemin ni contenu n'est reflété. `--force` est requis pour un
 `core.hooksPath` absolu qui sort du dépôt **et** du répertoire Git commun
-(worktrees liés).
+(worktrees liés), et pour un dossier de hooks versionné par le dépôt.
 
 ## Ce que fait le hook installé
 
@@ -26,10 +26,9 @@ Le script généré exécute, dans cet ordre :
 2. `heimdall scan --staged "$PWD"` avec le script console absolu ou, à
 defaut, `python -I -P -m heimdall.cli.main` (Python ≥ 3.11). `PYTHONSAFEPATH=1`
 est exporté et `-P` empêche le préfixe du cwd : un `heimdall/` local ne peut
-pas détourner l'import. Sur Python 3.10, `-P` n'existe pas : le script
-console **hors du dépôt** est alors obligatoire, sinon `hook install` refuse
-en code 2. Sous Windows, Python ≥ 3.11 est requis (le hook n'utilise pas
-`heimdall.exe`), donc `hook install` refuse en code 2 sur Python 3.10. Git lance les hooks avec `cwd` = racine ; si le script est invoqué
+pas détourner l'import (Python ≥ 3.11 est requis, garantissant `-P`). Sur
+Windows, le repli `-I -P -m` est utilisé directement (`heimdall.exe` n'est pas
+utilisé). Git lance les hooks avec `cwd` = racine ; si le script est invoqué
 depuis un sous-dossier, `$PWD` n'est pas une racine de dépôt et le scan
 échoue en code 2 (fail-closed), jamais un périmètre partiel. Un console
 script situé sous la racine, même s'il pointe par lien vers l'extérieur (venv
@@ -91,7 +90,30 @@ rester dans le dépôt ; un absolu doit rester dans le dépôt ou dans le
 répertoire Git commun, sinon `--force` est exigé. Sans `--force`, la commande
 refuse en code 2 avant toute écriture.
 
-- hook absent : Heimdall écrit `pre-commit` ;
+Un dossier de hooks **versionné** (`core.hooksPath = .githooks` avec des fichiers
+suivis par Git) est refusé lui aussi (#292) : l'installation renommerait un hook
+partagé et y écrirait des chemins propres à cette machine, qui partiraient au
+prochain commit. `--force` l'autorise, avec un avertissement.
+
+Trois hooks sont gérés ensemble, avec les mêmes règles :
+
+| Hook | Ce qu'il contrôle |
+|---|---|
+| `pre-commit` | l'index, avant chaque commit |
+| `pre-merge-commit` | l'index, avant un commit de fusion (`git merge` n'appelle pas `pre-commit`) |
+| `pre-push` | tous les commits envoyés et absents des distants connus, leurs messages, et ceux des tags annotés |
+
+`pre-push` rattrape ce que les deux autres ne voient pas : avance rapide,
+`cherry-pick`, `rebase`, `--no-verify`. Il refuse au-delà de 1000 commits
+nouveaux : lancer alors `heimdall deep-scan`, puis pousser avec `--no-verify`.
+Un secret trouvé dans un commit intermédiaire impose de réécrire la branche. Un
+hook `pre-push` existant (Git LFS) reçoit toujours les références sur son entrée.
+
+Si un hook ne peut pas être écrit, les autres sont remis dans leur état
+d'origine. Une installation plus ancienne se complète avec `heimdall hook
+install` ; `heimdall doctor` signale un hook manquant.
+
+- hook absent : Heimdall écrit `pre-commit` (idem pour les deux autres) ;
 - hook Heimdall déjà présent : mise à jour idempotente ;
 - hook étranger : il est renommé en `pre-commit.heimdall-legacy`, puis
   chaîné s'il est un fichier régulier exécutable. Il n'est jamais écrasé ;
@@ -177,14 +199,19 @@ moteur de remédiation interactif reste le ticket #30/#32.
 
 ## Limites
 
-- `git commit --no-verify` contourne le hook.
+- `git commit --no-verify` et `git push --no-verify` contournent le hook : Git ne
+  permet pas de l'empêcher localement. Le workflow `secret-scan.yml` relit alors
+  chaque branche dès qu'elle arrive sur GitHub, avec le code de `main`. À ce
+  moment le secret est déjà publié : le révoquer, puis réécrire la branche. Seule la
+  « push protection » de GitHub (réglage du dépôt) refuse avant publication, pour
+  les formats de jetons qu'elle connaît.
 - Toute variable `HEIMDALL_IN_HOOK` héritée bloque le hook (code 2).
 - Le hook est local et mono-utilisateur ; la CI déterministe reste la seule
   barrière opposable pour une branche partagée.
 - L'interpréteur Python doit être hors du dépôt : un venv local est refusé
   à l'installation (code 2). Le script console sous la racine est également
-  refusé. Sur Python 3.10, un console script hors dépôt est obligatoire
-  (pas de `-P`) ; sur 3.11+, le repli `-P`/`PYTHONSAFEPATH` est sûr.
+  refusé. Python ≥ 3.11 étant requis, le repli `-I -P -m` (`PYTHONSAFEPATH`)
+  est toujours disponible et sûr.
 - Les garanties anti-lien (`O_NOFOLLOW`) ne sont disponibles que sur les
   plateformes qui l'exposent. Ailleurs (Windows), les lectures et écritures
   d'index sensibles refusent en code 2 au lieu de suivre un lien : la
@@ -214,8 +241,8 @@ moteur de remédiation interactif reste le ticket #30/#32.
 - chaînage du legacy par chemin relatif au hook, prouvé après déplacement
   du dépôt ;
 - console script sous la racine (même lien vers l'extérieur) refusé,
-  interpréteur Python sous la racine refusé à l'installation, repli `-P`
-  uniquement sur 3.11+ (refus sur 3.10 sans console), et commit depuis un
+  interpréteur Python sous la racine refusé à l'installation, repli `-I -P -m`
+  (Python ≥ 3.11), et commit depuis un
   sous-dossier toujours bloqué par le scan de la racine ;
 - chemins assertés figés : un échange `a` → lien vers `b` entre l'assert et
   la ré-indexation est refusé sans stager `b` ;

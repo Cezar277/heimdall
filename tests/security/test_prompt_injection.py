@@ -36,7 +36,7 @@ REQUIREMENTS = REPO / "docs" / "security" / "requirements.md"
 # venv de ce job n'installe pas le SDK mcp du paquet parent ; le second est
 # contrôlé statiquement (texte + AST), jamais importé ici.
 QUALIFY_PROMPTS = REPO / "heimdall" / "mcp" / "prompts" / "__init__.py"
-QUALIFY_PROMPT_FILE = REPO / "heimdall" / "mcp" / "prompts" / "qualify_v1.md"
+QUALIFY_PROMPT_FILE = REPO / "heimdall" / "mcp" / "prompts" / "qualify_v2.md"
 QUALIFY_CLIENT = REPO / "heimdall" / "llm" / "qualify.py"
 
 # Garde AST statique : aucun import reseau/subprocess ni appel shell/exec dans

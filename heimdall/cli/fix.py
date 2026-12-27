@@ -210,7 +210,7 @@ def _extract_secret_for_finding(
     Si le littéral ne porte pas le secret du Finding, le plan rendu est marqué
     ``manual_remediation`` : l'appelant ne doit rien déplacer.
     """
-    lines = source.splitlines()
+    lines = source.split("\n")
     if not 1 <= finding.line <= len(lines):
         return None
     language = detect_language(finding.file)
@@ -339,6 +339,7 @@ def run_fix(  # noqa: PLR0912, PLR0913, PLR0915
     plans_by_finding: dict[Finding, tuple[ReplacementPlan, str]] = {}
     proposals: list[Proposal] = []
     planned_files: set[str] = set()
+    leftovers: set[tuple[str, int]] = set()
     unfixable = 0
 
     for finding in _physical_findings(scan_report.findings):
@@ -350,7 +351,7 @@ def run_fix(  # noqa: PLR0912, PLR0913, PLR0915
         if source is None:
             unfixable += 1
             continue
-        lines = source.splitlines()
+        lines = source.split("\n")
         line_text = lines[finding.line - 1] if 1 <= finding.line <= len(lines) else ""
         base_var = _default_variable_name(line_text, finding)
         try:
@@ -414,6 +415,16 @@ def run_fix(  # noqa: PLR0912, PLR0913, PLR0915
             _rollback_apply(resolved_root, receipt)
             raise
         cleanup_backup_file(resolved_root, receipt)
+        # Copie en commentaire ou sans nom à côté : le scan suivant ne la verrait
+        # pas, et « 0 restant » serait faux alors que le secret est encore lisible.
+        for number, line in enumerate(plan.after.split("\n"), start=1):
+            if secret_value in line:
+                leftovers.add((receipt.file, number))
+                location = _bounded_error_message(f"{receipt.file}:{number}")
+                typer.echo(
+                    f"heimdall fix : {location} — la même valeur y figure encore, à retirer.",
+                    err=True,
+                )
         try:
             current_id = _checked_root_identity(root, resolved_root)
         except ScanError:
@@ -444,7 +455,8 @@ def run_fix(  # noqa: PLR0912, PLR0913, PLR0915
             respect_gitignore=not no_gitignore,
         )
         _verify_root_identity(root, resolved_root, root_id)
-        remaining = len(_physical_findings(post_scan.findings))
+        found = _physical_findings(post_scan.findings)
+        remaining = len(found) + len(leftovers - {(item.file, item.line) for item in found})
     else:
         remaining = unfixable + sum(1 for outcome in report.outcomes if not outcome.applied)
     return report, remaining

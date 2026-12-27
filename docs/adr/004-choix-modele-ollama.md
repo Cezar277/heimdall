@@ -136,11 +136,11 @@ scanner #22, et la trace observée porte sur le chemin fail-closed.
 
 Le protocole de mesure ci-dessus (``SYSTEM_PROMPT`` du benchmark) n'est
 **pas** le prompt produit. Le prompt de qualification livré est
-``heimdall/mcp/prompts/qualify_v1.md``, versionné avec le schéma de sortie
+``heimdall/mcp/prompts/qualify_v2.md``, versionné avec le schéma de sortie
 ``QUALIFY_FORMAT_V1`` (constante de ``heimdall/mcp/prompts/``) :
 
 - chargé depuis le fichier à chaque appel, jamais interpolé ; sa version est
-  journalisée à chaque qualification (``prompt=qualify_v1
+  journalisée à chaque qualification (``prompt=qualify_v2
   sha256=<empreinte>``, ```heimdall/llm/qualify.py```) : un verdict reste
   corrélable à l'instruction qui l'a produit, sans secret ni prompt brut ;
 - il ne contient **aucun code scanné** : le candidat (déjà masqué par le
@@ -151,8 +151,13 @@ Le protocole de mesure ci-dessus (``SYSTEM_PROMPT`` du benchmark) n'est
   ``secret|faux_positif|incertain``, ``confidence`` 0..1,
   ``additionalProperties: false``) est passé au paramètre ``format`` de
   ``ollama.chat``, avec ``temperature 0``, ``think`` désactivé, ``num_ctx``
-  1024 et ``num_predict`` 120 — le prompt décrit le format en plus, jamais à
+  6144 (1024 pendant les mesures ci-dessus) et ``num_predict`` 120 — le prompt décrit le format en plus, jamais à
   la place ;
+- fenêtre (#296) : prompt système, gabarit et candidat de 2000 caractères
+  pouvaient dépasser 1024 jetons, et Ollama tronque alors en silence, consignes
+  comprises. ``fit_context`` majore le coût (un jeton par octet UTF-8) et retire
+  les lignes de contexte les plus éloignées ; ni le prompt ni la ligne candidate
+  ne sont coupés, sinon refus ``too_large`` ;
 - client épinglé boucle locale : ``http://127.0.0.1:11434``, ``OLLAMA_HOST``
   ignoré, ``trust_env=False`` (aucun proxy de l'environnement),
   ``follow_redirects=False`` — l'aller-retour Ollama ne peut pas sortir de

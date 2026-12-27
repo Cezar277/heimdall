@@ -729,6 +729,7 @@ class VaultImportSideEffectTests(unittest.TestCase):
         """`get_app()` en production sans pepper/KEK échoue AVANT tout effet disque."""
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as xdg:
             env = self._production_env_without_secrets(home, xdg)
+            env["HEIMDALL_VAULT_EXTERNAL_TLS"] = "1"
             code = "from heimdall.vault.app import get_app; get_app()"
             result = self._run_isolated(code, env)
             self.assertNotEqual(result.returncode, 0)

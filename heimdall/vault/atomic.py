@@ -521,8 +521,23 @@ def write_file_atomic(  # noqa: PLR0912, PLR0915
             pass
 
 
+def split_env_lines(content: str) -> list[str]:
+    """Lignes d'un ``.env`` ou d'un ``.gitignore``.
+
+    ``str.splitlines()`` couperait aussi sur ``\\f``, U+0085 ou U+2028 : une valeur qui
+    en contient un serait tronquée et sa suite lue comme une autre variable.
+    """
+    lines = re.split(r"\r\n|\n|\r", content)
+    if not lines[-1]:
+        lines.pop()
+    return lines
+
+
 def format_env_value(value: str) -> str:
-    """Encode une valeur ``.env`` entre guillemets doubles, sans expansion shell.
+    """Encode une valeur ``.env`` entre guillemets, sans expansion shell.
+
+    Apostrophes quand la valeur contient ``$`` ou un backtick : les bibliothèques
+    dotenv gardent la barre de ``\\$`` et rendraient une valeur altérée.
 
     Les caractères significatifs pour le shell (``\\``, ``"``, ``$`` et
     backtick) sont échappés. ``parse_env_file`` applique l'encodage inverse,
@@ -536,6 +551,8 @@ def format_env_value(value: str) -> str:
     """
     if "\n" in value or "\r" in value:
         raise ValueError("Saut de ligne interdit dans une valeur .env.")
+    if ("$" in value or "`" in value) and "'" not in value and "\\" not in value:
+        return f"'{value}'"
     escaped = (
         value.replace("\\", "\\\\")
         .replace('"', '\\"')
@@ -700,7 +717,7 @@ def parse_env_file(path: Path) -> dict[str, str] | None:
     if content is None:
         return None
     secrets_map: dict[str, str] = {}
-    for raw_line in content.splitlines():
+    for raw_line in split_env_lines(content):
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -732,7 +749,7 @@ def parse_example_names(path: Path) -> list[str] | None:
         return None
     names: list[str] = []
     seen: set[str] = set()
-    for raw_line in content.splitlines():
+    for raw_line in split_env_lines(content):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -866,6 +883,27 @@ def is_git_ignored(path: Path) -> bool:
         return False
 
 
+def git_ignore_verdict(path: Path) -> bool | None:
+    """Verdict de Git sur les règles d'exclusion d'un chemin, même absent ou suivi.
+
+    ``None`` : pas de dépôt, ou Git indisponible — l'appelant ne doit alors rien
+    affirmer. ``--no-index`` interroge les règles seules : un ``.env`` déjà suivi
+    n'y change rien.
+    """
+    top = _get_git_toplevel(path.parent)
+    if top is None:
+        return None
+    try:
+        relative = (path.parent.resolve() / path.name).relative_to(top.resolve())
+        completed = GitAccess(top).execute(
+            ("check-ignore", "--no-index", "-q", "--", str(relative)),
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return None
+    return {0: True, 1: False}.get(completed.returncode)
+
+
 def posix_permissions_enforced() -> bool:
     """Indique si la plateforme applique réellement les modes POSIX (``0600``).
 
@@ -906,6 +944,8 @@ __all__ = [
     "backup_file",
     "check_file_mode_600",
     "format_env_value",
+    "split_env_lines",
+    "git_ignore_verdict",
     "is_git_ignored",
     "is_git_tracked",
     "mode_600_suffix",

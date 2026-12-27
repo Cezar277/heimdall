@@ -59,9 +59,10 @@ import re
 import sqlite3
 import stat as stat_module
 import sys
+import threading
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -164,7 +165,10 @@ CREATE TABLE IF NOT EXISTS api_keys (
     key_hash TEXT NOT NULL,
     created_at TEXT NOT NULL,
     revoked_at TEXT,
-    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+    expires_at TEXT,
+    scope TEXT NOT NULL DEFAULT 'read_write',
+    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+    CONSTRAINT chk_api_keys_scope CHECK (scope IN ('read', 'write', 'read_write'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_project_id ON api_keys(project_id);
@@ -292,7 +296,7 @@ CREATE TABLE IF NOT EXISTS audit_rejection_chain_state (
 
 def get_iso_timestamp() -> str:
     """Retourne l'horodatage UTC courant au format ISO 8601."""
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _has_control_characters(value: str) -> bool:
@@ -526,6 +530,16 @@ def _check_regular_file(path: Path) -> None:
         raise PermissionError("Chemin de base de données refusé : lien physique interdit")
 
 
+def _nofollow_flags() -> int:
+    """``O_NOFOLLOW`` exigé (jamais remplacé par 0) et ``O_CLOEXEC`` s'il existe."""
+    nofollow: int | None = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise RuntimeError(
+            "Environnement non supporté : O_NOFOLLOW requis pour refuser les liens symboliques."
+        )
+    return nofollow | getattr(os, "O_CLOEXEC", 0)
+
+
 def _harden_created_parents(missing_parents: list[Path]) -> None:
     """Durcit uniquement les répertoires effectivement créés par mkdir (POSIX).
 
@@ -546,7 +560,7 @@ def _harden_created_parents(missing_parents: list[Path]) -> None:
                 "Environnement non supporté : système POSIX requis pour sécuriser les répertoires."
             )
         return
-    dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_DIRECTORY", 0)
+    dir_flags = os.O_RDONLY | _nofollow_flags() | getattr(os, "O_DIRECTORY", 0)
     for new_dir in missing_parents:
         try:
             dir_fd = os.open(new_dir, dir_flags)
@@ -687,7 +701,7 @@ def _connect_pinned_fd(path: Path) -> tuple[sqlite3.Connection, tuple[int, int]]
     Retourne la connexion et l'identité (st_dev, st_ino) du descripteur épinglé
     pour la re-vérification post-ouverture du chemin.
     """
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    flags = os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | _nofollow_flags()
     try:
         fd = os.open(path, flags, _SECURE_FILE_MODE)
     except OSError as exc:
@@ -874,6 +888,31 @@ def _write_transaction(conn: sqlite3.Connection) -> Generator[None, None, None]:
 
 class DatabaseUnavailableError(Exception):
     """Stockage indisponible (contention ou panne), sans détail sensible."""
+
+
+_WRITE_GATES: dict[str, threading.Lock] = {}
+_WRITE_GATES_GUARD = threading.Lock()
+WRITE_GATE_TIMEOUT_SECONDS: float = 5.0
+
+
+@contextmanager
+def write_gate(db_path: Path | str) -> Generator[None, None, None]:
+    """File d'attente des écritures d'un même processus.
+
+    Le verrou SQLite n'est pas équitable : sous un flot de requêtes anonymes,
+    une écriture légitime pouvait perdre toutes ses tentatives et finir en 503.
+    Attendre ici, avant d'ouvrir la transaction, supprime cette concurrence
+    entre threads. Entre processus, SQLite reste seul arbitre. L'attente est
+    bornée : au-delà, l'indisponibilité est annoncée comme avant.
+    """
+    with _WRITE_GATES_GUARD:
+        gate = _WRITE_GATES.setdefault(os.path.abspath(db_path), threading.Lock())
+    if not gate.acquire(timeout=WRITE_GATE_TIMEOUT_SECONDS):
+        raise DatabaseUnavailableError("Stockage temporairement indisponible.")
+    try:
+        yield
+    finally:
+        gate.release()
 
 
 @contextmanager
@@ -1226,6 +1265,32 @@ def _ensure_secret_kek_version_column(conn: sqlite3.Connection) -> None:
             raise
 
 
+def _ensure_api_key_scope_and_expiry_columns(conn: sqlite3.Connection) -> None:
+    """Ajoute `api_keys.expires_at` et `api_keys.scope` (F-08, migration additive)."""
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(api_keys);").fetchall()}
+    if "expires_at" not in columns:
+        try:
+            conn.execute("ALTER TABLE api_keys ADD COLUMN expires_at TEXT")
+        except sqlite3.OperationalError:
+            columns = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(api_keys);").fetchall()
+            }
+            if "expires_at" not in columns:
+                raise
+    if "scope" not in columns:
+        try:
+            conn.execute(
+                "ALTER TABLE api_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'read_write' "
+                "CHECK (scope IN ('read', 'write', 'read_write'))"
+            )
+        except sqlite3.OperationalError:
+            columns = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(api_keys);").fetchall()
+            }
+            if "scope" not in columns:
+                raise
+
+
 # Requêtes écrites en toutes lettres : aucun nom de table ou de colonne
 # interpolé dans du SQL (bandit B608).
 _AUDIT_STATE_MIGRATIONS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
@@ -1344,6 +1409,7 @@ def init_db(db_path: Path | str | None = None) -> None:
             conn.executescript(SCHEMA_SQL)
             _ensure_secret_envelope_column(conn)
             _ensure_secret_kek_version_column(conn)
+            _ensure_api_key_scope_and_expiry_columns(conn)
             ensure_audit_state_columns(conn)
             _verify_schema(conn)
     finally:

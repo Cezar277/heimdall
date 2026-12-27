@@ -36,6 +36,7 @@ Confinement et sécurité :
 
 from __future__ import annotations
 
+import fnmatch
 import itertools
 import os
 import re
@@ -59,8 +60,10 @@ from heimdall.vault.atomic import (
     _open_file_read_fd,
     check_file_mode_600,
     format_env_value,
+    git_ignore_verdict,
     is_git_ignored,
     is_git_tracked,
+    split_env_lines,
     write_file_atomic,
 )
 
@@ -694,7 +697,7 @@ def _build_sanitized_example_content(
     purged_comments: list[str] = []
     new_lines: list[str] = []
 
-    for raw_line in content.splitlines():
+    for raw_line in split_env_lines(content):
         stripped = raw_line.strip()
         if not stripped:
             new_lines.append(raw_line)
@@ -765,6 +768,25 @@ def _pattern_matches_target(rule: str, target: str) -> bool:
     )
 
 
+def _negation_may_reach(rule: str, target: str) -> bool:
+    """Vrai si une règle ``!…`` peut rendre la cible visible (``!*``, ``!.e*``, ``!**/.env``).
+
+    Jugement prudent sur le dernier segment : une règle ajoutée en trop est sans
+    effet, une règle manquante laisse partir le ``.env``.
+    """
+    last = rule.rstrip("/").rsplit("/", 1)[-1].replace("\\", "").replace("[^", "[!")
+    return fnmatch.fnmatchcase(Path(target).name, last or "*")
+
+
+def _needs_env_rule(content: str, target: Path, pattern: str) -> bool:
+    """Vrai s'il faut ajouter ``pattern`` : texte non couvert, ou Git le contredit."""
+    if not _is_env_covered_in_gitignore(content, pattern=pattern):
+        return True
+    last = next((line.rstrip() for line in reversed(content.split("\n")) if line.strip()), "")
+    # Déjà en dernière position : une règle de plus n'y changerait rien.
+    return last != pattern and git_ignore_verdict(target) is False
+
+
 def _is_env_covered_in_gitignore(content: str, pattern: str = ".env") -> bool:
     """Vérifie si une règle non commentée dans .gitignore couvre déjà le motif.
 
@@ -776,15 +798,14 @@ def _is_env_covered_in_gitignore(content: str, pattern: str = ".env") -> bool:
         clean_target = ".env"
 
     covered = False
-    for raw_line in content.splitlines():
+    for raw_line in content.split("\n"):
         # Git ignore les espaces de fin non échappés, jamais les espaces/tabs de tête :
         # " .env" ou "\t.env" désigne littéralement un fichier nommé " .env" / "\t.env".
         line = raw_line.rstrip("\r\n").rstrip(" ")
         if not line or line.startswith("#"):
             continue
         if line.startswith("!"):
-            negated = line[1:]
-            if _pattern_matches_target(negated, clean_target):
+            if _negation_may_reach(line[1:], clean_target):
                 covered = False
         elif _pattern_matches_target(line, clean_target):
             covered = True
@@ -816,7 +837,7 @@ def _prepare_gitignore_update(gitignore_file: Path, clean_pattern: str) -> tuple
 
     mode = _harden_default_file_mode(mode)
 
-    if _is_env_covered_in_gitignore(existing_content, pattern=clean_pattern):
+    if not _needs_env_rule(existing_content, gitignore_file.parent / clean_pattern, clean_pattern):
         return None
 
     if existing_content and not existing_content.endswith("\n"):
@@ -932,7 +953,7 @@ def _parse_env_strict(raw_content: str) -> dict[str, str]:
     - Aucune seconde lecture disque nécessaire (anti-TOCTOU, I/O unique).
     """
     secrets: dict[str, str] = {}
-    for raw_line in raw_content.splitlines():
+    for raw_line in split_env_lines(raw_content):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -1018,6 +1039,7 @@ def _prepare_env_file_content(
 ) -> str:
     """Lit .env existant (lecture unique), fusionne et valide le volume final (<= 1 Mio)."""
     merged_secrets: dict[str, str] = {}
+    kept: list[str] = []
     if env_file.exists():
         if os.path.islink(env_file):
             raise EnvRemediationError("écriture refusée : .env est un lien symbolique")
@@ -1026,6 +1048,14 @@ def _prepare_env_file_content(
         # vérité. Aucune seconde lecture ne peut fusionner un snapshot divergent.
         raw_existing, _ = _read_text_secure(env_file)
         merged_secrets = _parse_env_strict(raw_existing)
+        # Lignes existantes gardées telles quelles : les réencoder perdrait les
+        # commentaires et changerait `A=x # note` ou `URL=http://${HOTE}`.
+        kept = [
+            line
+            for line in split_env_lines(raw_existing)
+            if line.lstrip().startswith("#")
+            or line.partition("=")[0].strip() not in validated_dict
+        ]
 
     merged_secrets.update(validated_dict)
 
@@ -1034,7 +1064,7 @@ def _prepare_env_file_content(
     if total_merged_chars > _MAX_TOTAL_SECRET_CHARS:
         raise EnvRemediationError("volume total des secrets supérieur à 1 Mio")
 
-    lines = [f"{k}={format_env_value(v)}" for k, v in merged_secrets.items()]
+    lines = [*kept, *(f"{k}={format_env_value(v)}" for k, v in validated_dict.items())]
     content = "\n".join(lines) + "\n"
 
     if len(content.encode("utf-8")) > _MAX_READ_BYTES:
@@ -1200,7 +1230,8 @@ def plan_gitignore_change(
     except EnvRemediationError:
         raise
 
-    if _is_env_covered_in_gitignore(existing_content, pattern=clean_pattern):
+    target = confined.absolute.parent / clean_pattern
+    if not _needs_env_rule(existing_content, target, clean_pattern):
         return None
 
     if existing_content and not existing_content.endswith("\n"):

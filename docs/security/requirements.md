@@ -126,7 +126,7 @@ Tests complémentaires (même fichiers) : corpus d'obfuscations exigé
   (surface MCP fermée, masquage avant sérialisation, messages sans caractères
   de contrôle, machine d'états Finding exigeant l'humain). Livraison partielle
   par #80 (T28.2) : `tests/security/test_prompt_injection.py::test_qualify_prompt_isolated_and_output_constrained`
-  prouve le prompt système versionné (`heimdall/mcp/prompts/qualify_v1.md`,
+  prouve le prompt système versionné (`heimdall/mcp/prompts/qualify_v2.md`,
   sans donnée scannée), le délimiteur aléatoire par requête, le schéma JSON
   strict transmis au paramètre `format` d'Ollama (`additionalProperties: false`,
   enum fermé) et revalidé côté client par pydantic strict (`QualifyVerdict`,
@@ -288,8 +288,7 @@ Tests complémentaires (même fichiers) : corpus d'obfuscations exigé
   pas à faire ignorer un fichier dont le contenu est majoritairement textuel
   (le refus est alors explicite) ; un secret coupé par un retour à la ligne
   est recherché dans une fenêtre multi-ligne bornée à 4 Kio, sur deux lignes
-  contiguës uniquement, les lignes vides intercalées (`\n\n`) sont hors
-  périmètre (limite documentée tickets #23/#24) ; la clé HMAC
+  au plus séparées par cinq lignes vides ou commentées ; la clé HMAC
   locale est durcie (fichier `0600`, propriétaire vérifié, parent `0700`,
   parent symlink refusé, `..` refusé) et son indisponibilité lève `ScanError`
   au lieu d'une clé éphémère.

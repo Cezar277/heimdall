@@ -1,9 +1,9 @@
 """Contrat du prompt de qualification — T28.2 (#80).
 
-Le prompt système vit dans ``qualify_v1.md`` (ressource versionnée, chargée
+Le prompt système vit dans ``qualify_v2.md`` (ressource versionnée, chargée
 ici) et le schéma JSON de sortie dans ``QUALIFY_FORMAT_V1`` : ensemble ils
-forment la version **qualify_v1** du contrat de tri. Un changement de l'un
-ou de l'autre se livre en ``qualify_v2`` (nouveau fichier, nouvelle
+forment la version **qualify_v2** du contrat de tri. Un changement de l'un
+ou de l'autre se livre en ``qualify_v3`` (nouveau fichier, nouvelle
 constante), jamais par édition silencieuse — le nom et l'empreinte SHA-256
 du fichier sont journalisés à chaque appel par ``heimdall.llm.qualify``.
 
@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any, Final
 
 # Version du contrat : nom du fichier + empreinte journalisées à chaque appel.
-PROMPT_NAME: Final[str] = "qualify_v1"
+PROMPT_NAME: Final[str] = "qualify_v2"
 PROMPT_FILENAME: Final[str] = f"{PROMPT_NAME}.md"
 
 # Verdicts du tri : enum fermé, référencé par le schéma ci-dessous.
@@ -66,12 +66,18 @@ QUALIFY_FORMAT_V1: Final[dict[str, Any]] = {
 }
 
 # Plafond du candidat : le serveur MCP #27 borne déjà chaque ligne masquée
-# (``gitdiff.MAX_LINE_CHARS`` = 2000) ; un extrait plus grand ne peut pas
-# tenir dans la fenêtre du modèle (``num_ctx`` 1024) sans troncature
-# silencieuse, donc il est refusé fail-closed plutôt qu'envoyé. Le plafond
-# suit ``num_ctx`` et devra être réévalué avec lui si #81 qualifie des
-# extraits multi-lignes plus grands.
+# (``gitdiff.MAX_LINE_CHARS`` = 2000) ; un extrait plus grand est refusé
+# fail-closed plutôt qu'envoyé. ``fit_context`` garantit ensuite que le
+# message complet tient dans la fenêtre du modèle (``num_ctx``).
 MAX_CANDIDATE_CHARS: Final[int] = 2000
+
+# Début de la ligne à juger, posé par l'appelant (jamais par le dépôt : les
+# lignes de contexte portent leur propre préfixe).
+CANDIDATE_PREFIX: Final[str] = "candidat "
+CONTEXT_PREFIX: Final[str] = "contexte "
+# Jetons ajoutés par le gabarit de conversation du modèle (rôles, bornes).
+_TEMPLATE_TOKENS: Final[int] = 32
+_FORGED_MARKER: Final[re.Pattern[str]] = re.compile(r"<(?=\s{0,8}REDACTED)", re.IGNORECASE)
 
 
 class CandidateTooLargeError(ValueError):
@@ -106,6 +112,50 @@ def prompt_digest() -> str:
     lectures (installation en cours de mise à jour).
     """
     return hashlib.sha256(load_qualify_prompt().encode("utf-8")).hexdigest()
+
+
+def escape_forged_markers(text: str) -> str:
+    """Neutralise un ``<REDACTED…`` écrit dans le dépôt, avant tout masquage.
+
+    Après cet échappement, seul le masquage peut poser un vrai marqueur : le
+    dépôt ne peut plus faire passer une ligne pour déjà masquée (#293).
+    """
+    return _FORGED_MARKER.sub("&lt;", text)
+
+
+def token_ceiling(text: str) -> int:
+    """Majorant prudent du nombre de jetons, sans tokenizer ni appel réseau.
+
+    Un caractère ASCII coûte au plus un jeton ; hors ASCII, le repli par octets
+    du tokenizer en coûte au plus un par octet UTF-8. C'est donc ``len`` en
+    octets : large, mais jamais optimiste.
+    """
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def fit_context(candidate: str, num_ctx: int, num_predict: int) -> str:
+    """Retire les lignes de contexte les plus éloignées jusqu'à tenir dans la fenêtre.
+
+    La ligne candidate et le prompt système ne sont jamais tronqués ; s'ils ne
+    tiennent pas seuls, refus fail-closed (``CandidateTooLargeError``).
+    """
+    lines = candidate.split("\n")
+    position = next(
+        (index for index, line in enumerate(lines) if line.startswith(CANDIDATE_PREFIX)), None
+    )
+    budget = num_ctx - num_predict - _TEMPLATE_TOKENS
+    first, last = 0, len(lines)
+    while True:
+        kept = "\n".join(lines[first:last])
+        messages = build_messages(kept)
+        if sum(token_ceiling(message["content"]) for message in messages) <= budget:
+            return kept
+        if position is None or last - first <= 1:
+            raise CandidateTooLargeError("candidat trop long : fenetre du modele depassee")
+        if position - first >= last - 1 - position:
+            first += 1
+        else:
+            last -= 1
 
 
 def build_messages(candidate: str) -> list[dict[str, str]]:

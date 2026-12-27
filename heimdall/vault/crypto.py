@@ -74,6 +74,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from heimdall.vault.common_words import COMMON_WORDS
+
 _KEY_SIZE_BYTES: int = 32  # AES-256 / KEK 256 bits
 _NONCE_SIZE_BYTES: int = 12  # nonce AES-GCM 96 bits, unique par chiffrement (#67)
 _TAG_SIZE_BYTES: int = 16  # étiquette d'authentification GCM, en fin de ciphertext
@@ -254,7 +256,11 @@ _KEYBOARD_SEQUENCES: tuple[str, ...] = (
     "zxcvbnm",
     "abcdefghijklmnopqrstuvwxyz",
     "01234567890",
-    "1qaz2wsx3edc4rfv",
+    "1qaz2wsx3edc4rfv5tgb6yhn7ujm",
+    "aqwzsxedcrfvtgbyhnujikolpm",
+    "qazwsxedcrfvtgbyhnujmikolp",
+    "00112233445566778899",
+    "aabbccddeeffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz",
 )
 _ALL_SEQUENCES: tuple[str, ...] = _KEYBOARD_SEQUENCES + tuple(
     sequence[::-1] for sequence in _KEYBOARD_SEQUENCES
@@ -277,9 +283,48 @@ _PREDICTABLE_WORDS: tuple[str, ...] = (
     "azerty",
     "qwerty",
 )
+# Voir `common_words` : chaque mot coûte un essai de petit dictionnaire.
+_MAX_COMMON_WORD: int = max(map(len, COMMON_WORDS))
+# Substitutions usuelles (« P@ssw0rd ») : elles n'arrêtent aucun dictionnaire.
+_LEET: dict[int, int] = str.maketrans("@4013$5!", "aaoiessi")
+_SEPARATORS: frozenset[str] = frozenset(" -_.,;:!?'/#")
+_SEPARATOR_BITS: float = 1.0
+_MAX_SEPARATORS: int = 2
 _YEAR_PATTERN: re.Pattern[str] = re.compile(r"(?:19|20)\d\d")
+# Date complète (« 1985-06-12 », « 12/06/1985 ») : environ 2^15 jours par siècle.
+_DATE_PATTERN: re.Pattern[str] = re.compile(
+    r"(?:19|20)\d\d[-/._]?(?:0[1-9]|1[0-2])[-/._]?(?:0[1-9]|[12]\d|3[01])"
+    r"|(?:0[1-9]|[12]\d|3[01])[-/._]?(?:0[1-9]|1[0-2])[-/._]?(?:19|20)\d\d"
+)
+_DATE_BITS: float = 15.0
 _MIN_PATTERN_CHARS: int = 4
 _PREDICTABLE_WORD_BITS: float = 8.0
+# Mot isolé absent de la liste mais prononçable (« Champions ») : au plus un
+# tirage dans un dictionnaire de 2^21 formes.
+_WORD_BITS: float = 21.0
+
+#: Un mot courant tiré au hasard dans la liste (environ 1 100 mots) vaut 10 bits ;
+#: les mots de deux ou trois lettres sont peu nombreux et remplissent les phrases.
+_COMMON_WORD_BITS: float = 10.0
+_SHORT_WORD_BITS: float = 6.0
+_SHORT_WORD_CHARS: int = 3
+_WORD_RUN: re.Pattern[str] = re.compile(r"[A-Z]?[a-z]{3,13}(?![a-z])|[A-Z]{4,14}(?![A-Za-z])")
+# Déterminants, prépositions et pronoms : tirés au hasard ils sont rares ; deux
+# d'entre eux signalent une phrase construite, donc devinable par un modèle.
+_GRAMMAR_WORDS: frozenset[str] = frozenset(
+    "le la les un une des du de et est au aux dans sur pour avec mon ma mes ton ta tes son sa ses"
+    " notre votre je tu il elle on nous vous ils que qui ne pas ce cette"
+    " the a an of to in on for with and is are was my your his her our their i you he she we they"
+    " that this it not".split()
+)
+_MIN_GRAMMAR_WORDS: int = 2
+_MIN_GRAMMAR_RATIO: float = 0.2
+#: Langue naturelle : 1 à 1,5 bit par caractère (Shannon, 1951).
+_SENTENCE_CHAR_BITS: float = 1.5
+_SENTENCE: re.Pattern[str] = re.compile(r"[^\W\d_]+(?:[^\w]+[^\W\d_]+)*(?:[^\w]*\d{0,8})?[^\w]*")
+_VOWELS: frozenset[str] = frozenset("aeiouy")
+_MIN_VOWEL_RATIO: float = 0.25
+_CONSONANT_CLUSTER: re.Pattern[str] = re.compile(r"[b-df-hj-np-tv-xz]{4}")
 
 # Label de domaine stable de la sous-clé d'empreinte (invariant 5 : la KEK de
 # chiffrement n'est jamais réutilisée directement comme clé HMAC). Changer ce
@@ -832,7 +877,7 @@ def generate_loopback_tls_pair(
         raise ValueError("durée de validité invalide (1 à 3650 jours)")
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     not_after = now + datetime.timedelta(days=days)
     certificate = (
         x509.CertificateBuilder()
@@ -924,10 +969,33 @@ def _zeroize_buffer(buffer: bytearray) -> None:
     buffer[:] = b"\x00" * len(buffer)
 
 
-def _estimate_master_key_bits(key_bytes: bytes) -> float:
+def _pronounceable_run(text: str, position: int) -> int:
+    """Longueur du mot entier qui commence ici, ou 0 s'il n'en a pas la forme."""
+    if position and text[position - 1].isalpha() and not text[position].isupper():
+        return 0
+    match = _WORD_RUN.match(text, position)
+    if match is None:
+        return 0
+    word = match.group().lower()
+    vowels = sum(letter in _VOWELS for letter in word)
+    if vowels < _MIN_VOWEL_RATIO * len(word) or _CONSONANT_CLUSTER.search(word):
+        return 0
+    return len(word)
+
+
+def _is_sentence(text: str) -> bool:
+    """Vrai pour une phrase grammaticale, suivie au plus d'une année ou d'un nombre."""
+    if _SENTENCE.fullmatch(text) is None:
+        return False
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    count = sum(word in _GRAMMAR_WORDS for word in words)
+    return count >= max(_MIN_GRAMMAR_WORDS, _MIN_GRAMMAR_RATIO * len(words))
+
+
+def _estimate_master_key_bits(key_bytes: bytes) -> float:  # noqa: PLR0912
     """Estime en bits le coût de devinette d'une clé maîtresse (#284).
 
-    La clé est découpée de gauche à droite. Une suite de clavier, une séquence,
+    La clé est découpée de la façon la moins coûteuse. Une suite de clavier, une séquence,
     une sous-chaîne déjà vue, un mot courant ou une année coûtent quelques bits
     d'un bloc ; tout autre caractère coûte ``log2`` de la taille de l'alphabet
     employé. C'est une borne indicative, pas une mesure d'entropie : une phrase
@@ -946,11 +1014,17 @@ def _estimate_master_key_bits(key_bytes: bytes) -> float:
     )
     char_bits = math.log2(max(pool, 2))
     folded = "".join(char.lower()[0] for char in text)
+    plain = folded.translate(_LEET)
+    separators = {char for char in folded if char in _SEPARATORS}
+    # Un ou deux séparateurs répétés entre les mots : un choix, pas de l'aléa.
+    if len(separators) > _MAX_SEPARATORS:
+        separators.clear()
 
-    bits = 0.0
-    position = 0
-    while position < len(folded):
-        # Candidats (longueur couverte, coût) ; le plus long l'emporte.
+    # best[i] : coût minimal des i premiers caractères, tous découpages confondus.
+    # Un découpage glouton lirait « il » dans « iloveyou » et raterait la suite.
+    best = [0.0] + [math.inf] * len(folded)
+    for position in range(len(folded)):
+        # Candidats (longueur couverte, coût).
         candidates: list[tuple[int, float]] = []
 
         length = 0
@@ -973,18 +1047,30 @@ def _estimate_master_key_bits(key_bytes: bytes) -> float:
         candidates.extend(
             (len(word), _PREDICTABLE_WORD_BITS)
             for word in _PREDICTABLE_WORDS
-            if folded.startswith(word, position)
+            if folded.startswith(word, position) or plain.startswith(word, position)
         )
+        candidates.extend(
+            (size, _SHORT_WORD_BITS if size <= _SHORT_WORD_CHARS else _COMMON_WORD_BITS)
+            for size in range(2, min(_MAX_COMMON_WORD, len(plain) - position) + 1)
+            if plain[position : position + size] in COMMON_WORDS
+        )
+        length = _pronounceable_run(text, position)
+        if length * char_bits > _WORD_BITS:
+            candidates.append((length, _WORD_BITS))
+        if folded[position] in separators:
+            candidates.append((1, _SEPARATOR_BITS))
         if _YEAR_PATTERN.match(folded, position):
             candidates.append((4, _PREDICTABLE_WORD_BITS))
+        date = _DATE_PATTERN.match(folded, position)
+        if date is not None:
+            candidates.append((len(date.group()), _DATE_BITS))
 
-        if candidates:
-            length, cost = max(candidates, key=lambda candidate: (candidate[0], -candidate[1]))
-        else:
-            length, cost = 1, char_bits
-        bits += cost
-        position += length
-    return bits
+        for length, cost in (*candidates, (1, char_bits)):
+            end = position + length
+            best[end] = min(best[end], best[position] + cost)
+    if _is_sentence(text):
+        return min(best[-1], _SENTENCE_CHAR_BITS * len(text))
+    return best[-1]
 
 
 def _validate_master_key_complexity(key_bytes: bytes, *, require_robust: bool = True) -> None:
@@ -1030,7 +1116,7 @@ def _validate_master_key_complexity(key_bytes: bytes, *, require_robust: bool = 
         raise WeakMasterKeyError(
             "Clé maîtresse invalide : trop prévisible (suites clavier, répétitions "
             "ou mots courants). Utiliser une clé aléatoire (openssl rand -base64 32) "
-            "ou 6 mots tirés au hasard. Vault existant : remplacer la clé avec "
+            "ou 7 mots tirés au hasard. Vault existant : remplacer la clé avec "
             "`heimdall vault rotate-kek`."
         )
 
@@ -1660,6 +1746,15 @@ class VaultCipher:
             return constant_time_equal(candidate_fp, expected_fingerprint)
         direct_fp = self.compute_secret_hmac(value)
         return constant_time_equal(direct_fp, expected_fingerprint)
+
+
+def read_tls_cert_expiry(cert_pem: bytes) -> datetime.datetime:
+    """Retourne la date d'expiration UTC d'un certificat PEM (confinement crypto)."""
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    expires = getattr(cert, "not_valid_after_utc", None)
+    if expires is None:
+        expires = cert.not_valid_after.replace(tzinfo=datetime.UTC)
+    return expires
 
 
 def encrypt_at_rest(plaintext: bytes, key_id: str) -> bytes:

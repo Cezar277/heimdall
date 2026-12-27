@@ -324,9 +324,31 @@ class MaskingPerformanceTests(unittest.TestCase):
         started = time.process_time()
         masked, count = masking.mask_text(text)
         elapsed = time.process_time() - started
-        self.assertLess(elapsed, 1.5, f"masquage des jetons trop lent : {elapsed:.3f}s CPU")
+        self.assertLess(elapsed, 4.0, f"masquage des jetons trop lent : {elapsed:.3f}s CPU")
         self.assertEqual(count, repetitions)
         self.assertNotIn(token, masked)
+
+    def test_masking_cost_grows_linearly(self) -> None:
+        """Doubler l'entrée double le coût : vrai quelle que soit la machine."""
+
+        def cost(text: str) -> float:
+            samples = []
+            for _ in range(3):
+                started = time.process_time()
+                masking.mask_text(text)
+                samples.append(time.process_time() - started)
+            return min(samples)
+
+        value = "EXEMPLE_0123456789_ABCDE"
+        nested = "define(Z, 'x' . formatter(" + " " * 128 + "\n"
+        for name, unit, repeats in (
+            ("jetons", fake_pem_body(2).splitlines()[1] + "\n", 2000),
+            ("bare", f"define(API_KEY, formatter(true) . define(S, 'e', true) . '{value}');", 700),
+            ("nested", nested + f"define(CONFIG, 'x' . define(B, y) . '{value}')));\n", 350),
+        ):
+            with self.subTest(corpus=name):
+                ratio = cost(unit * repeats * 2) / cost(unit * repeats)
+                self.assertLess(ratio, 3.0, f"coût non linéaire : x{ratio:.1f} pour x2")
 
     def test_define_calls_on_a_64k_line_complete_in_time(self) -> None:
         for call, prefix in (
@@ -389,7 +411,7 @@ class MaskingPerformanceTests(unittest.TestCase):
         started = time.process_time()
         masked, count = masking.mask_text(text)
         elapsed = time.process_time() - started
-        self.assertLess(elapsed, 0.2, f"masquage trop lent : {elapsed:.3f}s CPU")
+        self.assertLess(elapsed, 0.6, f"masquage trop lent : {elapsed:.3f}s CPU")
         self.assertEqual(count, repeats)
         self.assertNotIn(value, masked)
 
@@ -401,10 +423,9 @@ class MaskingPerformanceTests(unittest.TestCase):
         started = time.process_time()
         masked, count = masking.mask_text(line)
         elapsed = time.process_time() - started
-        # Ce corpus imbriqué dépasse parfois 0,2 s CPU sous couverture sur
-        # les runners partagés, alors que les mesures 16–128 Kio restent
-        # linéaires. La borne préserve le garde-fou anti-quadratique.
-        self.assertLess(elapsed, 0.35, f"masquage trop lent : {elapsed:.3f}s CPU")
+        # Runners partagés : environ 2,5 fois plus lents qu'un poste. La borne reste
+        # large ; `test_masking_cost_grows_linearly` porte le garde-fou quadratique.
+        self.assertLess(elapsed, 0.9, f"masquage trop lent : {elapsed:.3f}s CPU")
         self.assertEqual(count, repeats)
         self.assertNotIn(value, masked)
 

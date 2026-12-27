@@ -461,8 +461,9 @@ def vault_init_command(docker: Path | None = _DOCKER_OPTION) -> None:
     )
     typer.echo(f"Certificat approuvé par le client : {display_path(paths['ca'])}.")
     typer.echo(
-        "IMPORTANT : sauvegardez ce fichier de configuration dans un coffre séparé ; "
-        "sans lui, les secrets du Vault sont définitivement perdus."
+        "IMPORTANT : sauvegardez ce fichier de configuration (server.env) dans un "
+        "coffre séparé ; le perdre rend TOUS les secrets du Vault définitivement "
+        "illisibles. Utilisez `heimdall vault backup <dest>` pour sauvegarder la base."
     )
     if docker is None:
         typer.echo(_LOCAL_SAME_UID_WARNING, err=True)

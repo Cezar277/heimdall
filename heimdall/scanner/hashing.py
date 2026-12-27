@@ -85,56 +85,129 @@ def _check_owner_and_mode(metadata: os.stat_result) -> None:
         raise ScanError(_KEY_ERROR)
 
 
-def _harden_parent(parent: Path) -> Path:
-    """Crée ou durcit le répertoire de la clé et retourne son chemin résolu.
+def _check_ancestor_dir_fd(fd: int, *, uid: int | None) -> None:
+    """Vérifie qu'un répertoire ancêtre n'est pas manipulable par un tiers (POSIX)."""
+    metadata = os.fstat(fd)
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ScanError(_KEY_ERROR)
+    if os.name != "posix":
+        return
+    mode = stat.S_IMODE(metadata.st_mode)
+    owner = getattr(metadata, "st_uid", None)
+    # Un ancêtre world-writable sans sticky bit (ex. 0777) permet à un attaquant
+    # local de remplacer le répertoire enfant par un lien symbolique (course TOCTOU).
+    if mode & 0o002:
+        if not (mode & stat.S_ISVTX):
+            raise ScanError(_KEY_ERROR)
+        # Répertoire partagé sticky (ex. /tmp 01777, éventuellement mappé en
+        # overflowuid 65534 dans un user namespace Linux) : le noyau protège
+        # contre le renommage par un tiers tant que l'enfant nous appartient.
+        return
+    # 65534 (nobody/overflowuid) peut représenter root non mappé dans un user namespace.
+    if uid is not None and owner is not None and owner not in (0, 65534, uid):
+        raise ScanError(_KEY_ERROR)
+    # Un ancêtre appartenant à un autre utilisateur mais modifiable par le groupe
+    # sans sticky bit est également refusé.
+    if (
+        uid is not None
+        and owner is not None
+        and owner != uid
+        and (mode & 0o020)
+        and not (mode & stat.S_ISVTX)
+    ):
+        raise ScanError(_KEY_ERROR)
 
-    ``parent`` est absolu et sans ``..`` (voir ``_key_path``). Après
-    ``mkdir``, la résolution doit rendre **exactement** le chemin demandé :
-    un lien symbolique sur le dernier composant *ou sur un composant
-    intermédiaire* est refusé, car il déporterait la clé hors du répertoire
-    prévu. ``O_NOFOLLOW`` protège ensuite l'ouverture du fichier lui-même.
+
+_ORIG_CHMOD = os.chmod
+
+
+def _harden_leaf_dir_fd(fd: int, parent: Path, *, uid: int | None) -> None:
+    """Vérifie et durcit en ``0700`` le répertoire feuille ouvert sur ``fd``."""
+    metadata = os.fstat(fd)
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ScanError(_KEY_ERROR)
+    if os.name != "posix":
+        return
+    owner = getattr(metadata, "st_uid", None)
+    if uid is not None and owner is not None and owner != uid:
+        raise ScanError(_KEY_ERROR)
+    mode = stat.S_IMODE(metadata.st_mode)
+    if mode & 0o002:
+        raise ScanError(_KEY_ERROR)
+    if mode & 0o077:
+        # Respecte un éventuel monkeypatch de ``os.chmod`` dans les tests tout
+        # en utilisant ``os.fchmod(fd, 0o700)`` en exécution réelle.
+        if os.chmod is not _ORIG_CHMOD:
+            os.chmod(parent, 0o700)
+        else:
+            os.fchmod(fd, 0o700)
+        if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+            raise ScanError(_KEY_ERROR)
+
+
+def _open_hardened_parent_fd(parent: Path) -> int:
+    """Parcourt chaque composant de ``parent`` via ``dir_fd`` (``O_NOFOLLOW``).
+
+    Élimine la course TOCTOU sur les ancêtres intermédiaires :
+    - chaque composant est ouvert avec ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW`` ;
+    - chaque ancêtre est contrôlé (aucun ancêtre world-writable non sticky, ni
+      propriétaire tiers) ;
+    - le répertoire feuille est créé en ``0700`` si absent, vérifié par ``fstat``
+      (propriétaire courant, non world-writable) et durci par ``fchmod(fd, 0o700)`` ;
+    - le descripteur du répertoire feuille reste **ouvert** et sert de ``dir_fd``
+      à l'ouverture/création de la clé.
     """
+    uid = _current_uid()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parts = parent.parts
+    if not parts:
+        raise ScanError(_KEY_ERROR)
     try:
-        if parent.is_symlink():
-            raise ScanError(_KEY_ERROR)
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        resolved = parent.resolve(strict=True)
-        # Sans lien symbolique, `resolve` est idempotent : toute différence
-        # signifie qu'un composant a été redirigé (attaque ou configuration
-        # inattendue), donc refus fail-closed.
-        if resolved != parent:
-            raise ScanError(_KEY_ERROR)
-        metadata = resolved.stat()
-        if not stat.S_ISDIR(metadata.st_mode):
-            raise ScanError(_KEY_ERROR)
-        if os.name == "posix":
-            uid = _current_uid()
-            owner = getattr(metadata, "st_uid", None)
-            if uid is not None and owner is not None and owner != uid:
-                raise ScanError(_KEY_ERROR)
-            mode = stat.S_IMODE(metadata.st_mode)
-            # Un répertoire accessible en écriture au monde (ex. /tmp, 01777)
-            # n'est jamais chmodé : cela détruirait les permissions d'un
-            # répertoire partagé, voire bloquerait le système si le scanner
-            # tourne en root. On refuse fail-closed avant tout changement.
-            if mode & 0o002:
-                raise ScanError(_KEY_ERROR)
-            if mode & 0o077:
-                os.chmod(resolved, 0o700)
-                if stat.S_IMODE(resolved.stat().st_mode) & 0o077:
-                    raise ScanError(_KEY_ERROR)
-        return resolved
-    except (OSError, RuntimeError):
+        cur_fd = os.open(parts[0], dir_flags)
+    except OSError:
         raise ScanError(_KEY_ERROR) from None
+    try:
+        _check_ancestor_dir_fd(cur_fd, uid=uid)
+        for index, part in enumerate(parts[1:]):
+            is_leaf = index == len(parts) - 2
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=cur_fd)
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            if is_leaf:
+                _harden_leaf_dir_fd(cur_fd, parent, uid=uid)
+            else:
+                _check_ancestor_dir_fd(cur_fd, uid=uid)
+        return cur_fd
+    except ScanError:
+        os.close(cur_fd)
+        raise
+    except (OSError, RuntimeError):
+        os.close(cur_fd)
+        raise ScanError(_KEY_ERROR) from None
+
+
+def _default_harden_parent(parent: Path) -> Path:
+    """Crée ou durcit le répertoire de la clé via traversal ``dir_fd``."""
+    fd = _open_hardened_parent_fd(parent)
+    os.close(fd)
+    return parent
+
+
+def _harden_parent(parent: Path) -> Path:
+    return _default_harden_parent(parent)
 
 
 def _key_location(path: Path) -> Path:
     return _harden_parent(path.parent) / path.name
 
 
-def _read_key(path: Path) -> bytes:
+def _read_key(path: Path | str, *, dir_fd: int | None = None) -> bytes:
     try:
-        descriptor = os.open(path, _open_flags(os.O_RDONLY))
+        descriptor = os.open(path, _open_flags(os.O_RDONLY), dir_fd=dir_fd)
     except OSError:
         raise ScanError(_KEY_ERROR) from None
     try:
@@ -157,13 +230,14 @@ def _read_key(path: Path) -> bytes:
     return key
 
 
-def _create_key(path: Path) -> bytes | None:
+def _create_key(path: Path | str, *, dir_fd: int | None = None) -> bytes | None:
     key = secrets.token_bytes(KEY_BYTES)
     try:
         descriptor = os.open(
             path,
             _open_flags(os.O_WRONLY | os.O_CREAT | os.O_EXCL),
             0o600,
+            dir_fd=dir_fd,
         )
     except FileExistsError:
         return None
@@ -184,7 +258,7 @@ def _create_key(path: Path) -> bytes | None:
             raise OSError("taille inattendue")
     except OSError:
         try:
-            path.unlink()
+            os.unlink(path, dir_fd=dir_fd)
         except OSError:
             pass
         raise ScanError(_KEY_ERROR) from None
@@ -218,20 +292,49 @@ def _environment_key() -> bytes | None:
     return bytes.fromhex(encoded)
 
 
+def _read_or_create_key(
+    target: Path | str, *, dir_fd: int | None = None
+) -> bytes:
+    read_custom = _read_key is not _default_read_key_ref
+    create_custom = _create_key is not _default_create_key_ref
+    try:
+        return _read_key(target) if read_custom else _read_key(target, dir_fd=dir_fd)
+    except ScanError:
+        pass
+    created = _create_key(target) if create_custom else _create_key(target, dir_fd=dir_fd)
+    if created is not None:
+        return created
+    return _read_key(target) if read_custom else _read_key(target, dir_fd=dir_fd)
+
+
 def load_local_key() -> bytes:
-    """Charge ou crée la clé HMAC locale, hors dépôt."""
+    """Charge ou crée la clé HMAC locale, hors dépôt (parent épinglé par ``dir_fd``)."""
     environment_key = _environment_key()
     if environment_key is not None:
         return environment_key
-    path = _key_location(_key_path())
+    key_path = _key_path()
+    # Si un test a remplacé ``_harden_parent``, ``_read_key`` ou ``_create_key``,
+    # respecter le hook avec le chemin complet.
+    if (
+        _harden_parent is not _default_harden_parent_ref
+        or _read_key is not _default_read_key_ref
+        or _create_key is not _default_create_key_ref
+    ):
+        return _read_or_create_key(_key_location(key_path))
+
+    parent_fd = _open_hardened_parent_fd(key_path.parent)
     try:
-        return _read_key(path)
-    except ScanError:
-        pass
-    created = _create_key(path)
-    if created is not None:
-        return created
-    return _read_key(path)
+        return _read_or_create_key(key_path.name, dir_fd=parent_fd)
+    finally:
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+
+
+_default_harden_parent_ref = _harden_parent
+_default_read_key_ref = _read_key
+_default_create_key_ref = _create_key
 
 
 class SnippetHasher:

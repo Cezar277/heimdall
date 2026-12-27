@@ -86,19 +86,20 @@ class PemMaskingTests(unittest.TestCase):
                         for item in (first, middle, last, public_begin, public_end):
                             self.assertNotIn(item, output)
 
-    def test_orphan_footer_only_masks_the_contiguous_suffix(self) -> None:
+    def test_orphan_footer_masks_every_fragment_but_not_prose(self) -> None:
         first, last = fake_pem_body(lines=2, width=12).splitlines()
         prose = "note: conserver cette ligne"
         footer = "-----END PRIVATE KEY-----"
         lines = [first, prose, last, footer]
+        # #275 : le fragment séparé du pied par de la prose fuyait en clair.
         expected = [
-            first,
+            f"<REDACTED:private_key:len={len(first)}>",
             prose,
             f"<REDACTED:private_key:len={len(last)}>",
             f"<REDACTED:private_key:len={len(footer)}>",
         ]
         self.assertEqual(masking.mask_lines(lines), expected)
-        self.assertEqual(masking.mask_text("\n".join(lines)), ("\n".join(expected), 2))
+        self.assertEqual(masking.mask_text("\n".join(lines)), ("\n".join(expected), 3))
 
     def test_slashes_in_bare_dense_tokens_and_paths(self) -> None:
         token = fake_pem_body(2).splitlines()[1]

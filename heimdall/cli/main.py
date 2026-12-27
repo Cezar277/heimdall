@@ -20,6 +20,7 @@ candidat). Les messages sont statiques.
 """
 
 import json
+import sys
 from pathlib import Path
 from typing import Final
 
@@ -27,7 +28,9 @@ import typer
 
 import heimdall
 from heimdall.cli import diagnostics
+from heimdall.cli.banner import banner_command
 from heimdall.cli.cold_start import collect_cold_start, render_cold_start
+from heimdall.cli.doctor import doctor_command
 from heimdall.cli.fix import fix_command
 from heimdall.cli.history import collect_history, render_history
 from heimdall.cli.hook import hook_app
@@ -37,9 +40,12 @@ from heimdall.cli.scan import (
     EXIT_ERROR,
     EXIT_FINDINGS,
     ToolFailure,
+    apply_baseline,
     collect,
+    load_guarded_baseline,
     render_json,
     render_public_digest_warnings,
+    render_sarif,
     render_text,
 )
 from heimdall.cli.vault_client import RUN_CONTEXT_SETTINGS, vault_run
@@ -47,6 +53,7 @@ from heimdall.cli.vault_keys import vault_app
 from heimdall.llm.rejections import RejectionJournal, rejection_summary
 from heimdall.mcp.server import run_stdio
 from heimdall.scanner.allowlist import Allowlist
+from heimdall.scanner.baseline import write_baseline
 from heimdall.scanner.errors import ScanError
 
 #: Libellé **unique** du code 2 : une panne anticipée (`ScanError`,
@@ -74,6 +81,8 @@ _QUICKSTART: Final[str] = (
     "  heimdall init          installe le hook et fait un premier scan\n\n"
     "  heimdall scan          cherche les secrets dans l'arbre de travail\n\n"
     "  heimdall fix           déplace chaque secret vers .env, avec validation Y/N\n\n"
+    "  heimdall doctor        vérifie Git, hook, Ollama, Vault, TLS et permissions\n\n"
+    "  heimdall banner        affiche et anime le Gjallarhorn\n\n"
     "Vault local chiffré : heimdall vault init --help. "
     "En cas d'erreur, ajoutez --debug pour voir la cause."
 )
@@ -91,6 +100,11 @@ app.add_typer(vault_app, name="vault")
 app.add_typer(hook_app, name="hook")
 
 app.command("init")(init_command)
+app.command("doctor")(doctor_command)
+app.command(
+    "banner",
+    help="Affiche et anime le Gjallarhorn, égérie ASCII de Heimdall.",
+)(banner_command)
 
 app.command(
     "fix",
@@ -142,8 +156,19 @@ def _root(
         raise typer.Exit(0)
 
 
+_MAX_PUSHED_REFS_CHARS: Final[int] = 1024 * 1024
+
+
+def _read_pushed_refs() -> str:
+    """Entrée du hook ``pre-push``, bornée ; trop longue, le push est refusé."""
+    text = sys.stdin.read(_MAX_PUSHED_REFS_CHARS + 1)
+    if len(text) > _MAX_PUSHED_REFS_CHARS:
+        raise ScanError("trop de références envoyées")
+    return text
+
+
 @app.command()
-def scan(  # noqa: PLR0913, PLR0917
+def scan(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
     path: str = typer.Argument(".", help="Chemin du dépôt à analyser."),
     config: str | None = typer.Option(
         None,
@@ -181,6 +206,12 @@ def scan(  # noqa: PLR0913, PLR0917
         "--staged",
         help="Analyse les blobs de l'index (ajoutés ou modifiés) au lieu de l'arbre de travail.",
     ),
+    pre_push: bool = typer.Option(
+        False,
+        "--pre-push",
+        help="Réservé au hook pre-push : lit sur stdin les références envoyées.",
+        hidden=True,
+    ),
     strict: bool = typer.Option(
         False, "--strict", help="Refuse les contenus exclus au lieu de rendre un rapport partiel."
     ),
@@ -188,6 +219,21 @@ def scan(  # noqa: PLR0913, PLR0917
         False,
         "--json",
         help="Sortie JSON sur stdout (contrat machine heimdall.scan.v1).",
+    ),
+    output_format: str | None = typer.Option(
+        None,
+        "--format",
+        help="Format de sortie : text, json ou sarif (onglet Security GitHub).",
+    ),
+    baseline: str | None = typer.Option(
+        None,
+        "--baseline",
+        help="Fichier de référence (.heimdall-baseline.json) des secrets déjà connus à ignorer.",
+    ),
+    write_baseline_path: str | None = typer.Option(
+        None,
+        "--write-baseline",
+        help="Enregistre les détections actuelles (empreintes HMAC seules) comme baseline.",
     ),
     debug: bool = _DEBUG_OPTION,
 ) -> None:
@@ -226,6 +272,19 @@ def scan(  # noqa: PLR0913, PLR0917
     if diff is not None and staged:
         _echo_stderr_best_effort("options incompatibles : --diff et --staged")
         raise typer.Exit(code=2)
+    if pre_push and (ci or staged or diff is not None):
+        _echo_stderr_best_effort("options incompatibles : --pre-push est un périmètre à part")
+        raise typer.Exit(code=2)
+    if output_format is not None and output_format not in {"text", "json", "sarif"}:
+        _echo_stderr_best_effort("format invalide : attendu text, json ou sarif")
+        raise typer.Exit(code=2)
+    if json_output and output_format not in (None, "json"):
+        _echo_stderr_best_effort("options incompatibles : --json et --format")
+        raise typer.Exit(code=2)
+    if baseline is not None and write_baseline_path is not None:
+        _echo_stderr_best_effort("options incompatibles : --baseline et --write-baseline")
+        raise typer.Exit(code=2)
+    effective_format = "json" if json_output else (output_format or "text")
 
     try:
         custom_allowlist = Allowlist.empty() if no_allowlist else None
@@ -233,22 +292,50 @@ def scan(  # noqa: PLR0913, PLR0917
             _scan_root_argument(path),
             staged=staged,
             diff=diff,
+            pushed=_read_pushed_refs() if pre_push else None,
             config=config,
             allowlist=custom_allowlist,
             ci=ci,
             respect_gitignore=not no_gitignore,
             strict=strict,
         )
+        baseline_ignored = 0
+        if baseline is not None:
+            loaded_baseline, baseline_rel = load_guarded_baseline(
+                _scan_root_argument(path),
+                baseline,
+                ci=ci,
+                staged=staged,
+            )
+            report, baseline_ignored = apply_baseline(
+                report,
+                loaded_baseline,
+                baseline_rel_path=baseline_rel,
+            )
+        if write_baseline_path is not None:
+            written = write_baseline(write_baseline_path, report.findings)
+            typer.echo(
+                f"heimdall scan : baseline écrite ({len(written)} entrée(s), aucune valeur).",
+                err=True,
+            )
+            raise typer.Exit(code=EXIT_CLEAN if report.complete else EXIT_ERROR)
         # Le **rendu** et le résumé --ci sont dans le même try que la
         # collecte : un échec de rendu (bug futur, panne mémoire, écriture
         # refusée) est une erreur d'outillage, jamais l'exit 1 réservé aux
         # secrets avérés (invariant 11). Un try qui ne couvrirait que
         # `collect()` laisserait une traceback Typer sortir en 1.
-        if json_output:
+        if effective_format == "json":
             typer.echo(render_json(report))
+        elif effective_format == "sarif":
+            typer.echo(render_sarif(report, version=heimdall.__version__))
         else:
             typer.echo(render_text(report))
-        if ci or json_output:
+        if baseline_ignored > 0:
+            typer.echo(
+                f"heimdall scan : {baseline_ignored} secret(s) connu(s) ignoré(s) par la baseline.",
+                err=True,
+            )
+        if ci or effective_format in {"json", "sarif"}:
             # En JSON/CI, l'aide humaine reste sur stderr : le contrat stdout
             # heimdall.scan.v1 et ses sept champs Finding sont inchangés (#298).
             warning_text = render_public_digest_warnings(report)
@@ -282,6 +369,8 @@ def scan(  # noqa: PLR0913, PLR0917
         )
         if diff is not None and any(item.reason == "too_large" for item in report.skipped):
             exit_code = EXIT_ERROR
+    except typer.Exit:
+        raise
     except (ScanError, ToolFailure) as exc:
         # Erreur d'outillage : le périmètre n'a pas été analysé en entier.
         # Jamais 0, jamais 1 : c'est 2 (REQ-SEC-07). L'écriture est

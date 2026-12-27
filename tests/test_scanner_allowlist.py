@@ -1048,7 +1048,7 @@ def test_samm_toml_block_matches_versioned_config() -> None:
     figeant l'égalité règle par règle (nom, description, critères).
     """
     repo_root = Path(__file__).resolve().parent.parent
-    doc = (repo_root / "docs" / "t24-samm.md").read_text(encoding="utf-8")
+    doc = (repo_root / "docs" / "internal" / "t24-samm.md").read_text(encoding="utf-8")
     section = doc.split("## Fichier versionné", 1)[1]
     blocks = re.findall(r"```toml\n(.*?)```", section, re.DOTALL)
     assert blocks, "aucun bloc TOML dans la fiche SAMM"

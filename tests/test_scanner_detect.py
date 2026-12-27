@@ -194,10 +194,13 @@ def test_signature_rules_are_identifiable() -> None:
     assert names == {
         "aws_access_key_id",
         "aws_secret_access_key",
+        "gcp_service_account_private_key",
+        "azure_connection_string",
         "stripe_secret_key",
         "slack_token",
         "slack_app_token",
         "slack_rotating_token",
+        "slack_webhook_url",
         "github_classic_pat",
         "github_fine_grained_pat",
         "jwt",
@@ -209,11 +212,78 @@ def test_signature_rules_are_identifiable() -> None:
         "service_stripe_webhook",
         "service_digitalocean",
         "service_shopify",
+        "service_anthropic",
+        "service_openai",
+        "service_sendgrid",
+        "service_huggingface",
+        "service_pypi",
         "url_password",
         "authorization_header",
         "credential_double_quoted",
         "credential_single_quoted",
         "credential_unquoted",
+        "mysql_cli_password",
+        "sql_identified_by",
+        "set_password_call",
+        "credential_triple_quoted",
+        "credential_backtick",
+        "context_comparison",
+        "context_commented",
+        "context_percent_encoded",
+        "context_subscript",
+        "context_escaped_json",
+        "context_here_document",
+        "context_named_element",
+        "context_yaml_tag",
+        "context_url_without_user",
+        "context_tool_value",
+        "context_connection_part",
+        "context_near_literal",
+        "context_bare_account",
+        "context_account_pair",
+        "context_person_account",
+        "context_hashed_literal",
+        "context_session_cookie",
+        "context_test_case",
+        "cli_user_password",
+        "context_account_table",
+        "context_command_value",
+        "context_value_first",
+        "context_sentence_value",
+        "context_short_name",
+        "context_nested_value",
+        "context_option_value",
+        "context_dsn",
+        "context_jdbc_call",
+        "context_secret_call",
+        "cli_listed_option",
+        "cli_password_option",
+        "cli_echo_pipe",
+        "context_connect_call",
+        "context_value_name",
+        "context_table_cell",
+        "context_wrapped",
+        "context_fallback",
+        "context_shell_default",
+        "context_spaced_literal",
+        "context_html_password",
+        "context_prose",
+        "context_reversed_comparison",
+        "context_directive",
+        "context_pgpass",
+        "context_cookie",
+        "context_name_value",
+        "context_call_pair",
+        "context_xml_element",
+        "cli_curl_user",
+        "cli_netrc",
+        "cli_setx",
+        "cli_openssl",
+        "cli_sshpass",
+        "cli_container_login",
+        "cli_redis",
+        "cli_htpasswd",
+        "cli_sudo_stdin",
     }
     matches = find_signature_matches(f'AWS = "{_aws()}"')
     assert len(matches) == 1
@@ -348,10 +418,11 @@ def test_dot_prefixed_app_token_is_still_detected(tmp_path: Path) -> None:
     assert [(finding["line"], finding["type"]) for finding in findings] == [(1, "slack")]
 
 
-def test_unknown_slack_family_is_not_reported(tmp_path: Path) -> None:
-    """Limite documentée : une famille Slack non publiée n'est pas couverte."""
+def test_unknown_slack_family_is_reported_by_entropy_only(tmp_path: Path) -> None:
+    """Aucune signature pour une famille non publiée ; l'entropie la rattrape."""
     token = fake_token("xoxo-", 24)
-    assert _scan_lines(tmp_path, f'SLACK = "{token}"') == []
+    findings = _scan_lines(tmp_path, f'SLACK = "{token}"')
+    assert [finding["source"] for finding in findings] == ["entropy"]
 
 
 def test_slack_token_after_a_dot_is_detected(tmp_path: Path) -> None:
@@ -563,15 +634,12 @@ def test_split_secret_beyond_the_window_is_fail_closed(tmp_path: Path) -> None:
         find_candidates(str(tmp_path))
 
 
-def test_secret_split_by_a_blank_line_is_a_documented_limit(tmp_path: Path) -> None:
-    """Limite figée : la fenêtre ne joint que deux lignes contiguës.
-
-    Une ligne vide intercalée sort de la fenêtre : le secret n'est pas
-    détecté, conformément à la limite documentée du scanner.
-    """
+@pytest.mark.parametrize("gap", ["\n", "\n\n", "# note\n", "\n# a\n// b\n"])
+def test_secret_after_blank_or_comment_lines_is_detected(tmp_path: Path, gap: str) -> None:
+    """Lignes vides et commentaires ne séparent plus un nom de sa valeur."""
     secret = fake_token("", 40)
-    _write(tmp_path, "blank.py", f'aws_secret_access_key =\n\n"{secret}"\n')
-    assert find_candidates(str(tmp_path)) == []
+    _write(tmp_path, "blank.py", f'aws_secret_access_key =\n{gap}"{secret}"\n')
+    assert "aws" in {finding["type"] for finding in find_candidates(str(tmp_path))}
 
 
 def test_secret_split_across_two_contiguous_lines_is_detected(tmp_path: Path) -> None:
@@ -584,11 +652,11 @@ def test_secret_split_across_two_contiguous_lines_is_detected(tmp_path: Path) ->
     ]
 
 
-def test_secret_split_by_more_than_two_newlines_is_a_documented_limit(tmp_path: Path) -> None:
-    """Limite figée : au-delà de deux lignes contiguës, la coupure n'est pas vue."""
+def test_secret_beyond_the_skipped_lines_is_a_documented_limit(tmp_path: Path) -> None:
+    """Limite figée : au-delà de cinq lignes, le nom et la valeur ne sont plus reliés."""
     secret = fake_token("", 40)
-    _write(tmp_path, "gap.py", f'aws_secret_access_key =\n\n\n"{secret}"\n')
-    assert find_candidates(str(tmp_path)) == []
+    _write(tmp_path, "gap.py", "aws_secret_access_key =\n" + "\n" * 5 + f'"{secret}"\n')
+    assert "aws" not in {finding["type"] for finding in find_candidates(str(tmp_path))}
 
 
 # --- Exclusions (#59) -------------------------------------------------------
@@ -730,9 +798,11 @@ def test_the_deprecated_binary_helper_is_not_exported() -> None:
     assert "is_known_binary" not in exclusions.__all__
     assert set(exclusions.__all__) == {
         "ARBRES_HORS_PERIMETRE",
+        "binary_strings",
         "decode_text",
         "est_base_vcs",
         "est_chemin_hors_perimetre",
+        "is_plain_binary",
     }
 
 

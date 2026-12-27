@@ -36,6 +36,12 @@ _STRIPE_SECRET_KEY = "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc"
 _SLACK_BOT_TOKEN = "xoxb-" + "123456789012-123456789012-" + "A1b2C3d4E5f6G7h8I9j0K1l2"
 _SLACK_APP_TOKEN = "xapp-1-A0123456789-1234567890123-" + "a1b2c3d4e5f6" * 4
 _SLACK_ROTATING_TOKEN = "xoxe.xapp-1-A0123456789-1234567890123-" + "a1b2c3d4e5f6"
+_SLACK_WEBHOOK_URL = (
+    "https://hooks.slack.com/services/"
+    + "T0123456789/"
+    + "B0123456789/"
+    + "AbCdEfGhIjKlMnOpQrStUvWx"
+)
 
 # --- Bornes Slack : une seule source de vérité ------------------------------
 
@@ -171,6 +177,20 @@ RULES: Final[tuple[Rule, ...]] = (
         keywords=(),
         positive=f'SLACK_ROTATING_TOKEN = "{_SLACK_ROTATING_TOKEN}"',
         negative='SLACK_ROTATING_TOKEN = "xoxe.short"',
+    ),
+    make_rule(
+        id="slack_webhook_url",
+        description="URL de webhook entrant Slack (motif inspiré de Gitleaks MIT).",
+        regex=(
+            r"(?P<value>https://hooks\.slack\.com/"
+            r"(?:services|workflows|triggers)/"
+            r"[A-Za-z0-9+/]{8,64}/[A-Za-z0-9+/]{8,64}/[A-Za-z0-9]{16,64}"
+            r"(?![A-Za-z0-9]))"
+        ),
+        finding_type="slack",
+        keywords=("hooks.slack.com",),
+        positive=f'SLACK_WEBHOOK = "{_SLACK_WEBHOOK_URL}"',
+        negative='SLACK_WEBHOOK = "https://hooks.slack.com/services/short"',
     ),
 )
 

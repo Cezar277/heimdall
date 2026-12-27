@@ -35,9 +35,10 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import Depends
@@ -122,6 +123,88 @@ ProjectId = Annotated[
         pattern=PROJECT_ID_PATTERN,
     ),
 ]
+
+# Portées API (F-08) : lecture seule pour `heimdall run` / `vault pull`.
+ApiKeyScope = Literal["read", "write", "read_write"]
+ALLOWED_API_KEY_SCOPES: frozenset[str] = frozenset({"read", "write", "read_write"})
+_DURATION_PATTERN: re.Pattern[str] = re.compile(r"^([1-9][0-9]{0,5})([smhd])$")
+_READ_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def validate_api_key_scope(scope: str) -> ApiKeyScope:
+    """Valide une portée de clé API (read, write ou read_write)."""
+    if not isinstance(scope, str) or scope not in ALLOWED_API_KEY_SCOPES:
+        raise ValueError("Portée invalide : valeurs acceptées read, write ou read_write.")
+    return scope  # type: ignore[return-value]
+
+
+def parse_duration_to_iso(duration: str) -> str:
+    """Convertit une durée bornée (ex. 30d, 12h, 45m, 60s) en ISO 8601 UTC."""
+    match = (
+        _DURATION_PATTERN.fullmatch(duration.strip().lower())
+        if isinstance(duration, str)
+        else None
+    )
+    if match is None:
+        raise ValueError("Durée invalide : format attendu <entier><s|m|h|d> (ex. 30d, 12h).")
+    amount = int(match.group(1))
+    unit = match.group(2)
+    delta_map = {
+        "s": timedelta(seconds=amount),
+        "m": timedelta(minutes=amount),
+        "h": timedelta(hours=amount),
+        "d": timedelta(days=amount),
+    }
+    return (datetime.now(UTC) + delta_map[unit]).isoformat()
+
+
+def validate_api_key_expiry(expires_at: str | None) -> str | None:
+    """Valide un horodatage d'expiration ISO 8601 UTC futur (ou None)."""
+    if expires_at is None:
+        return None
+    if not isinstance(expires_at, str) or not expires_at.strip():
+        raise ValueError("Date d'expiration invalide (ISO 8601 UTC attendu).")
+    raw = expires_at.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        raise ValueError("Date d'expiration invalide (ISO 8601 UTC attendu).") from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    if parsed <= datetime.now(UTC):
+        raise ValueError("La date d'expiration doit être dans le futur.")
+    return parsed.astimezone(UTC).isoformat()
+
+
+def is_api_key_expired(expires_at: str | None) -> bool:
+    """Vrai si une date d'expiration est définie et dépassée (fail-closed si corrompue)."""
+    if not expires_at:
+        return False
+    raw = expires_at.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed <= datetime.now(UTC)
+
+
+def _scope_allows_method(scope: str | None, method: str) -> bool:
+    if scope not in ALLOWED_API_KEY_SCOPES:
+        return False
+    if scope == "read_write":
+        return True
+    if scope == "read":
+        return method.upper() in _READ_HTTP_METHODS
+    if scope == "write":
+        return method.upper() not in _READ_HTTP_METHODS
+    return False
+
 
 # Aligné sur `crypto._MIN_PEPPER_BYTES` : défense en profondeur si les
 # empreintes stockées et le pepper fuient (résistance hors ligne).
@@ -449,11 +532,13 @@ class IssuedApiKey:
     project_id: str
     raw_key: str
     created_at: str
+    scope: str = "read_write"
+    expires_at: str | None = None
 
     def __repr__(self) -> str:
         return (
             f"IssuedApiKey(key_id={self.key_id!r}, project_id={self.project_id!r}, "
-            "raw_key=<REDACTED>)"
+            f"scope={self.scope!r}, expires_at={self.expires_at!r}, raw_key=<REDACTED>)"
         )
 
 
@@ -466,6 +551,8 @@ class ApiKeyEntry:
     key_hash: str
     created_at: str
     revoked_at: str | None = None
+    expires_at: str | None = None
+    scope: str = "read_write"
 
 
 class ApiKeyRegistry:
@@ -543,7 +630,14 @@ class ApiKeyRegistry:
 
     # -- Enregistrement ----------------------------------------------------
 
-    def register(self, raw_key: str, project_id: str) -> str:
+    def register(
+        self,
+        raw_key: str,
+        project_id: str,
+        *,
+        scope: str = "read_write",
+        expires_at: str | None = None,
+    ) -> str:
         """Enregistre une clé API brute et retourne son identifiant.
 
         La clé brute n'est ni conservée ni journalisée : seule son empreinte
@@ -553,9 +647,16 @@ class ApiKeyRegistry:
         """
         raw_key = validate_raw_api_key(raw_key)
         key_hash = hash_project_api_key(raw_key, pepper=self._require_pepper())
-        return self.register_hash(key_hash, project_id)
+        return self.register_hash(key_hash, project_id, scope=scope, expires_at=expires_at)
 
-    def register_hash(self, key_hash: str, project_id: str) -> str:
+    def register_hash(
+        self,
+        key_hash: str,
+        project_id: str,
+        *,
+        scope: str = "read_write",
+        expires_at: str | None = None,
+    ) -> str:
         """Enregistre une empreinte déjà calculée (amorçage opérateur).
 
         L'empreinte doit être un HMAC-SHA256 hexadécimal de 64 caractères : une
@@ -572,6 +673,8 @@ class ApiKeyRegistry:
             )
         self._require_pepper()
         project_id = validate_project_id(project_id)
+        validated_scope = validate_api_key_scope(scope)
+        validated_expiry = validate_api_key_expiry(expires_at)
         with self._persist_lock:
             with self._lock:
                 existing_id = self._entry_id_for_hash(key_hash)
@@ -583,7 +686,22 @@ class ApiKeyRegistry:
                     return existing_id
             key_id = f"key_{uuid4().hex}"
             created_at = get_iso_timestamp()
-            effective_id, revoked = self._persist_hash(key_id, key_hash, project_id, created_at)
+            if validated_scope == "read_write" and validated_expiry is None:
+                effective_id, revoked = self._persist_hash(
+                    key_id,
+                    key_hash,
+                    project_id,
+                    created_at,
+                )
+            else:
+                effective_id, revoked = self._persist_hash(
+                    key_id,
+                    key_hash,
+                    project_id,
+                    created_at,
+                    scope=validated_scope,
+                    expires_at=validated_expiry,
+                )
             with self._lock:
                 self._entries[effective_id] = ApiKeyEntry(
                     key_id=effective_id,
@@ -591,6 +709,8 @@ class ApiKeyRegistry:
                     key_hash=key_hash,
                     created_at=created_at,
                     revoked_at=created_at if revoked else None,
+                    expires_at=validated_expiry,
+                    scope=validated_scope,
                 )
                 if not revoked:
                     self._active[key_hash] = project_id
@@ -598,7 +718,13 @@ class ApiKeyRegistry:
             logger.debug("Clé API enregistrée pour le projet %s.", project_id)
             return effective_id
 
-    def issue(self, project_id: str) -> IssuedApiKey:
+    def issue(
+        self,
+        project_id: str,
+        *,
+        scope: str = "read_write",
+        expires_at: str | None = None,
+    ) -> IssuedApiKey:
         """Émet une clé API neuve pour un projet et la rend UNE SEULE FOIS.
 
         La clé brute est retournée à l'appelant (affichage unique à la
@@ -606,9 +732,13 @@ class ApiKeyRegistry:
         empreinte.
         """
         project_id = validate_project_id(project_id)
+        validated_scope = validate_api_key_scope(scope)
+        validated_expiry = validate_api_key_expiry(expires_at)
         self._require_pepper()
         raw_key = generate_project_api_key()
-        key_id = self.register(raw_key, project_id)
+        key_id = self.register(
+            raw_key, project_id, scope=validated_scope, expires_at=validated_expiry
+        )
         with self._lock:
             entry = self._entries.get(key_id)
         created_at = entry.created_at if entry is not None else get_iso_timestamp()
@@ -617,6 +747,8 @@ class ApiKeyRegistry:
             project_id=project_id,
             raw_key=raw_key,
             created_at=created_at,
+            scope=validated_scope,
+            expires_at=validated_expiry,
         )
 
     def revoke(self, key_id: str) -> bool:
@@ -697,12 +829,15 @@ class ApiKeyRegistry:
                 return entry_id
         return None
 
-    def _persist_hash(
+    def _persist_hash(  # noqa: PLR0913 - colonnes SQL explicites
         self,
         key_id: str,
         key_hash: str,
         project_id: str,
         created_at: str,
+        *,
+        scope: str = "read_write",
+        expires_at: str | None = None,
     ) -> tuple[str, bool]:
         """Persiste l'empreinte dans SQLite et retourne ``(identifiant, révoquée)``.
 
@@ -716,9 +851,10 @@ class ApiKeyRegistry:
         with db_session(self._db_path) as conn:
             ensure_project(conn, project_id)
             conn.execute(
-                "INSERT INTO api_keys (id, project_id, key_hash, created_at, revoked_at) "
-                "VALUES (?, ?, ?, ?, NULL) ON CONFLICT(key_hash) DO NOTHING",
-                (key_id, project_id, key_hash, created_at),
+                "INSERT INTO api_keys "
+                "(id, project_id, key_hash, created_at, revoked_at, expires_at, scope) "
+                "VALUES (?, ?, ?, ?, NULL, ?, ?) ON CONFLICT(key_hash) DO NOTHING",
+                (key_id, project_id, key_hash, created_at, expires_at, scope),
             )
             row = conn.execute(
                 "SELECT id, project_id, revoked_at FROM api_keys WHERE key_hash = ?",
@@ -739,20 +875,57 @@ def lookup_db_api_key(db_path: Any, provided_hash: str) -> tuple[str | None, int
 
     Le parcours est exhaustif (pas de sortie précoce) et chaque empreinte est
     comparée en temps constant : le coût est le même que la clé soit connue,
-    inconnue ou révoquée. Une clé révoquée n'est jamais retenue.
+    inconnue, expirée ou révoquée. Une clé révoquée ou expirée n'est jamais retenue.
     """
     if not (isinstance(db_path, Path) and db_path.is_file()):
         raise DatabaseUnavailableError("Stockage temporairement indisponible.")
     matching_project: str | None = None
     evaluated = 0
     with db_session(db_path) as conn:
-        cursor = conn.execute("SELECT project_id, key_hash, revoked_at FROM api_keys")
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(api_keys)").fetchall()}
+        if "expires_at" in cols:
+            cursor = conn.execute(
+                "SELECT project_id, key_hash, revoked_at, expires_at FROM api_keys"
+            )
+        else:
+            cursor = conn.execute(
+                "SELECT project_id, key_hash, revoked_at, NULL AS expires_at FROM api_keys"
+            )
         for row in cursor.fetchall():
             evaluated += 1
             if constant_time_equal(provided_hash, row["key_hash"]):
-                if not row["revoked_at"]:
+                if not row["revoked_at"] and not is_api_key_expired(row["expires_at"]):
                     matching_project = row["project_id"]
     return matching_project, evaluated
+
+
+def _lookup_api_key_scope(registry: ApiKeyRegistry, key_hash: str) -> str | None:
+    """Lit la portée d'une empreinte déjà validée (fail-closed : None = refus).
+
+    Aucun repli ouvert vers ``read_write`` : une colonne absente, une ligne
+    introuvable, une portée vide ou hors ``ALLOWED_API_KEY_SCOPES`` retourne
+    ``None`` et entraîne un refus 403. Les bases héritées doivent passer par
+    la migration explicite (`init_db`).
+    """
+    if registry.storage_backend == "sqlite" and registry.db_path is not None:
+        with db_session(registry.db_path) as conn:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(api_keys)").fetchall()}
+            if "scope" not in cols:
+                return None
+            row = conn.execute(
+                "SELECT scope FROM api_keys WHERE key_hash = ? AND revoked_at IS NULL",
+                (key_hash,),
+            ).fetchone()
+        if row is None or not isinstance(row["scope"], str):
+            return None
+        scope_val = row["scope"]
+        return scope_val if scope_val in ALLOWED_API_KEY_SCOPES else None
+    with registry.lock:
+        entry_id = registry._entry_id_for_hash(key_hash)
+        if entry_id is not None:
+            scope_val = registry._entries[entry_id].scope
+            return scope_val if scope_val in ALLOWED_API_KEY_SCOPES else None
+    return None
 
 
 def find_api_key_project(app: Any, provided_hash: str) -> tuple[str | None, int]:
@@ -783,10 +956,17 @@ def find_api_key_project(app: Any, provided_hash: str) -> tuple[str | None, int]
     evaluated = 0
     with registry.lock:
         registered_keys = tuple(registry.active_hashes.items())
+        entries_by_hash = {entry.key_hash: entry for entry in registry._entries.values()}
     for reg_hash, proj_id in registered_keys:
         evaluated += 1
         if constant_time_equal(provided_hash, reg_hash):
-            matching_project = proj_id
+            entry = entries_by_hash.get(reg_hash)
+            if (
+                entry is not None
+                and not entry.revoked_at
+                and not is_api_key_expired(entry.expires_at)
+            ):
+                matching_project = proj_id
     return matching_project, evaluated
 
 
@@ -840,7 +1020,7 @@ def _require_auth(request: Request) -> bool:
     return bool(getattr(settings, "require_auth", True))
 
 
-async def verify_api_key(
+async def verify_api_key(  # noqa: PLR0912 - contrôles d'authentification ordonnés
     request: Request,
     api_key: Annotated[str | None, Depends(project_api_key_header)] = None,
 ) -> str | None:
@@ -933,6 +1113,10 @@ async def verify_api_key(
     if getattr(request.state, "audit_key_id", None) is None:
         request.state.audit_key_id = registry.key_id_for_hash(provided_hash)
         request.state.audit_key_id_checked = True
+    key_scope = _lookup_api_key_scope(registry, provided_hash)
+    request.state.api_key_scope = key_scope
+    if not _scope_allows_method(key_scope, request.method):
+        raise _forbidden()
     return matching_project
 
 
@@ -1005,21 +1189,29 @@ def require_project_access() -> Callable[..., Awaitable[str | None]]:
 # ---------------------------------------------------------------------------
 
 
-def issue_api_key(db_path: Path, project_id: str, pepper: str) -> IssuedApiKey:
-    """Émet une clé API de projet et ne persiste que son empreinte (#64).
+def issue_api_key(
+    db_path: Path,
+    project_id: str,
+    pepper: str,
+    *,
+    scope: str = "read_write",
+    expires_at: str | None = None,
+) -> IssuedApiKey:
+    """Émet une clé API de projet et ne persiste que son empreinte (#64, F-08).
 
     Utilisé par la CLI `heimdall vault key create` : la clé brute est retournée
     à l'appelant qui l'affiche UNE SEULE FOIS, jamais journalisée ni stockée.
     """
     registry = ApiKeyRegistry(pepper=pepper, storage_backend="sqlite", db_path=db_path)
-    return registry.issue(project_id)
+    return registry.issue(project_id, scope=scope, expires_at=expires_at)
 
 
 def list_registered_keys(db_path: Path, project_id: str | None = None) -> list[dict[str, Any]]:
     """Retourne les métadonnées des clés API enregistrées.
 
     Ni la clé brute ni son empreinte ne sont retournées : seules l'identifiant,
-    le projet, la date de création et l'éventuelle révocation sont exposées.
+    le projet, la date de création, la portée, l'expiration et l'éventuelle
+    révocation sont exposées.
 
     Un filtre de projet hors contrat est refusé (fail-fast) : un simple
     « aucune clé » masquerait une coquille de configuration opérateur.
@@ -1027,8 +1219,15 @@ def list_registered_keys(db_path: Path, project_id: str | None = None) -> list[d
     if project_id is not None:
         project_id = validate_project_id(project_id)
     with db_session(db_path) as conn:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(api_keys)").fetchall()}
+        select_extra = (
+            ", expires_at, scope"
+            if {"expires_at", "scope"} <= cols
+            else ", NULL AS expires_at, 'read_write' AS scope"
+        )
         rows = conn.execute(
-            "SELECT id, project_id, created_at, revoked_at FROM api_keys ORDER BY created_at ASC"
+            f"SELECT id, project_id, created_at, revoked_at{select_extra} "  # noqa: S608  # nosec B608 - fragment statique
+            "FROM api_keys ORDER BY created_at ASC"
         ).fetchall()
     return [
         dict(row)
@@ -1056,6 +1255,7 @@ def revoke_registered_key(db_path: Path, key_id: str) -> bool:
 
 
 __all__ = [
+    "ALLOWED_API_KEY_SCOPES",
     "API_KEY_HEADER_NAME",
     "ProjectId",
     "validate_key_id",
@@ -1068,14 +1268,18 @@ __all__ = [
     "generate_project_api_key",
     "hash_project_api_key",
     "heimdall_env_mode",
+    "is_api_key_expired",
     "issue_api_key",
     "list_registered_keys",
     "lookup_db_api_key",
+    "parse_duration_to_iso",
     "project_api_key_header",
     "require_explicit_pepper",
     "require_project_access",
     "revoke_registered_key",
+    "validate_api_key_expiry",
     "validate_api_key_pepper",
+    "validate_api_key_scope",
     "validate_project_id",
     "validate_raw_api_key",
     "verify_api_key",

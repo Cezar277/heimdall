@@ -73,7 +73,7 @@ _VALID_SERVER_HMAC_KEY = "k7_H9mP2xW4vL1zR8yB3qT6nF0sV5jC8dE4uA1gX7oZ"
 _VALID_ALT_HMAC_KEY = "m3_Q8vK1zT6nF0sV5jC8dE4uA1gX7oZ2xW4vL9yB3rP"
 _VALID_KEK = generate_server_hmac_key()  # base64url 256 bits valide (anti-flakiness)
 _VALID_PEPPER = "p3pp3r_s3rv3r_s3cur3_t0k3n_256_b1ts_v4ult"
-_VALID_MASTER_KEY = "m4st3r_p4ssphr4s3_s3cur3_v4ult_k3y_t0k3n"
+_VALID_MASTER_KEY = "k9Qx7!vR2mZ8#pL4nW6^bT1@yF5&jH3c"
 
 
 class SecretHmacCryptoTests(TestCase):
@@ -2479,8 +2479,8 @@ class SammProofLineIntegrityTests(TestCase):
     def test_t116_samm_sheet_permalinks_and_line_references_valid(self) -> None:
         """Chaque permalien de docs/t116-samm.md pointe vers une tranche de code existante."""
         repo_root = Path(__file__).resolve().parents[1]
-        samm_path = repo_root / "docs" / "t116-samm.md"
-        self.assertTrue(samm_path.exists(), "La fiche docs/t116-samm.md est introuvable.")
+        samm_path = repo_root / "docs" / "internal" / "t116-samm.md"
+        self.assertTrue(samm_path.exists(), "La fiche docs/internal/t116-samm.md est introuvable.")
         content = samm_path.read_text(encoding="utf-8")
 
         pattern = re.compile(

@@ -25,7 +25,7 @@ Ce guide est le chemin d'installation testé pour l'audit croisé. Il couvre :
 - Linux x86_64 ou arm64.
 - Docker Engine 24+ et Docker Compose v2 (`docker compose version`).
 - `git`, `openssl`, `curl`, `gpg`.
-- Python 3.10+ pour la CLI locale.
+- Python 3.11+ pour la CLI locale.
 - Le port **8443** libre sur `127.0.0.1`.
 - Environ 1 Go d'espace disque pour l'image et les données.
 
@@ -44,7 +44,7 @@ python3 --version
 ```sh
 git clone https://github.com/Cezar277/heimdall.git
 cd heimdall
-# Révision auditée (voir docs/t41-samm.md) : installation reproductible.
+# Révision auditée (voir docs/internal/t41-samm.md) : installation reproductible.
 git checkout t41-audit
 test "$(git rev-parse HEAD)" = "49bb5ccce63a102e1f00a075f1cd6c83dfbe366e" || {
   echo "tag t41-audit déplacé : révision non auditée" >&2
@@ -133,7 +133,7 @@ test -r secrets/vault_tls_cert.pem || {
 }
 ```
 
-- `HEIMDALL_VAULT_MASTER_KEY` : clé aléatoire (comme ci-dessus) ou phrase de 6
+- `HEIMDALL_VAULT_MASTER_KEY` : clé aléatoire (comme ci-dessus) ou phrase de 7
   mots tirés au hasard, 32 octets minimum, **sans espaces de bord**. Les suites
   de clavier, répétitions et mots courants sont refusés. Elle dérive la KEK par
   Argon2id au démarrage.
@@ -576,7 +576,7 @@ Détail : [limites acceptées](security/risks.md#limites-acceptées-issues-du-pe
 
 ## 11. Preuves et test à froid
 
-- Preuves SAMM et commandes vérifiées : [`docs/t41-samm.md`](t41-samm.md).
-- Protocole et résultats du test à froid : [`docs/t122-cold-test.md`](t122-cold-test.md).
+- Preuves SAMM et commandes vérifiées : [`docs/internal/t41-samm.md`](internal/t41-samm.md).
+- Protocole et résultats du test à froid : [`docs/internal/t122-cold-test.md`](internal/t122-cold-test.md).
 - En cas de blocage, ouvrez un ticket avec la sortie de
   `docker compose logs --tail=100 vault` et la commande exacte utilisée.

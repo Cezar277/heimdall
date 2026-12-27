@@ -23,12 +23,15 @@ Codes de sortie (convention de la CLI) : 0 (succès), 1 (échec opérationnel),
 """
 
 import asyncio
+import functools
 import hmac
 import json
 import os
 import sqlite3
 import stat
+from collections.abc import Callable
 from pathlib import Path
+from typing import ParamSpec
 
 import typer
 
@@ -52,6 +55,7 @@ from heimdall.cli.vault_setup import (
 from heimdall.vault import atomic
 from heimdall.vault import auth as vault_auth
 from heimdall.vault.audit import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, SqliteAuditLog
+from heimdall.vault.backup import BackupError, backup_vault_db, restore_vault_db
 from heimdall.vault.crypto import (
     KekHmacContinuityError,
     VaultCipher,
@@ -68,6 +72,7 @@ from heimdall.vault.database import (
     rotate_secrets_kek,
     validate_kek_version,
 )
+from heimdall.vault.server_lock import VaultDbLock, VaultLockError
 
 key_app = typer.Typer(
     name="key",
@@ -150,6 +155,41 @@ def _resolve_db_path(db_path: Path | None) -> Path:
     return resolved
 
 
+_P = ParamSpec("_P")
+_HELD_LOCKS: list[VaultDbLock] = []
+
+
+def _releases_vault_lock(command: Callable[_P, None]) -> Callable[_P, None]:
+    """Rend à la sortie de la commande le verrou de ``_resolve_db_path_for_write``."""
+
+    @functools.wraps(command)
+    def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> None:
+        try:
+            command(*args, **kwargs)
+        finally:
+            while _HELD_LOCKS:
+                _HELD_LOCKS.pop().release()
+
+    return wrapper
+
+
+def _resolve_db_path_for_write(db_path: Path | None) -> Path:
+    """Résout la base et la réserve jusqu'à la fin de la commande.
+
+    Verrou partagé, compatible avec un serveur actif : sans lui, une révocation
+    faite pendant une restauration serait annoncée puis perdue avec l'ancien fichier.
+    """
+    resolved = _resolve_db_path(db_path)
+    if resolved.is_file():
+        lock = VaultDbLock(resolved, exclusive=False)
+        try:
+            lock.acquire()
+        except VaultLockError as exc:
+            raise ValueError(str(exc)) from None
+        _HELD_LOCKS.append(lock)
+    return resolved
+
+
 def _assert_regular_non_empty_db_file(path: Path) -> None:
     """Refuse une base absente, vide, non régulière ou un lien symbolique.
 
@@ -175,8 +215,19 @@ def _explicit_pepper() -> str:
     return vault_auth.require_explicit_pepper(os.environ.get("HEIMDALL_VAULT_API_KEY_PEPPER"))
 
 
+_BACKUP_DEST_ARG = typer.Argument(
+    ...,
+    help="Chemin de destination du fichier de sauvegarde SQLite (.db).",
+)
+_RESTORE_SRC_ARG = typer.Argument(
+    ...,
+    help="Chemin de la sauvegarde SQLite à restaurer.",
+)
+
+
 @key_app.command("create")
-def create_key(
+@_releases_vault_lock
+def create_key(  # noqa: PLR0913, PLR0917 - options CLI explicites
     project: str = typer.Option(
         ...,
         "--project",
@@ -184,6 +235,21 @@ def create_key(
         help="Identifiant du projet : une minuscule, puis minuscules, chiffres, _ ou - (64 max).",
     ),
     db_path: Path | None = _DB_PATH_OPTION,
+    scope: str = typer.Option(
+        "read_write",
+        "--scope",
+        help="Portée de la clé : read (lecture seule), write, ou read_write (défaut).",
+    ),
+    expires_in: str | None = typer.Option(
+        None,
+        "--expires-in",
+        help="Durée de validité (ex. 30d, 12h, 45m).",
+    ),
+    expires_at: str | None = typer.Option(
+        None,
+        "--expires-at",
+        help="Date d'expiration ISO 8601 UTC (incompatible avec --expires-in).",
+    ),
     save: bool = typer.Option(
         False,
         "--save",
@@ -195,6 +261,9 @@ def create_key(
     allow_unrestricted_acl: bool = ALLOW_UNRESTRICTED_ACL_OPTION,
 ) -> None:
     """Émet une clé API de projet et l'affiche UNE SEULE FOIS (ou l'enregistre avec --save)."""
+    if expires_in is not None and expires_at is not None:
+        typer.echo("Erreur : --expires-in et --expires-at sont incompatibles.", err=True)
+        raise typer.Exit(code=2)
     if save:
         try:
             # Avant l'émission : un refus ne doit pas laisser de clé orpheline.
@@ -203,20 +272,34 @@ def create_key(
             typer.echo(f"Erreur : {exc}", err=True)
             raise typer.Exit(code=2) from None
     try:
-        resolved = _resolve_db_path(db_path)
+        resolved = _resolve_db_path_for_write(db_path)
         pepper = _explicit_pepper()
         vault_auth.validate_project_id(project)
+        validated_scope = vault_auth.validate_api_key_scope(scope)
+        raw_expiry = (
+            vault_auth.parse_duration_to_iso(expires_in)
+            if expires_in is not None
+            else expires_at
+        )
+        validated_expiry = vault_auth.validate_api_key_expiry(raw_expiry)
     except ValueError as exc:
         typer.echo(f"Erreur : {exc}", err=True)
         raise typer.Exit(code=2) from None
     try:
         init_db(resolved)
-        issued = vault_auth.issue_api_key(resolved, project, pepper)
+        issued = vault_auth.issue_api_key(
+            resolved,
+            project,
+            pepper,
+            scope=validated_scope,
+            expires_at=validated_expiry,
+        )
     except Exception:
         # Aucun détail interne (chemin, SQL, clé) dans la sortie : le message
         # reste générique, comme le contrat d'erreurs du serveur.
         typer.echo("Erreur : échec de l'émission de la clé API.", err=True)
         raise typer.Exit(code=1) from None
+    expiry_label = issued.expires_at or "aucune"
     if save:
         try:
             saved = save_client_key(
@@ -232,6 +315,8 @@ def create_key(
             )
             typer.echo(f"Identifiant : {issued.key_id}")
             typer.echo(f"Projet      : {issued.project_id}")
+            typer.echo(f"Portée      : {issued.scope}")
+            typer.echo(f"Expiration  : {expiry_label}")
             return
     typer.echo(
         "Clé API de projet émise — affichée UNE SEULE FOIS, à copier maintenant :"
@@ -239,6 +324,8 @@ def create_key(
     typer.echo(issued.raw_key)
     typer.echo(f"Identifiant : {issued.key_id}")
     typer.echo(f"Projet      : {issued.project_id}")
+    typer.echo(f"Portée      : {issued.scope}")
+    typer.echo(f"Expiration  : {expiry_label}")
 
 
 @key_app.command("list")
@@ -270,14 +357,23 @@ def list_keys(
         typer.echo("Aucune clé API enregistrée.")
         return
     for row in rows:
-        state = "révoquée" if row["revoked_at"] else "active"
+        if row["revoked_at"]:
+            state = "révoquée"
+        elif vault_auth.is_api_key_expired(row.get("expires_at")):
+            state = "expirée"
+        else:
+            state = "active"
+        scope_label = row.get("scope") or "read_write"
+        expires_label = row.get("expires_at") or "aucune"
         typer.echo(
             f"{row['id']}  projet={row['project_id']}  "
+            f"portée={scope_label}  expire={expires_label}  "
             f"créée={row['created_at']}  état={state}"
         )
 
 
 @key_app.command("revoke")
+@_releases_vault_lock
 def revoke_key(
     key_id: str = typer.Argument(
         ...,
@@ -287,7 +383,7 @@ def revoke_key(
 ) -> None:
     """Révoque une clé API : elle cesse d'authentifier immédiatement."""
     try:
-        resolved = _resolve_db_path(db_path)
+        resolved = _resolve_db_path_for_write(db_path)
         vault_auth.validate_key_id(key_id)
     except ValueError as exc:
         typer.echo(f"Erreur : {exc}", err=True)
@@ -459,12 +555,13 @@ def _derived_audit_hmac_key() -> bytes:
         "le serveur tournait en clé dérivée."
     ),
 )
+@_releases_vault_lock
 def rekey_audit_chain(
     db_path: Path | None = _DB_PATH_OPTION,
 ) -> None:
     """Re-signe le journal d'audit avec la clé explicite (migration dérivé → explicite)."""
     try:
-        resolved = _resolve_db_path(db_path)
+        resolved = _resolve_db_path_for_write(db_path)
         if not resolved.is_file():
             raise FileNotFoundError
         raw_new = os.environ.get("HEIMDALL_VAULT_AUDIT_HMAC_KEY")
@@ -500,12 +597,13 @@ def rekey_audit_chain(
         "pas être détecté. Un état déjà signé n'est jamais re-signé."
     ),
 )
+@_releases_vault_lock
 def seal_audit_chain(
     db_path: Path | None = _DB_PATH_OPTION,
 ) -> None:
     """Initialise la signature d'état d'un journal existant (#287)."""
     try:
-        resolved = _resolve_db_path(db_path)
+        resolved = _resolve_db_path_for_write(db_path)
         if not resolved.is_file():
             raise FileNotFoundError
         key = _resolve_audit_hmac_key()
@@ -744,6 +842,7 @@ def _require_rotation_audit_key(resolved: Path) -> bytes:
         "'heimdall vault audit verify'."
     ),
 )
+@_releases_vault_lock
 def rotate_kek_command(
     db_path: Path | None = _DB_PATH_OPTION,
     target_version: int | None = typer.Option(
@@ -762,7 +861,7 @@ def rotate_kek_command(
     # clés d'origine et cible restent explicites (HEIMDALL_VAULT_OLD_* / _NEW_*).
     from_server_env = load_server_env_or_exit()
     try:
-        resolved = _resolve_db_path(db_path)
+        resolved = _resolve_db_path_for_write(db_path)
         # Pré-contrôle sans suivi de lien symbolique (lstat), avant la garde
         # d'ouverture sécurisée de db_session (invariant 8, fail-closed).
         _assert_regular_non_empty_db_file(resolved)
@@ -861,6 +960,166 @@ def rotate_kek_command(
             "HEIMDALL_VAULT_KEK) avant de relancer `heimdall vault serve`.",
             err=True,
         )
+
+
+def _optional_backup_hmac_key() -> bytes | None:
+    """Retourne la clé HMAC serveur/audit pour authentifier une sauvegarde si configurée."""
+    for env_name in ("HEIMDALL_VAULT_SERVER_HMAC_KEY", "HEIMDALL_VAULT_AUDIT_HMAC_KEY"):
+        raw = os.environ.get(env_name)
+        if raw:
+            return validate_server_hmac_key(raw)
+    return None
+
+
+@vault_app.command("backup")
+def vault_backup_command(
+    destination: Path = _BACKUP_DEST_ARG,
+    db_path: Path | None = _DB_PATH_OPTION,
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Autorise l'écrasement d'une sauvegarde existante.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Sortie JSON (sans secret).",
+    ),
+) -> None:
+    """Sauvegarde à chaud la base Vault et vérifie son intégrité SQLite + SHA-256."""
+    load_server_env_or_exit()
+    try:
+        resolved_src = _resolve_db_path(db_path)
+        resolved_dst = destination.expanduser()
+        if not resolved_dst.is_absolute():
+            resolved_dst = Path.cwd() / resolved_dst
+        hmac_key = _optional_backup_hmac_key()
+        result = backup_vault_db(resolved_src, resolved_dst, force=force, hmac_key=hmac_key)
+    except ValueError as exc:
+        typer.echo(f"Erreur : {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    except BackupError as exc:
+        typer.echo(f"Erreur : {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "destination": str(result.destination),
+                    "checksum_file": str(result.checksum_file),
+                    "sha256": result.sha256,
+                    "size_bytes": result.size_bytes,
+                    "integrity": result.integrity,
+                    "authenticated": result.authenticated,
+                },
+                sort_keys=True,
+                ensure_ascii=True,
+            )
+        )
+        return
+    auth_note = "authentifiée HMAC" if result.authenticated else "SHA-256 seul"
+    typer.echo(
+        f"Sauvegarde vérifiée ({result.integrity}, {auth_note}, {result.size_bytes} octets) : "
+        f"{result.destination}"
+    )
+    typer.echo(f"Empreinte SHA-256 : {result.checksum_file}")
+    typer.echo(
+        "RAPPEL : cette sauvegarde reste chiffrée ; sauvegardez aussi server.env "
+        "dans un coffre séparé."
+    )
+
+
+@vault_app.command("restore")
+def vault_restore_command(
+    source: Path = _RESTORE_SRC_ARG,
+    db_path: Path | None = _DB_PATH_OPTION,
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Autorise le remplacement d'une base Vault existante (serveur arrêté).",
+    ),
+    allow_unverified: bool = typer.Option(
+        False,
+        "--allow-unverified",
+        help="Autorise la restauration sans fichier .sha256 ni balise HMAC (déconseillé).",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Sortie JSON (sans secret).",
+    ),
+) -> None:
+    """Restaure une sauvegarde Vault après vérification d'intégrité SQLite et SHA-256/HMAC."""
+    load_server_env_or_exit()
+    try:
+        resolved_dst = _resolve_db_path(db_path)
+        resolved_src = source.expanduser()
+        if not resolved_src.is_absolute():
+            resolved_src = Path.cwd() / resolved_src
+        if _vault_server_is_listening():
+            raise ValueError(
+                "Un serveur Vault semble écouter : arrêtez le serveur avant la restauration "
+                "(--force autorise uniquement l'écrasement d'une base existante, serveur arrêté)."
+            )
+        hmac_key = _optional_backup_hmac_key()
+        result = restore_vault_db(
+            resolved_src,
+            resolved_dst,
+            force=force,
+            hmac_key=hmac_key,
+            allow_unverified=allow_unverified,
+        )
+    except ValueError as exc:
+        typer.echo(f"Erreur : {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    except BackupError as exc:
+        typer.echo(f"Erreur : {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "destination": str(result.destination),
+                    "sha256": result.sha256,
+                    "size_bytes": result.size_bytes,
+                    "integrity": result.integrity,
+                    "checksum_verified": result.checksum_verified,
+                    "authenticated": result.authenticated,
+                    "reapplied_revocations": result.reapplied_revocations,
+                    "reapplied_rotations": result.reapplied_rotations,
+                },
+                sort_keys=True,
+                ensure_ascii=True,
+            )
+        )
+        return
+    checksum_note = (
+        "HMAC + SHA-256 vérifiés"
+        if result.authenticated
+        else "SHA-256 vérifié"
+        if result.checksum_verified
+        else "non vérifié (--allow-unverified)"
+    )
+    typer.echo(
+        f"Base Vault restaurée ({result.integrity}, {checksum_note}, "
+        f"{result.size_bytes} octets) : {result.destination}"
+    )
+    if result.reapplied_revocations > 0:
+        typer.echo(
+            f"Anti-rollback : {result.reapplied_revocations} révocation(s) de clé API "
+            "préservée(s) depuis la base remplacée."
+        )
+    if result.reapplied_rotations > 0:
+        typer.echo(
+            f"Anti-rollback : {result.reapplied_rotations} secret(s) déjà roté(s) le restent "
+            "(ancienne valeur effacée)."
+        )
+    typer.echo(
+        "AVERTISSEMENT ANTI-ROLLBACK : si cette sauvegarde est antérieure à une "
+        "révocation effectuée sur une base détruite, révoquez immédiatement les clés "
+        "concernées (`heimdall vault key revoke <id>`) avant de redémarrer le serveur.",
+        err=True,
+    )
 
 
 vault_app.command("kek-rotate", hidden=True)(rotate_kek_command)

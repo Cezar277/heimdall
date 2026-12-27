@@ -65,7 +65,7 @@ def _payload(kind: str) -> bytes:  # noqa: PLR0911 - charges adverses distinctes
         return ("A" * 5000 + SYNTHETIC + "B" * 5000).encode()
     if kind == "multiline":
         return (" " * 4080 + "ghp_\n" + "a" * 36 + "\n").encode()
-    return b"OTTO" + b"\x00\x01" * 50
+    return b"PK\x03\x04" + b"\x00\x01" * 50
 
 
 @pytest.mark.parametrize("scope", ["tree", "staged", "diff", "history"])
@@ -73,7 +73,7 @@ def _payload(kind: str) -> bytes:  # noqa: PLR0911 - charges adverses distinctes
     "kind",
     [
         "nul", "noise", "cp1252_noise", "cp1252_split",
-        "too_large", "long_token", "multiline", "font",
+        "too_large", "long_token", "multiline", "archive",
     ],
 )
 def test_ci_cannot_greenlight_a_hidden_secret(repo: GitRepo, scope: str, kind: str) -> None:
@@ -98,7 +98,8 @@ def test_ci_cannot_greenlight_a_hidden_secret(repo: GitRepo, scope: str, kind: s
         assert result.exit_code == 1
         assert report["findings"]
     else:
-        assert result.exit_code == 2
+        # Un octet NUL ne cache plus le jeton : trouvé, dans un rapport partiel (#294).
+        assert result.exit_code == (1 if kind == "nul" else 2)
         assert report["complete"] is False
 
 
@@ -134,7 +135,7 @@ def test_library_defaults_are_strict(repo: GitRepo, api: str) -> None:
 @pytest.mark.parametrize("scope", ["tree", "staged", "diff", "history"])
 def test_partial_report_with_a_finding_returns_one(repo: GitRepo, scope: str) -> None:
     base = repo.git_output("rev-parse", "HEAD").strip()
-    repo.write_bytes("binary.dat", _payload("font"))
+    repo.write_bytes("binary.dat", _payload("archive"))
     repo.write("app.py", f'TOKEN="{SYNTHETIC}"\n')
     repo.stage("binary.dat", "app.py")
     if scope in {"diff", "history"}:
@@ -182,7 +183,7 @@ def test_oversized_blobs_consume_the_staged_volume_budget(
 
 @pytest.mark.parametrize("command", ["scan", "deep-scan"])
 def test_partial_local_command_is_not_clean(repo: GitRepo, command: str) -> None:
-    repo.write_bytes("binary.dat", _payload("font"))
+    repo.write_bytes("binary.dat", _payload("archive"))
     repo.commit_all("binary")
     options = ["--no-allowlist"] if command == "scan" else ["--no-llm"]
     result = CliRunner().invoke(app, [command, "--json", *options, str(repo.root)])
@@ -296,7 +297,7 @@ def test_history_oversized_blobs_consume_volume_without_being_read(
 def test_staged_skip_traces_have_a_hard_limit(
     repo: GitRepo, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    data = b"A" * 5000 + b"\n" if reason == "text" else _payload("font")
+    data = b"A" * 5000 + b"\n" if reason == "text" else _payload("archive")
     for name in ("a", "b"):
         repo.write_bytes(name, data)
         repo.stage(name)

@@ -1075,7 +1075,7 @@ def test_render_failure_in_the_loop_is_static(
     def broken_mask(_text: str) -> tuple[str, int]:
         raise error
 
-    monkeypatch.setattr(review_module, "mask_text", broken_mask)
+    monkeypatch.setattr(review_module, "mask_text_keeping", broken_mask)
     ask, _prompts = _asker(["y"])
 
     with pytest.raises(ReviewError) as excinfo:
@@ -1094,7 +1094,7 @@ def test_render_failure_in_the_report_is_static(
     def broken_mask(_text: str) -> tuple[str, int]:
         raise error
 
-    monkeypatch.setattr(review_module, "mask_text", broken_mask)
+    monkeypatch.setattr(review_module, "mask_text_keeping", broken_mask)
     with pytest.raises(ReviewError) as excinfo:
         report.render()
 
@@ -1592,7 +1592,7 @@ def test_render_diff_is_hardened_directly(
     def broken_mask(_text: str) -> tuple[str, int]:
         raise error
 
-    monkeypatch.setattr(review_module, "mask_text", broken_mask)
+    monkeypatch.setattr(review_module, "mask_text_keeping", broken_mask)
     with pytest.raises(ReviewError) as excinfo:
         render_diff(proposal)
 

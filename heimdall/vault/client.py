@@ -32,6 +32,7 @@ import ssl
 import stat
 import sys
 import threading
+import tomllib
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, NoReturn
@@ -44,11 +45,6 @@ from heimdall.vault.atomic import (
     _open_file_read_fd,
     read_file_secure_no_follow,
 )
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
 
 if TYPE_CHECKING:
     import httpx

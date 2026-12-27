@@ -73,7 +73,7 @@ sont documentés dans [scanner-entropy.md](scanner-entropy.md).
 
 L'audit E-02 (#230) ajoute les préfixes de services, les mots de passe dans
 les URL, Authorization et les affectations à clé sensible. Voir
-[le périmètre actuel](t230-scanner-allowlist.md),
+[le périmètre actuel](internal/t230-scanner-allowlist.md),
 [le registre complet](scanner-signatures.md) et
 [les seuils des jetons courts](scanner-entropy.md).
 
@@ -346,7 +346,7 @@ L'allowlist déterministe écarte les cas évidents (`example`, `changeme`, `dum
 - **Traçabilité stricte** : aucun rejet sans règle nommée. Chaque rejet émet une trace contenant exactement : règle, fichier, ligne.
 - **Transparence** : le rapport affiche toujours le nombre de findings ignorés par l'allowlist.
 - **Sécurité et anti-piège** : pas d'allowlist aveugle de `tests/` — un secret réel placé dans un fichier de test reste détecté s'il ne correspond pas à une règle spécifique de factice.
-- Voir [t24-samm.md](t24-samm.md) pour les preuves SAMM détaillées.
+- Voir [internal/t24-samm.md](internal/t24-samm.md) pour les preuves SAMM détaillées.
 
 ## Preuves locales
 
@@ -366,6 +366,6 @@ Depuis la correction de revue #23, les étiquettes digest/data URI et UUID
 ne taisent plus les candidats : huit faux positifs sont comptés honnêtement
 sur ce corpus. Les résultats actuels et le seuil de précision non atteint
 sont dans [scanner-entropy.md](scanner-entropy.md).
-Les liens permanents et la fiche SAMM de l'épic sont dans [t22-samm.md](t22-samm.md) ;
+Les liens permanents et la fiche SAMM de l'épic sont dans [internal/t22-samm.md](internal/t22-samm.md) ;
 les preuves dédiées aux exclusions #59 (module + ligne, tests et limites) sont
-dans [t59-samm.md](t59-samm.md).
+dans [internal/t59-samm.md](internal/t59-samm.md).
