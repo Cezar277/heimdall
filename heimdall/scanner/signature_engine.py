@@ -35,6 +35,11 @@ from heimdall.scanner.finding import Finding
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import ScanTarget
 from heimdall.scanner.limits import MULTILINE_WINDOW
+from heimdall.scanner.public_digests import (
+    PublicDigestKind,
+    PublicDigestWarning,
+    public_digest_kinds,
+)
 from heimdall.scanner.signatures import (
     SignatureMatch,
     crosses_into_own_assignment,
@@ -93,6 +98,7 @@ class SignatureEngine:
         "_entropy_config",
         "_hasher",
         "_max_findings",
+        "_public_digest_warnings",
         "_traces",
         "_strict",
     )
@@ -117,6 +123,7 @@ class SignatureEngine:
         self._hasher = hasher
         self._allowlist = allowlist
         self._traces: list[AllowlistTrace] = []
+        self._public_digest_warnings: list[PublicDigestWarning] = []
         # `None` ne doit jamais désactiver la borne : on retombe sur le
         # défaut, y compris pour un appelant non typé qui passerait `None`
         # en croyant conserver l'ancien mode non borné. Un entier explicite
@@ -143,6 +150,17 @@ class SignatureEngine:
         self._traces.clear()
         return traces
 
+    @property
+    def public_digest_warnings(self) -> tuple[PublicDigestWarning, ...]:
+        """WARN UX non sensibles, sans valeur candidate (#298)."""
+        return tuple(self._public_digest_warnings)
+
+    def take_public_digest_warnings(self) -> tuple[PublicDigestWarning, ...]:
+        """Transfère les WARN accumulés depuis le dernier relevé."""
+        warnings = self.public_digest_warnings
+        self._public_digest_warnings.clear()
+        return warnings
+
     def analyser(self, cible: ScanTarget) -> list[Finding]:
         """Analyse la cible et rend un Finding par candidat distinct."""
         findings: list[Finding] = []
@@ -167,10 +185,18 @@ class SignatureEngine:
                 and match.context_end <= following[1]
                 and not crosses_into_own_assignment(match, following[1], following[0])
             )
+            digest_kinds = public_digest_kinds(line)
             for match in find_line_matches(
                 line, self._entropy_config, preceding + current_window, deadline=self._deadline
             ):
-                self._append(findings, seen, match, line_number, cible.path)
+                self._append(
+                    findings,
+                    seen,
+                    match,
+                    line_number,
+                    cible.path,
+                    digest_kind=digest_kinds.get((match.start, match.start + len(match.value))),
+                )
             preceding = shift_spans(current_window, -len(line))
             for match in current_window:
                 self._append(findings, seen, match, line_number, cible.path)
@@ -216,13 +242,15 @@ class SignatureEngine:
             return None
         return joined, len(line)
 
-    def _append(
+    def _append(  # noqa: PLR0913 - contexte de scan explicite
         self,
         findings: list[Finding],
         seen: set[tuple[int, str, str]],
         match: SignatureMatch,
         line_number: int,
         relative_path: str,
+        *,
+        digest_kind: PublicDigestKind | None = None,
     ) -> None:
         # La valeur brute n'est **jamais conservée** : elle est hachée à la
         # volée, puis abandonnée. La clé de déduplication porte l'empreinte
@@ -274,6 +302,14 @@ class SignatureEngine:
             # jamais gonfler la liste avant le refus (#29). `ScanError`
             # traverse la façade `Scanner` tel quel (contrat #53).
             raise ScanError(_MAX_FINDINGS_ERROR)
+        if (
+            digest_kind is not None
+            and match.type == "high_entropy_hex"
+            and match.source == "entropy"
+        ):
+            self._public_digest_warnings.append(
+                PublicDigestWarning(digest_kind, relative_path, line_number)
+            )
 
     def _get_hasher(self) -> SnippetHasher:
         if self._hasher is None:

@@ -23,6 +23,7 @@ from heimdall.scanner.entropy_detection import (
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.policy import prepare_text
+from heimdall.scanner.public_digests import public_digest_kinds
 from heimdall.scanner.signature_engine import SignatureEngine
 from heimdall.scanner.signatures import SignatureMatch
 from heimdall.scanner.signatures.model import ALLOWED_SECRET_TYPES
@@ -165,6 +166,135 @@ def test_labels_cannot_hide_unknown_candidates(tmp_path: Path, wrapper: str, alp
     assert all(f.type in ALLOWED_SECRET_TYPES for f in tree)
     if alphabet == "hex":
         assert all(f.type == "high_entropy_hex" for f in tree)
+
+
+@pytest.mark.parametrize(
+    ("relative", "text", "kind", "candidate"),
+    [
+        (
+            "docker-compose.yml",
+            f"image: python:3.12-slim@sha256:{synthetic_value('hex')}",
+            "docker",
+            synthetic_value("hex"),
+        ),
+        (
+            "settings.json",
+            f'"image": "python:3.12-slim@sha256:{synthetic_value("hex")}",',
+            "docker",
+            synthetic_value("hex"),
+        ),
+        (
+            "Dockerfile",
+            "FROM --platform=linux/amd64 "
+            f"python:3.12-slim@sha256:{synthetic_value('hex')}",
+            "docker",
+            synthetic_value("hex"),
+        ),
+        (
+            "requirements.lock",
+            f"--hash=sha256:{synthetic_value('hex')}",
+            "lockfile",
+            synthetic_value("hex"),
+        ),
+        (
+            ".github/workflows/ci.yml",
+            f"uses: actions/checkout@{synthetic_value('hex')[:40]}",
+            "github_action",
+            synthetic_value("hex")[:40],
+        ),
+        (
+            ".github/workflows/ci.json",
+            f'"uses": "actions/checkout@{synthetic_value("hex")[:40]}",',
+            "github_action",
+            synthetic_value("hex")[:40],
+        ),
+    ],
+)
+def test_public_digest_warning_parity_and_no_cleartext(
+    tmp_path: Path,
+    relative: str,
+    text: str,
+    kind: str,
+    candidate: str,
+) -> None:
+    """#298 : WARN syntaxique identique dans les deux moteurs, finding inchangé."""
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    hasher = SnippetHasher(key=b"T" * 32)
+    tree_scanner = TreeScanner(tmp_path, hasher=hasher)
+    tree_findings = tree_scanner.scan()
+    engine = SignatureEngine(hasher)
+    engine_findings = engine.analyser(FileTarget(relative, text))
+
+    assert tree_findings == engine_findings
+    assert len(tree_findings) == 1
+    assert tree_findings[0].type == "high_entropy_hex"
+    assert tree_findings[0].source == "entropy"
+    assert tree_findings[0].status == "detecte"
+    assert tree_scanner.public_digest_warnings == engine.public_digest_warnings
+    assert [
+        (warning.kind, warning.file, warning.line)
+        for warning in tree_scanner.public_digest_warnings
+    ] == [(kind, relative, 1)]
+    assert candidate not in repr(tree_scanner.public_digest_warnings)
+    assert candidate not in repr(engine.public_digest_warnings)
+
+    match = next(item for item in find_line_matches(text) if item.type == "high_entropy_hex")
+    assert public_digest_kinds(text) == {
+        (match.start, match.start + len(match.value)): kind,
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"sha256 = '{synthetic_value('hex')}'",
+        f"image: '{synthetic_value('hex')}'",
+        f"uses: actions/checkout@{synthetic_value('hex')}",
+    ],
+)
+def test_public_digest_warning_requires_unambiguous_syntax(
+    tmp_path: Path,
+    text: str,
+) -> None:
+    """Un label ou une longueur proche ne doit jamais masquer le finding."""
+    (tmp_path / "config.py").write_text(text, encoding="utf-8")
+    hasher = SnippetHasher(key=b"T" * 32)
+    tree_scanner = TreeScanner(tmp_path, hasher=hasher)
+    tree_findings = tree_scanner.scan()
+    engine = SignatureEngine(hasher)
+    engine_findings = engine.analyser(FileTarget("config.py", text))
+
+    assert tree_findings == engine_findings
+    assert tree_findings
+    assert tree_scanner.public_digest_warnings == ()
+    assert engine.public_digest_warnings == ()
+    assert public_digest_kinds(text) == {}
+
+
+def test_public_digest_allowlist_precedes_warning(tmp_path: Path) -> None:
+    """Un digest explicitement allowlisté est tracé, sans finding ni WARN."""
+    candidate = synthetic_value("hex")
+    text = f"image: python:3.12-slim@sha256:{candidate}"
+    (tmp_path / "docker-compose.yml").write_text(text, encoding="utf-8")
+    rule = AllowlistRule(
+        name="verified-public-digest",
+        description="Digest public vérifié manuellement",
+        paths=("docker-compose.yml",),
+        secret_types=("high_entropy_hex",),
+        exact_keywords=(candidate,),
+    )
+    allowlist = Allowlist(rules=(rule,))
+    hasher = SnippetHasher(key=b"T" * 32)
+    tree_scanner = TreeScanner(tmp_path, hasher=hasher, allowlist=allowlist)
+    engine = SignatureEngine(hasher, allowlist=allowlist)
+
+    assert tree_scanner.scan() == []
+    assert engine.analyser(FileTarget("docker-compose.yml", text)) == []
+    assert len(tree_scanner.traces) == len(engine.traces) == 1
+    assert tree_scanner.public_digest_warnings == ()
+    assert engine.public_digest_warnings == ()
 
 
 def test_hex_fragment_offsets_and_hashes_do_not_include_non_hex_affixes(tmp_path: Path) -> None:

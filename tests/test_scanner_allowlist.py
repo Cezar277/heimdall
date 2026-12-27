@@ -10,6 +10,7 @@ Couvre :
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -2618,3 +2619,68 @@ def test_allowlist_exports_and_no_implicit_factories() -> None:
     # `create_default_rules()` n'existent plus (ni méthode, ni export).
     assert not hasattr(Allowlist, "default")
     assert "create_default_rules" not in al_module.__all__
+
+
+def test_public_digest_external_allowlist_staged_ci(
+    git_repo: GitRepo,
+    tmp_path: Path,
+) -> None:
+    """#298 : blocage sans règle, puis exit 0 et trace avec config externe."""
+    candidate = hashlib.sha256(b"heimdall-298-external-allowlist").hexdigest()
+    git_repo.write(
+        "docker-compose.yml",
+        "services:\n  web:\n"
+        f"    image: python:3.12-slim@sha256:{candidate}\n",
+    )
+    git_repo.stage("docker-compose.yml")
+
+    bloque = _run(
+        "scan",
+        "--staged",
+        "--ci",
+        "--no-allowlist",
+        str(git_repo.root),
+    )
+    assert bloque.exit_code == EXIT_FINDINGS
+    assert "WARN" in bloque.stdout + bloque.stderr
+    assert "digest Docker @sha256" in bloque.stdout + bloque.stderr
+    assert "exact_keywords" in bloque.stdout + bloque.stderr
+    assert candidate not in bloque.stdout + bloque.stderr
+
+    config = tmp_path / "heimdall-allowlist.toml"
+    assert not config.is_relative_to(git_repo.root)
+    config.write_text(
+        """[allowlist]
+version = "1"
+
+[[allowlist.rules]]
+name = "verified-public-digest"
+description = "Digest public vérifié manuellement"
+paths = ["docker-compose.yml"]
+secret_types = ["high_entropy_hex"]
+"""
+        + f'exact_keywords = ["{candidate}"]\n',
+        encoding="utf-8",
+    )
+    autorise = _run(
+        "scan",
+        "--staged",
+        "--ci",
+        "--config",
+        str(config),
+        "--json",
+        str(git_repo.root),
+    )
+    assert autorise.exit_code == EXIT_CLEAN
+    document = json.loads(autorise.stdout)
+    assert document["count"] == 0
+    assert document["ignored_count"] == 1
+    assert document["traces"] == [
+        {
+            "rule": "verified-public-digest",
+            "file": "docker-compose.yml",
+            "line": 3,
+        }
+    ]
+    assert "WARN" not in autorise.stdout + autorise.stderr
+    assert candidate not in autorise.stdout + autorise.stderr

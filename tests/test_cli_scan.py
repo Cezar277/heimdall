@@ -164,6 +164,9 @@ FAKE_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 
 #: Clé HMAC locale de test : empreinte déterministe, aucun fichier créé.
 TEST_HMAC_KEY = "00" * 32
+#: Digest public synthétique #298, calculé à l'import (jamais un secret réel).
+PUBLIC_DIGEST = hashlib.sha256(b"heimdall-298-cli-digest").hexdigest()
+PUBLIC_COMMIT = hashlib.sha256(b"heimdall-298-cli-commit").hexdigest()[:40]
 
 #: Libellé unique du code 2 : panne anticipée et panne inattendue ne sont
 #: pas distinguables sur stderr (revue, oracle minimal).
@@ -252,6 +255,84 @@ def test_scan_detected_secret_exits_one(tmp_path: Path) -> None:
     # Le secret ne doit apparaître ni dans la sortie, ni dans stderr.
     assert FAKE_AWS_KEY not in resultat.stdout
     assert FAKE_AWS_KEY not in resultat.stderr
+
+
+@pytest.mark.parametrize(
+    ("relative", "text", "label", "candidate"),
+    [
+        (
+            "docker-compose.yml",
+            f"image: python:3.12-slim@sha256:{PUBLIC_DIGEST}",
+            "digest Docker @sha256",
+            PUBLIC_DIGEST,
+        ),
+        (
+            "Dockerfile",
+            f"FROM python:3.12-slim@sha256:{PUBLIC_DIGEST}",
+            "digest Docker @sha256",
+            PUBLIC_DIGEST,
+        ),
+        (
+            "requirements.lock",
+            f"--hash=sha256:{PUBLIC_DIGEST}",
+            "hash lockfile --hash=sha256",
+            PUBLIC_DIGEST,
+        ),
+        (
+            ".github/workflows/ci.yml",
+            f"uses: actions/checkout@{PUBLIC_COMMIT}",
+            "SHA GitHub Actions",
+            PUBLIC_COMMIT,
+        ),
+    ],
+)
+def test_public_digest_warns_actionably_without_leaking(
+    tmp_path: Path,
+    relative: str,
+    text: str,
+    label: str,
+    candidate: str,
+) -> None:
+    """#298 : exit 1 et WARN actionnable, sans valeur brute ni dérive JSON."""
+    racine = _arbre(tmp_path, {relative: text + "\n"})
+    humain = _run("scan", "--no-allowlist", str(racine))
+    assert humain.exit_code == EXIT_FINDINGS
+    sortie_humaine = humain.stdout + humain.stderr
+    for fragment in (
+        "WARN",
+        label,
+        "exact_keywords",
+        "--config",
+        "bloquant",
+        f"{relative}:1",
+    ):
+        assert fragment in sortie_humaine
+    assert candidate not in sortie_humaine
+
+    machine = _run("scan", "--json", "--no-allowlist", str(racine))
+    assert machine.exit_code == EXIT_FINDINGS
+    document = json.loads(machine.stdout)
+    _validate_scan_document(document)
+    assert "public_digest_warnings" not in document
+    assert all(len(finding) == 7 for finding in document["findings"])
+    for fragment in ("WARN", label, "exact_keywords", "--config", "bloquant"):
+        assert fragment in machine.stderr
+    assert candidate not in machine.stdout + machine.stderr
+
+
+def test_generic_sha256_stays_blocking_without_public_digest_warning(
+    tmp_path: Path,
+) -> None:
+    """Un sha256 générique reste bloquant et ne reçoit pas le WARN spécialisé."""
+    racine = _arbre(tmp_path, {"config.py": f"sha256 = '{PUBLIC_DIGEST}'\n"})
+    for arguments in (
+        ("scan", "--no-allowlist", str(racine)),
+        ("scan", "--json", "--no-allowlist", str(racine)),
+    ):
+        resultat = _run(*arguments)
+        assert resultat.exit_code == EXIT_FINDINGS
+        assert "WARN" not in resultat.stdout + resultat.stderr
+        assert PUBLIC_DIGEST not in resultat.stdout + resultat.stderr
 
 
 def test_scan_missing_root_exits_two(tmp_path: Path) -> None:
@@ -447,6 +528,7 @@ def test_collect_tree_uses_the_pinned_root(
         def __init__(self, root: Path, *, strict: bool, **kwargs: object) -> None:
             seen.append((Path(root), strict))
             self.traces: tuple[object, ...] = ()
+            self.public_digest_warnings: tuple[object, ...] = ()
             self.vcs_ignored = 0
             self.git_ignored = 0
             self.files_scanned = 0
@@ -756,6 +838,7 @@ def test_collect_ci_refuses_a_tree_reduced_to_gitignored_entries(
     class ScannerSansContenu:
         def __init__(self, root: Path, **kwargs: object) -> None:
             self.traces: tuple[object, ...] = ()
+            self.public_digest_warnings: tuple[object, ...] = ()
             self.vcs_ignored = 0
             self.git_ignored = 1
             self.files_scanned = 0

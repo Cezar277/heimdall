@@ -39,6 +39,7 @@ from heimdall.cli.scan import (
     ToolFailure,
     collect,
     render_json,
+    render_public_digest_warnings,
     render_text,
 )
 from heimdall.cli.vault_client import RUN_CONTEXT_SETTINGS, vault_run
@@ -247,6 +248,12 @@ def scan(  # noqa: PLR0913, PLR0917
             typer.echo(render_json(report))
         else:
             typer.echo(render_text(report))
+        if ci or json_output:
+            # En JSON/CI, l'aide humaine reste sur stderr : le contrat stdout
+            # heimdall.scan.v1 et ses sept champs Finding sont inchangés (#298).
+            warning_text = render_public_digest_warnings(report)
+            if warning_text:
+                typer.echo(warning_text, err=True)
         if ci:
             # Résumé déterministe sur stderr : le journal CI montre toujours
             # le verdict, les findings ignorés, les bases VCS élaguées et
