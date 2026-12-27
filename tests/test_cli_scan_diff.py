@@ -7,6 +7,7 @@ clone superficiel et les gardes de référence/TOCTOU.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import time
@@ -754,3 +755,33 @@ def test_scan_diff_reports_content_exclusions(
     assert not document["complete"]
     assert document["count"] == 1
     assert document["skipped"] == [{"file": "excluded.dat", "reason": reason, "line": None}]
+
+
+def test_public_digest_diff_warns_without_leaking(git_repo: GitRepo) -> None:
+    """#298 : le mode --ci --diff conserve le finding et aide sur stderr."""
+    _base_and_feature(git_repo)
+    candidate = hashlib.sha256(b"heimdall-298-diff-digest").hexdigest()
+    git_repo.write(
+        "docker-compose.yml",
+        f"image: python:3.12-slim@sha256:{candidate}\n",
+    )
+    _commit(git_repo, "add synthetic public digest")
+
+    result = _run(
+        "scan",
+        "--ci",
+        "--diff",
+        "origin/main",
+        "--no-allowlist",
+        "--json",
+        str(git_repo.root),
+    )
+    assert result.exit_code == EXIT_FINDINGS
+    document = json.loads(result.stdout)
+    assert document["scope"] == "diff"
+    assert document["count"] == 1
+    assert len(document["finding_commits"]) == 1
+    assert "WARN" in result.stderr
+    assert "digest Docker @sha256" in result.stderr
+    assert "exact_keywords" in result.stderr
+    assert candidate not in result.stdout + result.stderr

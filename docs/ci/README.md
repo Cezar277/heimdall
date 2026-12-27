@@ -54,6 +54,29 @@ heimdall scan --ci --diff "origin/<branche-cible>" --no-allowlist --strict --jso
    Préférer le squash-merge pour éviter de transférer les commits intermédiaires
    dans la branche cible.
 
+## Digests publics et allowlist externe (#298)
+
+Un digest Docker, un `--hash=sha256:…` de lockfile ou un SHA de commit
+GitHub Actions reste **bloquant (`exit 1`)** sans allowlist. Le `WARN` affiché
+sur stderr en `--json`/`--ci` donne le type, le fichier et la ligne, sans
+révéler la valeur, et rappelle la procédure `exact_keywords`. Heimdall ne
+vérifie pas ces digests par le réseau et ne les ignore jamais sur leur seul
+label.
+
+Après vérification humaine, provisionner hors du dépôt une règle limitée par
+`paths`, `secret_types = ["high_entropy_hex"]` et le digest exact dans
+`exact_keywords`, puis l'utiliser explicitement :
+
+```sh
+heimdall scan --ci --diff origin/main \
+  --config /tmp/heimdall-allowlist.toml --json .
+```
+
+Ne jamais utiliser le `heimdall.toml` du dépôt scanné pour s'auto-attester.
+Le gabarit local/CI complet est documenté dans [README.md](../../README.md)
+et [../cli.md](../cli.md) ; les limites de détection sont dans
+[../scanner-entropy.md](../scanner-entropy.md).
+
 ## GitHub Actions
 
 Copier [`github-actions.yml`](github-actions.yml) dans

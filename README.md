@@ -111,6 +111,71 @@ clé d'empreinte locale hors dépôt
 `0`. Aucun secret n'est jamais affiché en clair. Le protocole complet est
 dans [docs/cli.md](docs/cli.md).
 
+### Digests publics : blocage, WARN et allowlist explicite
+
+Les digests SHA-256 d'images Docker, les `--hash=sha256:…` des lockfiles et
+les SHA de commits GitHub Actions ont une entropie suffisante pour déclencher
+`high_entropy_hex`. Heimdall **ne fait aucun appel réseau** pour les vérifier
+et ne les exclut jamais silencieusement sur le seul mot `sha256` : une valeur
+peut très bien être un secret hexadécimal placé dans une syntaxe ressemblante.
+
+Pour les syntaxes non ambiguës `image: <ref>@sha256:<64 hex>`,
+`FROM <ref>@sha256:<64 hex>`, `--hash=sha256:<64 hex>` et
+`uses: <owner>/<repo>@<40 hex>`, la CLI ajoute un `WARN` avec le type probable,
+le fichier et la ligne. **Le finding reste bloquant (`exit 1`)** et le WARN ne
+contient jamais la valeur candidate. En `--json` ou `--ci`, cette aide est
+écrite sur stderr ; le schéma `heimdall.scan.v1` et les sept champs du Finding
+sont inchangés. Une affectation générique `sha256 = '<64 hex>'` reste aussi
+bloquante, sans faux label « digest public ».
+
+Après **vérification humaine indépendante**, on peut autoriser chaque digest
+précis avec une règle `exact_keywords`. L'exemple ci-dessous est un gabarit :
+remplacer le placeholder par la valeur hexadécimale exacte vérifiée (64
+caractères pour SHA-256, 40 pour un SHA de commit), jamais par `@sha256:` ou
+par une regex large. Adapter aussi `paths` aux seuls fichiers concernés.
+
+```toml
+[allowlist]
+version = "1"
+
+[[allowlist.rules]]
+name = "pinned-ci-digests"
+description = "Public Docker image digests and pinned commit SHA verified manually"
+paths = [
+  ".gitlab-ci.yml",
+  "docker-compose.yml",
+  "Dockerfile",
+  "requirements.lock",
+  ".github/workflows/ci.yml",
+]
+secret_types = ["high_entropy_hex"]
+exact_keywords = [
+  "<sha256_ou_sha1_public_verifie>",
+]
+```
+
+En local, ce fichier peut être `heimdall.toml` à la racine :
+
+```sh
+heimdall scan --config heimdall.toml .
+```
+
+En CI, le dépôt ne peut pas s'auto-attester : provisionner la configuration
+**hors du dépôt scanné**, par exemple `/tmp/heimdall-allowlist.toml`, puis :
+
+```sh
+heimdall scan --ci --config /tmp/heimdall-allowlist.toml --json .
+heimdall scan --ci --diff origin/main \
+  --config /tmp/heimdall-allowlist.toml --json .
+```
+
+Sans règle correspondante, le code reste `1`. Avec une règle exacte qui
+correspond, le finding est ignoré, le code devient `0` et une trace
+(règle, fichier, ligne) est émise. Ne jamais committer une allowlist CI dans
+le dépôt qu'elle autorise. Voir aussi [docs/cli.md](docs/cli.md),
+[docs/ci/README.md](docs/ci/README.md) et
+[docs/scanner-entropy.md](docs/scanner-entropy.md).
+
 ### Serveur Vault
 
 Le serveur Vault démarre sur la boucle locale (`127.0.0.1:8443` par défaut) via son lanceur dédié, seul point d'entrée supporté garantissant l'application de l'allowlist d'hôte et le durcissement du transport :

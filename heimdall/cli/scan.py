@@ -63,6 +63,7 @@ from heimdall.scanner.finding import Finding
 from heimdall.scanner.interface import FileTarget, _open_flags, _resolve_root
 from heimdall.scanner.interface import Scanner as TargetScanner
 from heimdall.scanner.policy import ScanSkip, prepare_text, skip_file
+from heimdall.scanner.public_digests import PublicDigestWarning
 from heimdall.scanner.signature_engine import SignatureEngine
 
 #: Codes de sortie (invariant 11, REQ-SEC-07).
@@ -164,6 +165,8 @@ class ScanReport:
     scope: Scope
     findings: tuple[Finding, ...]
     traces: tuple[AllowlistTrace, ...] = ()
+    #: Aide UX interne (#298), jamais sérialisée dans le contrat JSON v1.
+    public_digest_warnings: tuple[PublicDigestWarning, ...] = ()
     config_hash: str | None = None
     vcs_ignored: int = 0
     git_ignored: int = 0
@@ -188,6 +191,10 @@ class ScanReport:
         if type(self.vcs_ignored) is not int or self.vcs_ignored < 0:
             raise ScanError(_MSG_INVALID_SCOPE)
         if type(self.git_ignored) is not int or self.git_ignored < 0:
+            raise ScanError(_MSG_INVALID_SCOPE)
+        if any(
+            not isinstance(item, PublicDigestWarning) for item in self.public_digest_warnings
+        ):
             raise ScanError(_MSG_INVALID_SCOPE)
         if self.scanned_files is not None and (
             type(self.scanned_files) is not int or self.scanned_files < 0
@@ -672,6 +679,7 @@ def _collect_tree(  # noqa: PLR0913 - explicit scan options
         scope=SCOPE_TREE,
         findings=tuple(findings),
         traces=tuple(traces),
+        public_digest_warnings=scanner.public_digest_warnings,
         config_hash=allowlist.sha256,
         vcs_ignored=scanner.vcs_ignored,
         git_ignored=scanner.git_ignored,
@@ -734,6 +742,7 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
     *,
     strict: bool = True,
     skipped: list[ScanSkip] | None = None,
+    public_digest_warnings: list[PublicDigestWarning] | None = None,
     commit_by_change: Mapping[StagedChange, str] | None = None,
 ) -> tuple[list[Finding], tuple[AllowlistTrace, ...], tuple[str, ...], int]:
     """Scanne les blobs d'une liste de changements (index ou plage de commits).
@@ -758,6 +767,7 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
     moteur = TargetScanner(engine)
     located: list[tuple[Finding, str]] = []
     traces: list[AllowlistTrace] = []
+    warnings = public_digest_warnings if public_digest_warnings is not None else []
     diff = commit_by_change is not None
     by_blob = diff and not any(rule.paths for rule in allowlist.rules)
     groups: dict[str | StagedChange, list[StagedChange]] = {}
@@ -784,10 +794,12 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
             access, change, size, deadline, moteur, strict=strict, skipped=exclusions
         )
         blob_traces = engine.take_traces()
+        blob_warnings = engine.take_public_digest_warnings()
         scanned += int(not exclusions)
         if (
             len(located) + len(paths) * len(findings) > MAX_STAGED_FINDINGS
             or len(skipped) + len(paths) * len(exclusions) > MAX_STAGED_FINDINGS
+            or len(warnings) + len(paths) * len(blob_warnings) > MAX_STAGED_FINDINGS
             or (diff and len(traces) + len(paths) * len(blob_traces) > MAX_STAGED_FINDINGS)
         ):
             raise ScanError(_MSG_TOO_MANY_FINDINGS)
@@ -799,10 +811,12 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
                 located.extend((item, commit) for item in findings)
                 skipped.extend(exclusions)
                 traces.extend(blob_traces)
+                warnings.extend(blob_warnings)
             else:
                 located.extend((replace(item, file=location.path), commit) for item in findings)
                 skipped.extend(replace(item, file=location.path) for item in exclusions)
                 traces.extend(replace(item, file=location.path) for item in blob_traces)
+                warnings.extend(replace(item, file=location.path) for item in blob_warnings)
     located.sort(
         key=lambda item: (
             item[0].file,
@@ -811,6 +825,7 @@ def _scan_changes(  # noqa: PLR0913 - politique et collecteur de traces explicit
             item[0].snippet_hash,
         )
     )
+    warnings.sort(key=lambda item: (item.file, item.line, item.kind))
     findings = [finding for finding, _ in located]
     commits = tuple(commit for _, commit in located) if commit_by_change is not None else ()
     return findings, tuple(traces), commits, scanned
@@ -873,8 +888,15 @@ def _collect_staged(
         )
     )
     skipped: list[ScanSkip] = []
+    public_digest_warnings: list[PublicDigestWarning] = []
     findings, traces, _, _ = _scan_changes(
-        access, changes, allowlist, deadline, strict=strict, skipped=skipped
+        access,
+        changes,
+        allowlist,
+        deadline,
+        strict=strict,
+        skipped=skipped,
+        public_digest_warnings=public_digest_warnings,
     )
     if set(access.staged_changes(timeout=_call_timeout(deadline))) != set(changes):
         # L'index a bougé pendant le scan : le snapshot analysé ne décrit
@@ -889,6 +911,7 @@ def _collect_staged(
         scope=SCOPE_STAGED,
         findings=tuple(findings),
         traces=traces,
+        public_digest_warnings=tuple(public_digest_warnings),
         config_hash=allowlist.sha256,
         scanned_files=len(changes) - len({item.file for item in skipped}),
         skipped=tuple(skipped),
@@ -939,6 +962,7 @@ def _collect_diff(
     )
     by_change = _diff_blobs(access, commits, deadline)
     skipped: list[ScanSkip] = []
+    public_digest_warnings: list[PublicDigestWarning] = []
     findings, traces, finding_commits, scanned = _scan_changes(
         access,
         tuple(by_change),
@@ -946,6 +970,7 @@ def _collect_diff(
         deadline,
         strict=strict,
         skipped=skipped,
+        public_digest_warnings=public_digest_warnings,
         commit_by_change=by_change,
     )
     if access.resolve_commit("HEAD", timeout=_call_timeout(deadline)) != head_sha:
@@ -959,6 +984,7 @@ def _collect_diff(
         scope=SCOPE_DIFF,
         findings=tuple(findings),
         traces=traces,
+        public_digest_warnings=tuple(public_digest_warnings),
         config_hash=allowlist.sha256,
         scanned_files=scanned,
         skipped=tuple(skipped),
@@ -1050,6 +1076,27 @@ def _visible(chemin: str) -> str:
     )
 
 
+def render_public_digest_warnings(report: ScanReport) -> str:
+    """Rend les WARN #298 sans valeur candidate ni champ JSON supplémentaire."""
+    lines = [
+        f"WARN {warning.label} : {_visible(warning.file)}:{warning.line} — "
+        "digest public probable, toujours bloquant par sécurité (exit 1)."
+        for warning in sorted(
+            report.public_digest_warnings,
+            key=lambda item: (item.file, item.line, item.kind),
+        )
+    ]
+    if lines:
+        lines.append(
+            "Autorisation explicite après vérification humaine : [[allowlist.rules]] "
+            "avec paths, secret_types = [\"high_entropy_hex\"] et "
+            "exact_keywords = [\"<digest_verifie>\"] dans heimdall.toml en local, "
+            "ou --config /chemin/externe.toml en --ci. "
+            "Ne jamais taire un finding sur le seul mot sha256."
+        )
+    return "\n".join(lines)
+
+
 def render_text(report: ScanReport) -> str:
     """Rend le rapport pour un humain.
 
@@ -1081,6 +1128,9 @@ def render_text(report: ScanReport) -> str:
                 f"empreinte={finding.snippet_hash[:_HASH_PREFIX]}…  "
                 f"source={finding.source}{commit}"
             )
+    warning_text = render_public_digest_warnings(report)
+    if warning_text:
+        lines.extend(warning_text.splitlines())
     if not report.traces:
         lines.append("Allowlist : 0 finding(s) ignoré(s).")
     else:
@@ -1124,5 +1174,6 @@ __all__ = [
     "ToolFailure",
     "collect",
     "render_json",
+    "render_public_digest_warnings",
     "render_text",
 ]

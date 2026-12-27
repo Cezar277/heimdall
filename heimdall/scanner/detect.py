@@ -63,6 +63,11 @@ from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import _open_flags, _resolve_root
 from heimdall.scanner.limits import MULTILINE_WINDOW
 from heimdall.scanner.policy import ScanSkip, SkipReason, prepare_text, skip_file
+from heimdall.scanner.public_digests import (
+    PublicDigestKind,
+    PublicDigestWarning,
+    public_digest_kinds,
+)
 from heimdall.scanner.signature_engine import MAX_FINDINGS
 from heimdall.scanner.signatures import (
     SignatureMatch,
@@ -212,6 +217,7 @@ class Scanner:
         "_max_files",
         "_max_findings",
         "_max_file_bytes",
+        "_public_digest_warnings",
         "_skipped_files",
         "_skipped",
         "_root",
@@ -283,6 +289,7 @@ class Scanner:
         self._respect_gitignore = respect_gitignore
         self._allowlist = allowlist if allowlist is not None else Allowlist.empty()
         self._traces: list[AllowlistTrace] = []
+        self._public_digest_warnings: list[PublicDigestWarning] = []
         self._git_exclusions: GitExclusions | None = None
         self._git_ignored = 0
         self._vcs_ignored = 0
@@ -292,6 +299,11 @@ class Scanner:
     def traces(self) -> tuple[AllowlistTrace, ...]:
         """Traces déterministes des rejets par l'allowlist (#24)."""
         return tuple(self._traces)
+
+    @property
+    def public_digest_warnings(self) -> tuple[PublicDigestWarning, ...]:
+        """WARN UX non sensibles, sans valeur candidate (#298)."""
+        return tuple(self._public_digest_warnings)
 
     @property
     def skipped(self) -> tuple[ScanSkip, ...]:
@@ -951,10 +963,19 @@ class Scanner:
                 and match.context_end <= following[1]
                 and not crosses_into_own_assignment(match, following[1], following[0])
             )
+            digest_kinds = public_digest_kinds(line)
             for match in find_line_matches(
                 line, self._entropy_config, preceding + current_window, deadline=deadline
             ):
-                self._append(findings, seen, match, line_number, relative, deadline=deadline)
+                self._append(
+                    findings,
+                    seen,
+                    match,
+                    line_number,
+                    relative,
+                    deadline=deadline,
+                    digest_kind=digest_kinds.get((match.start, match.start + len(match.value))),
+                )
             # Les deux fragments d'un jeton reconnu dans la fenêtre ne doivent
             # pas devenir des candidats entropie indépendants.
             preceding = shift_spans(current_window, -len(line))
@@ -997,6 +1018,7 @@ class Scanner:
         relative: str,
         *,
         deadline: float | None = None,
+        digest_kind: PublicDigestKind | None = None,
     ) -> None:
         # Une seule ligne peut porter des milliers de matches : le contrôle
         # par ligne ne suffit pas, on vérifie aussi périodiquement par
@@ -1038,6 +1060,14 @@ class Scanner:
             # jamais gonfler la liste avant le refus (#29). Fail-fast : la
             # liste est abandonnée avec le scan, jamais triée ni rendue.
             raise ScanError(_SCAN_ERROR)
+        if (
+            digest_kind is not None
+            and match.type == "high_entropy_hex"
+            and match.source == "entropy"
+        ):
+            self._public_digest_warnings.append(
+                PublicDigestWarning(digest_kind, relative, line_number)
+            )
 
 
 def scan(

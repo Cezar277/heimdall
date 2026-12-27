@@ -121,6 +121,24 @@ pour qu'une CI mal configurée (mauvais chemin) échoue loud au lieu de
 rendre 0 en silence. Le scan de fichier isolé reste possible en
 bibliothèque (`Scanner`, #22), hors contrat hook/CI.
 
+## Digests publics : WARN et allowlist (#298)
+
+Les références `image: …@sha256:…`, `FROM …@sha256:…`,
+`--hash=sha256:…` et `uses: owner/repo@<40 hex>` restent des findings
+`high_entropy_hex` bloquants (`exit 1`). La CLI ajoute seulement un `WARN`
+actionnable avec le type syntaxique, le fichier et la ligne, **jamais la
+valeur brute**. Le rapport humain le contient ; en `--json` et `--ci`, il est
+écrit sur stderr. Le JSON `heimdall.scan.v1` et le Finding v1 ne changent pas.
+
+Après vérification humaine, utiliser `paths`,
+`secret_types = ["high_entropy_hex"]` et `exact_keywords` avec le digest
+exact. En local, la règle peut vivre dans `heimdall.toml` ; en `--ci`, elle
+doit être fournie par `--config /chemin/externe.toml`, car la configuration
+du dépôt ne peut pas s'auto-attester. Le gabarit TOML complet et les commandes
+local/CI sont dans [README.md](../README.md) ; le raisonnement fail-closed est
+détaillé dans [scanner-entropy.md](scanner-entropy.md) et les exemples de
+pipeline dans [ci/README.md](ci/README.md).
+
 ## Les trois périmètres
 
 | Périmètre | Ce qui est analysé | Exclusions |

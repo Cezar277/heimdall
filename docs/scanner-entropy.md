@@ -108,6 +108,33 @@ par une signature évitent un second signal redondant. Les valeurs publiques
 aléatoires peuvent donc produire des faux positifs : l'allowlist explicite
 et auditée relève de #24, pas d'une heuristique sur un nom contrôlable.
 
+## Digests publics : WARN sans exclusion silencieuse (#298)
+
+Les syntaxes non ambiguës `image: <ref>@sha256:<64 hex>`,
+`FROM <ref>@sha256:<64 hex>`, `--hash=sha256:<64 hex>` et
+`uses: <owner>/<repo>@<40 hex>` reçoivent une aide UX supplémentaire : un
+`WARN` indique le type probable (`digest Docker @sha256`,
+`hash lockfile --hash=sha256` ou `SHA GitHub Actions`), le fichier et la
+ligne, puis explique `exact_keywords` et `--config`. Cette classification est
+calculée en une passe par ligne et ne modifie **ni le finding, ni
+`status="detecte"`, ni le code de sortie `1`**. Elle a lieu après
+l'évaluation de l'allowlist : un digest explicitement ignoré produit sa trace
+habituelle et aucun WARN.
+
+Le WARN ne contient jamais la valeur candidate et n'affirme pas qu'elle est
+publice : Heimdall ne fait aucun appel réseau pour la vérifier. Une vraie
+valeur secrète placée derrière `image: …@sha256:…` reste donc bloquée sans
+fuite dans les logs. Les labels génériques (`sha256 = …`, `commit = …`,
+`checksum = …`) ne reçoivent pas ce WARN spécialisé et restent détectés comme
+auparavant ; `test_labels_cannot_hide_unknown_candidates` fige cette
+non-régression. Le schéma JSON `heimdall.scan.v1` et les sept champs Finding
+sont inchangés : en `--json`/`--ci`, l'aide humaine part sur stderr.
+
+La procédure d'autorisation explicite après revue humaine, avec gabarit
+`heimdall.toml` local et configuration externe CI, est dans
+[README.md](../README.md). Les aspects CLI sont dans [cli.md](cli.md) et les
+exemples GitHub/GitLab dans [ci/README.md](ci/README.md).
+
 Mesure reproductible sur le corpus T21, oracle inchangé (34 cas, dont
 18 non-secrets), avec `PYTHONPATH=. python tests/measure_trap.py` :
 
