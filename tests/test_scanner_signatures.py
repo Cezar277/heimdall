@@ -581,6 +581,7 @@ _ANCHORED_HOSTILE_PREFIX: dict[str, str] = {
     "context_connection_part": "password=",
     "context_near_literal": "password, ",
     "context_bare_account": "bob:",
+    "context_person_account": "bob:",
     "context_account_pair": "('admin', '",
     "context_hashed_literal": "sha256('",
     "context_session_cookie": "cookie: sid=",

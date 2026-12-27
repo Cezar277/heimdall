@@ -14,6 +14,7 @@ from heimdall.scanner.entropy import shannon_entropy
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.letter_pairs import common_pair_share
 from heimdall.scanner.limits import MAX_TOKEN_LENGTH
+from heimdall.scanner.randomness import pair_score
 from heimdall.scanner.signatures import SignatureMatch, find_signature_matches
 
 MIN_TOKEN_LENGTH = 16
@@ -66,6 +67,14 @@ _INTEGRITY_FIELD = re.compile(
 _SRI_DIGEST = re.compile(
     r"sha256-[A-Za-z0-9+/]{43}=|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}=="
 )
+# Score moyen des paires de voisins (`randomness.pair_score`) sous lequel le jeton
+# est tenu pour aléatoire ; plus souple pour un littéral entier.
+_SCORED_MAX = 64
+_RANDOM_SCORE = -0.8
+_RANDOM_LITERAL_SCORE = -0.6
+_SCORED_THRESHOLD = 3.0
+# Au-delà, le seuil a été relevé exprès par la configuration : il est respecté.
+_SCORED_CEILING = 4.6
 _DIGIT_GROUPS = re.compile(r"[0-9]+")
 # En-tête JWT public (`{"alg":…`, `{"typ":…`) ou remplissage par un même caractère.
 _NOT_RANDOM = re.compile(r"eyJ(?:hbGci|0eXAi)|.*(.)\1{5}", re.DOTALL)
@@ -276,15 +285,36 @@ def _has_unusual_pairs(value: str) -> bool:
     )
 
 
-def _is_random_literal(token: re.Match[str]) -> bool:
-    """Vrai pour un littéral entier de casse mixte, avec chiffre, sans aspect de mot."""
-    value, line = token.group(), token.string
-    if not (
-        SHORT_TOKEN_MIN <= len(value) <= _UNUSUAL_MAX
-        and line[max(0, token.start() - 1) : token.start()] in tuple(_LITERAL_BEFORE)
+def _is_whole_literal(token: re.Match[str]) -> bool:
+    """Vrai si le jeton occupe tout un littéral (`"…"`, `NOM=…`)."""
+    line = token.string
+    return (
+        line[max(0, token.start() - 1) : token.start()] in tuple(_LITERAL_BEFORE)
         and (token.end() == len(line) or line[token.end()].isspace()
              or line[token.end()] in _LITERAL_AFTER)
+    )
+
+
+def _has_random_sequence(token: re.Match[str]) -> bool:
+    """Vrai si l'enchaînement des caractères est celui d'un tirage aléatoire."""
+    value = token.group()
+    if not (
+        SHORT_TOKEN_MIN <= len(value) <= _SCORED_MAX
+        and any(char.isdigit() for char in value)
+        and any(char.isalpha() for char in value)
+        and _HEX.fullmatch(value, _HEX_AFFIX) is None
+        and _INTEGRITY.match(value) is None
+        and _NOT_RANDOM.match(value) is None
     ):
+        return False
+    limit = _RANDOM_LITERAL_SCORE if _is_whole_literal(token) else _RANDOM_SCORE
+    return pair_score(value) <= limit
+
+
+def _is_random_literal(token: re.Match[str]) -> bool:
+    """Vrai pour un littéral entier de casse mixte, avec chiffre, sans aspect de mot."""
+    value = token.group()
+    if not SHORT_TOKEN_MIN <= len(value) <= _UNUSUAL_MAX or not _is_whole_literal(token):
         return False
     return (
         any(char.isdigit() for char in value)
@@ -432,6 +462,11 @@ def _entropy_matches(
             threshold = max(0.0, threshold - _random_adjustment(value))
         if not hexadecimal and config.short_token_adjustment > 0 and _is_random_literal(token):
             threshold = min(threshold, max(0.0, config.base64_threshold - _LITERAL_ADJUSTMENT))
+        if (
+            not hexadecimal and config.short_token_adjustment > 0
+            and _SCORED_THRESHOLD < threshold <= _SCORED_CEILING and _has_random_sequence(token)
+        ):
+            threshold = _SCORED_THRESHOLD
         if shannon_entropy(value.encode("ascii")) >= threshold:
             yield SignatureMatch(
                 "high_entropy_hex" if hexadecimal else "high_entropy_base64",

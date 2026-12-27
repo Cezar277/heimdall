@@ -82,6 +82,21 @@ _ACCOUNT = (
     r"(?:admin(?:istrat(?:or|eur))?|root|user[0-9]{0,3}|utilisateur|bob|alice|test|guest|demo"
     r"|sa|postgres|mysql|oracle|deploy|ubuntu|operator|service|support|dev)"
 )
+# Prénoms courants : `bob:soleil42bleu` désigne une personne, `branch:fix42login`
+# non. Ceux qui sont aussi des mots de code (`mark`, `rose`, `max`) sont exclus.
+_PERSON = (
+    r"(?:alice|bob|bobby|carol|dave|david|eve|frank|john|johnny|jane|jack|james|robert|michael"
+    r"|mike|william|richard|thomas|tom|charles|charlie|daniel|matthew|anthony|steven|paul|andrew"
+    r"|joshua|kevin|brian|george|edward|ronald|timothy|jason|jeffrey|ryan|jacob|nicolas|nicholas"
+    r"|eric|jonathan|stephen|larry|justin|scott|brandon|benjamin|samuel|sam|gregory|alexandre"
+    r"|alexander|alex|patrick|mary|patricia|jennifer|linda|elizabeth|barbara|susan|jessica|sarah"
+    r"|karen|lisa|nancy|betty|sandra|ashley|emily|emma|laura|julia|julie|anna|anne|marie|maria"
+    r"|sophie|camille|chloe|lea|manon|ines|louise|jeanne|claire|pauline|marine|celine|nathalie"
+    r"|isabelle|sylvie|catherine|martine|jean|pierre|jacques|michel|philippe|alain|bernard"
+    r"|christophe|laurent|stephane|olivier|julien|sebastien|guillaume|antoine|mathieu|maxime"
+    r"|romain|vincent|lucas|hugo|louis|arthur|nathan|theo|erwan|estelle|quentin|florian|mehdi"
+    r"|mohamed|ahmed|karim|fatima|yasmine)"
+)
 _EMAIL = r"[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4}"
 _PATH_COMPONENT = r"[A-Za-z0-9_.-][A-Za-z0-9_. -]*"
 _FILE_REFERENCE: Final[re.Pattern[str]] = re.compile(
@@ -1030,6 +1045,18 @@ RULES: Final[tuple[Rule, ...]] = (
         ),
         finding_type="credential",
         positive="bob@exemple.fr:" + "FAKEonly42x",
+        negative="branch:fix42login",
+    ),
+    make_rule(
+        id="context_person_account",
+        description="Prénom suivi de `:` et d'une valeur mêlant lettres et chiffres.",
+        regex=(
+            r"(?m)(?:^[ \t]{0,8}(?:[-*|][ \t]{1,4})?|[\"'])"
+            rf"(?i:{_PERSON})(?:[._-]?[0-9]{{1,4}})?:"
+            rf"(?P<value>{_WEAK_VALUE})(?=[ \t]*\r?$|[\"'])"
+        ),
+        finding_type="credential",
+        positive="julie:" + "FAKEonly42x",
         negative="branch:fix42login",
     ),
     make_rule(

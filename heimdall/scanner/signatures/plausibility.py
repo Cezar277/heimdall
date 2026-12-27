@@ -65,14 +65,24 @@ _YAML_TAG: Final[re.Pattern[str]] = re.compile(
     r"!(?:vault|secret|env_var|include|reference|Ref|GetAtt|Sub|ImportValue|Join)\b"
 )
 
-# Phrase d'interface : quatre mots au moins, dont un mot grammatical.
+# Phrase d'interface : plusieurs mots séparés par des espaces, dont un terme de
+# consigne ou d'erreur. Un simple mot grammatical ne suffit pas : une phrase de
+# passe (`the-quick-brown-fox`, `mon mot de passe prod`) en contient aussi.
 _WORD: Final[re.Pattern[str]] = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
-_FUNCTION_WORDS: Final[frozenset[str]] = frozenset(
-    "le la les un une des du de au aux et ou est doit sont pas pour dans avec votre vos sur par"
-    " the a an of to in is are be must should not for with your at and or from this that has"
-    " cannot please".split()
+_INTERFACE_WORDS: Final[frozenset[str]] = frozenset(
+    "doit doivent veuillez saisir saisissez entrez choisissez requis requise obligatoire"
+    " invalide incorrect incorrecte expiré expirée caractères caractère lettres oublié oubliée"
+    " confirmez confirmer réinitialiser"
+    " must should required enter please choose invalid incorrect expired cannot least"
+    " characters chars letters forgot forgotten confirm reset missing optional docs see"
+    " failed match".split()
 )
-_MIN_SENTENCE_WORDS = 4
+_MIN_SENTENCE_WORDS = 3
+# Constante factice (`MOCK_TOKEN_FOR_TESTS_ONLY`) : majuscules, sans aucun chiffre.
+_PLACEHOLDER_CONSTANT: Final[re.Pattern[str]] = re.compile(
+    r"(?=(?:[A-Z]{1,24}_){0,8}(?:MOCK|FAKE|DUMMY|EXAMPLE|PLACEHOLDER|SAMPLE|TESTS?|YOUR)(?:_|\Z))"
+    r"[A-Z]{1,24}(?:_[A-Z]{1,24}){2,8}"
+)
 
 _PLAIN_URL: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9+.-]{1,16}://[^\s@?#]{1,512}", _FLAGS)
 _ROUTE: Final[re.Pattern[str]] = re.compile(
@@ -100,7 +110,11 @@ _MIN_VALUE = 4
 
 def _is_sentence(value: str) -> bool:
     words = _WORD.findall(value.casefold())
-    return len(words) >= _MIN_SENTENCE_WORDS and not _FUNCTION_WORDS.isdisjoint(words)
+    return (
+        len(value.split()) >= _MIN_SENTENCE_WORDS
+        and len(words) >= _MIN_SENTENCE_WORDS
+        and not _INTERFACE_WORDS.isdisjoint(words)
+    )
 
 
 def _is_reference(value: str) -> bool:
@@ -153,7 +167,12 @@ def is_named_noise(
     last = re.split(r"[.\"']", key)[-1]
     if stripped.casefold() == last.casefold() and re.search(r"pass|pwd|mdp", last, re.I) is None:
         return True
-    if _is_reference(stripped) or _PLAIN_URL.fullmatch(stripped) or _is_sentence(stripped):
+    if (
+        _is_reference(stripped)
+        or _PLAIN_URL.fullmatch(stripped)
+        or _is_sentence(stripped)
+        or _PLACEHOLDER_CONSTANT.fullmatch(stripped)
+    ):
         return True
     if _QUANTITY_NAME.search(key) and _QUANTITY.fullmatch(stripped):
         return True

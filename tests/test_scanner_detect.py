@@ -241,6 +241,7 @@ def test_signature_rules_are_identifiable() -> None:
         "context_near_literal",
         "context_bare_account",
         "context_account_pair",
+        "context_person_account",
         "context_hashed_literal",
         "context_session_cookie",
         "context_test_case",

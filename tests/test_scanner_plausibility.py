@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+import string
 from pathlib import Path
 
 import pytest
@@ -89,7 +91,11 @@ def test_integrity_digest_is_public_only_in_its_field() -> None:
         ("export/logins.csv", "bob;soleil42bleu\n", 1),
         ("comptes.txt", "# liste\nalice = Hiver2024\n", 1),
         ("passwords.txt", "https://example.com/api/v1/health\n", 0),
-        ("notes.txt", "bob:soleil42bleu\n", 0),
+        ("notes.txt", "bob:soleil42bleu\n", 1),
+        ("notes.txt", "- Julie.2: hiver2024\n", 0),
+        ("a.py", 'USERS = ["marie:soleil42bleu"]\n', 1),
+        ("notes.txt", "branch:fix42login\n", 0),
+        ("notes.txt", "mark:step42done\n", 0),
         ("password.py", "branch:fix42login\n", 0),
         ("credentials.md", "voir:chapitre12\n", 0),
     ],
@@ -108,3 +114,52 @@ def test_account_list_files_flag_weak_passwords(
 def test_npm_environment_variable_is_not_a_token() -> None:
     assert not _found("npm_package_config_port: port,")
     assert _found("npm_" + "a1B2c3D4e5" * 3 + "f6G7h8")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'MASTER_KEY = "the-quick-brown-fox-jumps-over"',
+        'password = "mon mot de passe prod 2026!"',
+        'passphrase = "le chat dort sur la table"',
+    ],
+)
+def test_passphrase_with_ordinary_words_is_still_a_secret(line: str) -> None:
+    assert _found(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'password = "Veuillez saisir votre mot de passe"',
+        'password = "The password must contain 8 characters"',
+    ],
+)
+def test_interface_sentence_is_not_a_secret(line: str) -> None:
+    assert not _found(line)
+
+
+@pytest.mark.parametrize("template", ["{}", 'x = "{}"', "voir {} ici"])
+@pytest.mark.parametrize("length", [20, 24, 28, 32])
+def test_random_tokens_are_almost_always_seen(template: str, length: int) -> None:
+    source = random.Random(length)  # noqa: S311 - tirage reproductible, pas un secret
+    alphabet = string.ascii_letters + string.digits
+    seen = sum(
+        _found(template.format("".join(source.choice(alphabet) for _ in range(length))))
+        for _ in range(300)
+    )
+    assert seen >= 285
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "xmlSecKeyDataX509GetKlass2",
+        "V4L2_PIX_FMT_SGRBG10ALAW8",
+        "MmGdbusModem3gppUssdProxy",
+        "docs/internal/t116-samm-v2",
+        "test_restore_v2_keeps_audit",
+    ],
+)
+def test_identifiers_with_digits_are_not_random(name: str) -> None:
+    assert not _found(f"voir {name} ici")

@@ -23,7 +23,7 @@ et n'a pas quatre chiffres de suite (`CVE-2021-39182`).
 Une suite de 24 à 64 minuscules et chiffres, ni hexadécimale ni faite de mots,
 bénéficie de 0,8 bit.
 
-Dernier critère, de 20 à 64 caractères : les paires de lettres
+Autre critère, de 20 à 64 caractères : les paires de lettres
 (`heimdall/scanner/letter_pairs.py`). Un identifiant est fait de mots, donc de
 paires courantes (`er`, `on`, `st`) ; un tirage aléatoire en compte bien moins. Si au
 plus 60 % des paires sont courantes, avec au moins deux groupes de chiffres, le
@@ -39,14 +39,25 @@ Deux exclusions publiques : un identifiant fait uniquement de mots (75 % de pair
 courantes et presque aucun chiffre), et l'empreinte SRI complète d'un champ
 `integrity`. L'étiquette `sha384-` ailleurs n'exclut rien.
 
-Détection mesurée sur 500 tirages uniformes, sans aucun nom devant :
+Critère principal, de 20 à 64 caractères : l'enchaînement des caractères
+(`heimdall/scanner/randomness.py`). Chaque paire de voisins a un score, tiré d'une
+table figée apprise sur 4 millions de lignes de code et de doc. Un jeton qui contient
+un chiffre et dont le score moyen est d'au plus −0,8 (−0,6 pour un littéral entier)
+est jugé aléatoire : le seuil descend à 3 bits. Un seuil base64 relevé au-dessus de 4,6
+désactive ce critère. Sur 9,5 millions d'autres lignes, il ajoute environ 60 identifiants
+à tort, plus les blocs WebAssembly encodés en base64 dans quatre fichiers JavaScript.
+
+Détection mesurée sur 1 500 tirages uniformes par case, sans aucun nom devant :
 
 | Longueur | Lettres mixtes + chiffres | Même jeton en littéral `"…"` | Minuscules + chiffres |
 | --- | --- | --- | --- |
-| 20 | 90 % | 94 % | 64 % |
-| 24 | 86 % | 92 % | 91 % |
-| 28 | 91 % | 95 % | 92 % |
-| 32 | 97 % | 98 % | 92 % |
+| 20 | 96 % | 96 % | 91 % |
+| 24 | 98 % | 98 % | 94 % |
+| 28 | 99 % | 99 % | 96 % |
+| 32 | 99 % | 99 % | 97 % |
+
+À 24 caractères, environ 1,5 % des tirages n'ont aucun chiffre : ils restent
+indiscernables d'un identifiant pour ce critère.
 
 Les autres longueurs et l'hexadécimal conservent leurs seuils. La correction peut être désactivée
 avec `short_token_adjustment=0` ; un seuil base64 de 6 reste trop élevé

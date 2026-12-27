@@ -408,7 +408,12 @@ un mot voisin : leurs candidats passent par
 | nom dont le suffixe décrit autre chose qu'un secret | `password_hint`, `token_url`, `secretName`, `token_ttl` |
 | expression de code sans guillemets, annotation de type | `password = cfg.db.password`, `token: AuthToken = …` |
 | référence | `${DB_PASS}`, `$_POST[…]`, `!vault …`, `{{ secret }}` |
-| phrase, URL sans identifiants, route, quantité | `max_tokens: 4096`, `"/api/v1/secrets"` |
+| URL sans identifiants, route, quantité | `max_tokens: 4096`, `"/api/v1/secrets"` |
+| phrase d'interface (terme de consigne ou d'erreur) | `"Veuillez saisir votre mot de passe"` |
+| constante factice en majuscules | `MOCK_TOKEN_FOR_TESTS_ONLY` |
+
+Une phrase de passe faite de mots courants (`"the-quick-brown-fox"`, `"mon mot de passe
+prod"`) reste signalée : un mot grammatical ne suffit pas à l'écarter.
 
 Sous un nom descriptif, une valeur mêlant lettres, chiffres et signe rare
 (`!$&%#@?*`) reste signalée. Une valeur écartée ici reste soumise à l'entropie, donc une
@@ -417,19 +422,24 @@ clé aléatoire rangée sous `token_name` est toujours vue. Le masquage MCP n'ap
 
 ## Comptes sans nom sensible
 
-`bob:soleil42bleu` a exactement la forme de `branch:fix42login`. Sans autre indice,
-le scanner ne tranche donc que si la valeur porte un signe étranger aux identifiants
+`bob:soleil42bleu` a exactement la forme de `branch:fix42login`. Sauf devant un
+prénom, le scanner ne tranche donc que si la valeur porte un signe étranger aux identifiants
 (`!`, `$`, `&`, `%`, `^`), en plus de lettres et de chiffres :
 
 - `context_bare_account` : ligne entière `compte:valeur` (aussi `,`, `;`, `/`, espace)
   où le compte est courant (`admin`, `root`, `bob`...) ou une adresse. La forme
   `adresse@domaine:valeur` est signalée même sans signe distinctif ;
+- `context_person_account` : `prénom:valeur` collés, en début de ligne ou de littéral,
+  où le prénom figure dans une liste fermée. `bob:soleil42bleu` est donc signalé dans
+  n'importe quel fichier, sans signe distinctif. Les prénoms qui sont aussi des mots
+  de code (`mark`, `max`, `rose`) n'y sont pas ;
 - `context_account_pair` : même chose dans un couple de littéraux ;
 - `context_hashed_literal` : littéral passé à une fonction de hachage.
 
 Le nom du fichier peut lever le doute : dans `passwords.txt`, `logins.csv`,
 `comptes.txt`..., chaque ligne `compte:valeur` est signalée même sans signe distinctif
-(`heimdall/scanner/tabular.py`). Ailleurs, `bob:soleil42bleu` n'est pas bloqué.
+(`heimdall/scanner/tabular.py`). Ailleurs, un compte qui n'est ni
+courant ni un prénom de la liste (`xk7:soleil42bleu`) n'est pas bloqué.
 
 Deux règles ont un indice et acceptent toute valeur de 8 caractères ou plus mêlant
 lettres et chiffres : `context_session_cookie` (cookie de session) et
