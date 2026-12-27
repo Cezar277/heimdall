@@ -61,6 +61,7 @@ from heimdall.vault.atomic import (
     format_env_value,
     is_git_ignored,
     is_git_tracked,
+    split_env_lines,
     write_file_atomic,
 )
 
@@ -694,7 +695,7 @@ def _build_sanitized_example_content(
     purged_comments: list[str] = []
     new_lines: list[str] = []
 
-    for raw_line in content.splitlines():
+    for raw_line in split_env_lines(content):
         stripped = raw_line.strip()
         if not stripped:
             new_lines.append(raw_line)
@@ -776,7 +777,7 @@ def _is_env_covered_in_gitignore(content: str, pattern: str = ".env") -> bool:
         clean_target = ".env"
 
     covered = False
-    for raw_line in content.splitlines():
+    for raw_line in content.split("\n"):
         # Git ignore les espaces de fin non échappés, jamais les espaces/tabs de tête :
         # " .env" ou "\t.env" désigne littéralement un fichier nommé " .env" / "\t.env".
         line = raw_line.rstrip("\r\n").rstrip(" ")
@@ -932,7 +933,7 @@ def _parse_env_strict(raw_content: str) -> dict[str, str]:
     - Aucune seconde lecture disque nécessaire (anti-TOCTOU, I/O unique).
     """
     secrets: dict[str, str] = {}
-    for raw_line in raw_content.splitlines():
+    for raw_line in split_env_lines(raw_content):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -1018,6 +1019,7 @@ def _prepare_env_file_content(
 ) -> str:
     """Lit .env existant (lecture unique), fusionne et valide le volume final (<= 1 Mio)."""
     merged_secrets: dict[str, str] = {}
+    kept: list[str] = []
     if env_file.exists():
         if os.path.islink(env_file):
             raise EnvRemediationError("écriture refusée : .env est un lien symbolique")
@@ -1026,6 +1028,14 @@ def _prepare_env_file_content(
         # vérité. Aucune seconde lecture ne peut fusionner un snapshot divergent.
         raw_existing, _ = _read_text_secure(env_file)
         merged_secrets = _parse_env_strict(raw_existing)
+        # Lignes existantes gardées telles quelles : les réencoder perdrait les
+        # commentaires et changerait `A=x # note` ou `URL=http://${HOTE}`.
+        kept = [
+            line
+            for line in split_env_lines(raw_existing)
+            if line.lstrip().startswith("#")
+            or line.partition("=")[0].strip() not in validated_dict
+        ]
 
     merged_secrets.update(validated_dict)
 
@@ -1034,7 +1044,7 @@ def _prepare_env_file_content(
     if total_merged_chars > _MAX_TOTAL_SECRET_CHARS:
         raise EnvRemediationError("volume total des secrets supérieur à 1 Mio")
 
-    lines = [f"{k}={format_env_value(v)}" for k, v in merged_secrets.items()]
+    lines = [*kept, *(f"{k}={format_env_value(v)}" for k, v in validated_dict.items())]
     content = "\n".join(lines) + "\n"
 
     if len(content.encode("utf-8")) > _MAX_READ_BYTES:

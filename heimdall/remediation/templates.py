@@ -42,7 +42,7 @@ import re
 import tokenize
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Final
@@ -73,7 +73,7 @@ _VARIABLE: Final[re.Pattern[str]] = re.compile(r"[A-Z][A-Z0-9_]{1,63}")
 _ERROR: Final[str] = "remplacement impossible : entrée invalide"
 
 
-class Language(str, Enum):
+class Language(StrEnum):
     """Langages pris en charge par les templates de ce sous-ticket."""
 
     PYTHON = "python"
@@ -110,7 +110,7 @@ class TemplateError(Exception):
         super().__init__(message)
 
 
-class ManualReason(str, Enum):
+class ManualReason(StrEnum):
     """Pourquoi le moteur refuse de produire un patch (remédiation manuelle).
 
     Ce n'est **pas** une erreur : un cas ambigu est un succès de l'outil qui

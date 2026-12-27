@@ -42,7 +42,7 @@ import subprocess  # nosec B404
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
@@ -63,6 +63,13 @@ from heimdall.scanner.errors import ScanError
 
 #: Nom du hook géré.
 HOOK_NAME: Final[str] = "pre-commit"
+#: `git merge` n'appelle jamais `pre-commit` : sans ce second hook, un secret
+#: commité ailleurs avec `--no-verify` entrait par une fusion sans être vu.
+MERGE_HOOK_NAME: Final[str] = "pre-merge-commit"
+#: Avance rapide, `cherry-pick` et `rebase` n'appellent aucun des deux premiers :
+#: tout ce qui part vers un distant repasse donc par celui-ci.
+PUSH_HOOK_NAME: Final[str] = "pre-push"
+HOOK_NAMES: Final[tuple[str, ...]] = (HOOK_NAME, MERGE_HOOK_NAME, PUSH_HOOK_NAME)
 #: Marqueur d'identification du hook Heimdall (première ligne de commentaire).
 HOOK_MARKER: Final[str] = "# heimdall-managed-hook: v1"
 #: Suffixe du hook précédent conservé et chaîné.
@@ -106,7 +113,7 @@ class OutsideRepositoryError(HookError):
         super().__init__("hooksPath hors du dépôt : utiliser --force")
 
 
-class InstallOutcome(str, Enum):
+class InstallOutcome(StrEnum):
     """Résultat d'une installation, pour un message CLI statique."""
 
     INSTALLED = "installed"
@@ -115,7 +122,7 @@ class InstallOutcome(str, Enum):
     BACKED_UP = "backed_up"
 
 
-class UninstallOutcome(str, Enum):
+class UninstallOutcome(StrEnum):
     """Résultat d'une désinstallation, pour un message CLI statique."""
 
     REMOVED = "removed"
@@ -302,38 +309,29 @@ def _launcher(root: Path) -> str:
     Le script console ``heimdall`` est préféré s'il est **hors du dépôt** :
     son ``sys.path[0]`` est le dossier ``bin`` de l'environnement, pas la
     racine du dépôt. Un console script sous la racine (venv dans le dépôt)
-    est refusé et remplacé par ``python -I -P -m`` (3.11+), qui isole aussi
-    l'interpréteur (pas de ``heimdall`` local importable, pas de
-    ``PYTHONPATH``). Sur 3.10, ``-P`` n'existe pas : sans console hors du
-    dépôt, l'installation est refusée (``HookError``).
+    est refusé et remplacé par ``python -I -P -m`` (Python 3.11+), qui isole
+    aussi l'interpréteur (pas de ``heimdall`` local importable, pas de
+    ``PYTHONPATH``).
     """
     python = _interpreter()
-    if os.name == "nt" and sys.version_info < (3, 11):
-        # Sous Windows, ``heimdall.exe`` n'est pas utilisé par le hook et le
-        # repli ``-m`` n'est pas sûr sans ``-P`` : Python >= 3.11 est requis.
-        raise HookError
-    console = Path(python).with_name("heimdall")
-    fallback = f"{shlex.quote(python)} -I -m heimdall.cli.main"
-    if sys.version_info >= (3, 11):
-        # ``-P`` n'existe qu'à partir de 3.11 ; sur 3.10, ``-I -m`` préfixe
-        # encore le cwd et un paquet ``heimdall/`` du dépôt serait importé.
-        fallback = f"{shlex.quote(python)} -I -P -m heimdall.cli.main"
+    # Python >= 3.11 requis : `-I -P` isole sys.path pour empêcher un paquet
+    # `heimdall/` du dépôt scanné de détourner l'import.
+    fallback = f"{shlex.quote(python)} -I -P -m heimdall.cli.main"
     # Sous Windows, ``heimdall.exe`` est un lanceur natif, pas un script
     # Python : on garde le module isolé, qui fonctionne partout.
-    if os.name != "nt" and console.is_file() and os.access(console, os.X_OK):
+    if os.name == "nt":
+        return fallback
+    console = Path(python).with_name("heimdall")
+    if console.is_file() and os.access(console, os.X_OK):
         try:
             repository_root = root.resolve()
             if console.is_relative_to(repository_root) or console.resolve().is_relative_to(
                 repository_root
             ):
-                if sys.version_info < (3, 11):
-                    raise HookError
                 return fallback
         except (OSError, RuntimeError):
             raise HookError from None
         return f"{shlex.quote(python)} -I {shlex.quote(str(console))}"
-    if sys.version_info < (3, 11):
-        raise HookError
     return fallback
 
 
@@ -404,7 +402,9 @@ def _is_chainable(path: Path) -> bool:
     return stat.S_ISREG(metadata.st_mode) and os.access(path, os.X_OK)
 
 
-def _hook_script(launcher: str, legacy: Path | None, *, no_allowlist: bool = False) -> bytes:
+def _hook_script(
+    launcher: str, legacy: Path | None, *, no_allowlist: bool = False, name: str = HOOK_NAME
+) -> bytes:
     """Génère le script POSIX, avec quoting systématique des chemins.
 
     Le hook précédent est exécuté **avant** Heimdall : s'il modifie l'index,
@@ -422,6 +422,11 @@ def _hook_script(launcher: str, legacy: Path | None, *, no_allowlist: bool = Fal
         "HEIMDALL_IN_HOOK=1",
         "export HEIMDALL_IN_HOOK",
     ]
+    pushing = name == PUSH_HOOK_NAME
+    if pushing:
+        # L'entrée standard sert deux fois : hook précédent (Git LFS), puis scan.
+        lines.append("pushed=$(cat)")
+    feed = "printf '%s\\n' \"$pushed\" | " if pushing else ""
     if legacy is not None:
         legacy_name = shlex.quote(legacy.name)
         lines.extend(
@@ -429,7 +434,7 @@ def _hook_script(launcher: str, legacy: Path | None, *, no_allowlist: bool = Fal
                 'hook_dir=$(dirname "$0")',
                 f'legacy="$hook_dir"/{legacy_name}',
                 'if [ -x "$legacy" ]; then',
-                '    "$legacy" "$@"',
+                f'    {feed}"$legacy" "$@"',
                 "    status=$?",
                 '    if [ "$status" -ne 0 ]; then',
                 '        exit "$status"',
@@ -442,7 +447,8 @@ def _hook_script(launcher: str, legacy: Path | None, *, no_allowlist: bool = Fal
             "unset PYTHONPATH PYTHONHOME",
             "PYTHONSAFEPATH=1",
             "export PYTHONSAFEPATH",
-            f'exec {launcher} scan --staged {"--no-allowlist " if no_allowlist else ""}"$PWD"',
+            f"{feed or 'exec '}{launcher} scan {'--pre-push' if pushing else '--staged'} "
+            f'{"--no-allowlist " if no_allowlist else ""}"$PWD"',
         ]
     )
     return ("\n".join(lines) + "\n").encode("utf-8")
@@ -635,33 +641,62 @@ def install_hook(root: Path, *, force: bool = False, no_allowlist: bool = False)
     if not force and not _inside_allowed_roots(access, hooks_directory):
         raise OutsideRepositoryError
     _verify_root(access)
-    hook_path = hooks_directory / HOOK_NAME
-    legacy_path = hooks_directory / (HOOK_NAME + LEGACY_SUFFIX)
-    # Le lanceur est résolu avant tout déplacement : un refus (3.10 sans
-    # console, interpréteur piégé) ne doit pas laisser le hook étranger renommé.
+    # Le lanceur est résolu avant tout déplacement : un refus (interpréteur
+    # piégé, résolution impossible) ne doit pas laisser le hook étranger renommé.
     launcher = _launcher(access.root)
+    undo: list[Callable[[], None]] = []
+    outcomes: list[InstallOutcome] = []
     try:
-        ours, moved_legacy = _prepare_existing_hook(hook_path, legacy_path)
-        previous = _read_regular(hook_path, MAX_HOOK_BYTES) if ours else None
-        try:
-            legacy_for_chain = legacy_path if _is_chainable(legacy_path) else None
-            script = _hook_script(launcher, legacy_for_chain, no_allowlist=no_allowlist)
-            _atomic_write(hook_path, script)
+        for name in HOOK_NAMES:
+            outcomes.append(
+                _install_one(hooks_directory, name, launcher, no_allowlist=no_allowlist, undo=undo)
+            )
             _verify_root(access)
-        except BaseException:
-            if moved_legacy:
-                with contextlib.suppress(OSError):
-                    os.replace(legacy_path, hook_path)
-            elif previous is not None:
-                with contextlib.suppress(HookError):
-                    _atomic_write(hook_path, previous)
-            else:
-                with contextlib.suppress(OSError):
-                    os.unlink(hook_path)
-            raise
-    except OSError:
-        raise HookError from None
+    except BaseException as error:
+        # Tous les hooks ou aucun : une protection partielle passerait inaperçue.
+        for restore in reversed(undo):
+            restore()
+        if isinstance(error, OSError):
+            raise HookError from None
+        raise
+    return outcomes[0]
 
+
+def _install_one(
+    hooks_directory: Path,
+    name: str,
+    launcher: str,
+    *,
+    no_allowlist: bool,
+    undo: list[Callable[[], None]],
+) -> InstallOutcome:
+    """Écrit un hook et enregistre dans ``undo`` de quoi revenir en arrière."""
+    hook_path = hooks_directory / name
+    legacy_path = hooks_directory / (name + LEGACY_SUFFIX)
+    ours, moved_legacy = _prepare_existing_hook(hook_path, legacy_path)
+    if moved_legacy:
+
+        def restore() -> None:
+            with contextlib.suppress(OSError):
+                os.replace(legacy_path, hook_path)
+
+    elif ours:
+        previous = _read_regular(hook_path, MAX_HOOK_BYTES)
+
+        def restore() -> None:
+            with contextlib.suppress(HookError):
+                _atomic_write(hook_path, previous)
+
+    else:
+
+        def restore() -> None:
+            with contextlib.suppress(OSError):
+                os.unlink(hook_path)
+
+    undo.append(restore)
+    legacy_for_chain = legacy_path if _is_chainable(legacy_path) else None
+    script = _hook_script(launcher, legacy_for_chain, no_allowlist=no_allowlist, name=name)
+    _atomic_write(hook_path, script)
     if legacy_for_chain is not None:
         return InstallOutcome.CHAINED
     if moved_legacy:
@@ -689,8 +724,17 @@ def uninstall_hook(root: Path, *, force: bool = False) -> UninstallOutcome:
     if not force and not _inside_allowed_roots(access, hooks_directory):
         raise OutsideRepositoryError
     _verify_root(access)
-    hook_path = hooks_directory / HOOK_NAME
-    legacy_path = hooks_directory / (HOOK_NAME + LEGACY_SUFFIX)
+    outcomes = [_uninstall_one(access, hooks_directory, name) for name in HOOK_NAMES]
+    return next(
+        (outcome for outcome in outcomes if outcome is not UninstallOutcome.NOT_INSTALLED),
+        UninstallOutcome.NOT_INSTALLED,
+    )
+
+
+def _uninstall_one(access: GitAccess, hooks_directory: Path, name: str) -> UninstallOutcome:
+    """Retire un hook géré et remet en place celui qu'il remplaçait."""
+    hook_path = hooks_directory / name
+    legacy_path = hooks_directory / (name + LEGACY_SUFFIX)
     managed: bytes | None = None
     legacy_moved = False
     try:

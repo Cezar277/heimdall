@@ -14,8 +14,8 @@ import sys
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
+from datetime import UTC, datetime
+from enum import StrEnum
 from functools import partial
 from pathlib import Path
 from typing import Any, Final
@@ -256,7 +256,7 @@ def _render_diff(proposal: Proposal) -> str:
     return "\n".join(lines)
 
 
-class Choice(str, Enum):
+class Choice(StrEnum):
     """Les trois actions humaines de #88 ; aucune n'est un défaut implicite."""
 
     VALIDATE = "y"
@@ -324,7 +324,7 @@ class Decision:
 
     @classmethod
     def now(cls, action: Choice, finding: Finding, *, applied: bool = False) -> Decision:
-        return cls(action, finding, datetime.now(timezone.utc).isoformat(), applied)
+        return cls(action, finding, datetime.now(UTC).isoformat(), applied)
 
     def as_dict(self) -> dict[str, object]:
         return {

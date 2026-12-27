@@ -55,11 +55,18 @@ from heimdall.scanner.allowlist import (
     load_allowlist,
     parse_allowlist_bytes,
 )
+from heimdall.scanner.baseline import (
+    MAX_BASELINE_BYTES,
+    Baseline,
+    load_baseline,
+    load_baseline_bytes,
+)
 from heimdall.scanner.detect import MAX_FILE_BYTES
 from heimdall.scanner.detect import Scanner as TreeScanner
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.exclusions import decode_text
 from heimdall.scanner.finding import Finding
+from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import FileTarget, _open_flags, _resolve_root
 from heimdall.scanner.interface import Scanner as TargetScanner
 from heimdall.scanner.policy import ScanSkip, prepare_text, skip_file
@@ -84,6 +91,10 @@ SCOPE_DIFF: Final[Scope] = "diff"
 
 #: Version du contrat de sortie JSON (``--json``).
 JSON_SCHEMA: Final[str] = "heimdall.scan.v1"
+#: URI de schéma SARIF 2.1.0 (onglet Security de GitHub Code Scanning).
+SARIF_SCHEMA_URI: Final[str] = (
+    "https://json.schemastore.org/sarif-2.1.0.json"
+)
 
 #: Plafond du nombre de blobs indexés analysés en une passe. Au-delà, le
 #: scan est **refusé** (code 2) : un résultat tronqué ne vaut pas verdict
@@ -91,6 +102,14 @@ JSON_SCHEMA: Final[str] = "heimdall.scan.v1"
 MAX_STAGED_FILES: Final[int] = 1000
 #: Limites de parcours, y compris les changements dédupliqués.
 MAX_DIFF_COMMITS: Final[int] = 1000
+#: Taille maximale d'un objet commit ; au-delà, le scan échoue (fail-closed).
+MAX_COMMIT_BYTES: Final[int] = 1024 * 1024
+#: Emplacement affiché pour un secret trouvé dans un message de commit. Git ne
+#: peut suivre aucun fichier sous ``.git`` : pas de collision possible.
+COMMIT_MESSAGE_PATH: Final[str] = ".git/COMMIT_EDITMSG"
+TAG_MESSAGE_PATH: Final[str] = ".git/TAG_EDITMSG"
+#: `<ref locale> <objet local> <ref distante> <objet distant>` (githooks(5)).
+_PUSH_FIELDS: Final[int] = 4
 MAX_DIFF_CHANGES: Final[int] = 10_000
 #: Plafond du volume total de blobs indexés lus (octets).
 MAX_STAGED_BYTES: Final[int] = 32 * 1024 * 1024
@@ -177,6 +196,11 @@ class ScanReport:
     scanned_files: int | None = None
     skipped: tuple[ScanSkip, ...] = ()
     finding_commits: tuple[str, ...] = ()
+    #: Nombre de findings écartés par ``--baseline`` (distinct de ``ignored_count``
+    #: qui reste strictement dédié à l'allowlist). Sérialisé en JSON uniquement
+    #: lorsqu'il est non nul pour préserver les clés exactes sans baseline, et
+    #: toujours exposé en SARIF dans ``runs[0].properties``.
+    baseline_ignored: int = 0
 
     @property
     def complete(self) -> bool:
@@ -191,6 +215,8 @@ class ScanReport:
         if type(self.vcs_ignored) is not int or self.vcs_ignored < 0:
             raise ScanError(_MSG_INVALID_SCOPE)
         if type(self.git_ignored) is not int or self.git_ignored < 0:
+            raise ScanError(_MSG_INVALID_SCOPE)
+        if type(self.baseline_ignored) is not int or self.baseline_ignored < 0:
             raise ScanError(_MSG_INVALID_SCOPE)
         if any(
             not isinstance(item, PublicDigestWarning) for item in self.public_digest_warnings
@@ -216,11 +242,12 @@ class ScanReport:
         return len(self.traces)
 
 
-def collect(  # noqa: PLR0913 - explicit scan options
+def collect(  # noqa: PLR0912, PLR0913 - explicit scan options
     root: Path,
     *,
     staged: bool,
     diff: str | None = None,
+    pushed: str | None = None,
     config: str | Path | None = None,
     allowlist: Allowlist | None = None,
     ci: bool = False,
@@ -252,6 +279,10 @@ def collect(  # noqa: PLR0913 - explicit scan options
     résolue en SHA avant tout appel git ; un clone superficiel sans ancêtre
     commun est une erreur d'outillage (code 2), jamais un verdict propre.
 
+    ``pushed`` est l'entrée standard d'un hook ``pre-push`` : les commits et
+    tags envoyés, absents de tout distant connu, sont analysés avec
+    l'allowlist du dépôt, sous les mêmes gardes que ``staged``.
+
     **Auto-attestation (CWE-345)** : si ``allowlist`` est fourni (API), la
     garde anti auto-attestation est contournée. Le seul usage légitime dans
     les chemins CLI/hook est ``Allowlist.empty()`` via ``--no-allowlist``.
@@ -271,6 +302,8 @@ def collect(  # noqa: PLR0913 - explicit scan options
             raise ScanError("le mode diff exige --ci")
         if max_file_bytes is not None or skipped_files is not None:
             raise ScanError("limite de fichier invalide")
+    if pushed is not None and (staged or diff is not None or ci):
+        raise ScanError("périmètres incompatibles")
     if staged and (max_file_bytes is not None or skipped_files is not None):
         raise ScanError("limite de fichier invalide")
     if max_file_bytes is not None and (
@@ -283,6 +316,10 @@ def collect(  # noqa: PLR0913 - explicit scan options
         if diff is not None:
             return _collect_diff(
                 root, base=diff, config=config, custom_allowlist=allowlist, strict=strict
+            )
+        if pushed is not None:
+            return _collect_pushed(
+                root, pushed=pushed, config=config, custom_allowlist=allowlist, strict=strict
             )
         if staged:
             return _collect_staged(
@@ -960,7 +997,122 @@ def _collect_diff(
     commits = access.commits_in_range(
         base_sha, head_sha, max_commits=MAX_DIFF_COMMITS, timeout=_call_timeout(deadline)
     )
+    report = _scan_commits(access, commits, (), allowlist, deadline, strict=strict)
+    if access.resolve_commit("HEAD", timeout=_call_timeout(deadline)) != head_sha:
+        # HEAD a bougé pendant l'analyse : le diff figé ne décrit plus le
+        # commit courant. Refus, pas de verdict périmé.
+        raise ScanError(_MSG_INDEX_CHANGED)
+    access.require_full_history(timeout=_call_timeout(deadline))
+    _call_timeout(deadline)
+    _verify_root_unchanged(access, root)
+    return report
+
+
+def _pushed_objects(pushed: str) -> tuple[list[str], list[str]]:
+    """Objets envoyés et objets déjà distants, lus sur l'entrée d'un ``pre-push``."""
+    sent: list[str] = []
+    remote: list[str] = []
+    for line in pushed.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split(" ")
+        if len(fields) != _PUSH_FIELDS:
+            raise ScanError(_MSG_NOT_A_REPO)
+        # Que des zéros : référence supprimée (envoi) ou nouvelle (distant).
+        if fields[1].strip("0"):
+            sent.append(fields[1])
+        if fields[3].strip("0"):
+            remote.append(fields[3])
+    return sent, remote
+
+
+def _collect_pushed(
+    root: Path,
+    *,
+    pushed: str,
+    config: str | Path | None,
+    custom_allowlist: Allowlist | None,
+    strict: bool,
+) -> ScanReport:
+    """Scanne ce qu'un ``git push`` s'apprête à publier.
+
+    Dernier contrôle local : il voit les commits que ``pre-commit`` ne voit pas
+    (avance rapide, ``cherry-pick``, ``rebase``, ``--no-verify``), leurs
+    messages et ceux des tags annotés.
+    """
+    deadline = time.monotonic() + MAX_STAGED_SECONDS
+    access = GitAccess(root)
+    if not access.is_repository(timeout=_call_timeout(deadline)):
+        raise ScanError(_MSG_NOT_A_REPO)
+    verified = _guard_anti_self_attestation(
+        access,
+        ci=False,
+        config=config,
+        custom_allowlist=custom_allowlist,
+        staged_changes=access.staged_changes(timeout=_call_timeout(deadline)),
+        timeout=_call_timeout(deadline),
+        is_staged_scan=True,
+    )
+    if custom_allowlist is not None:
+        allowlist = custom_allowlist
+    elif verified is not None:
+        allowlist = _load_allowlist_verified(access, verified)
+    else:
+        allowlist = load_allowlist(
+            access.root, config_file=config, allow_external=config is not None
+        )
+    sent, remote = _pushed_objects(pushed)
+    tags: list[str] = []
+    tips: list[str] = []
+    for item in sent:
+        target: str | None = item
+        while target is not None:
+            kind = access.object_type(target, timeout=_call_timeout(deadline))
+            if kind == "tag":
+                if target in tags or len(tags) >= MAX_DIFF_COMMITS:
+                    break
+                tags.append(target)
+                _text, target = access.tag_message(
+                    target, max_bytes=MAX_COMMIT_BYTES, timeout=_call_timeout(deadline)
+                )
+                continue
+            if kind != "commit":
+                # Arbre, blob ou objet absent : périmètre non analysable.
+                raise ScanError(_MSG_NOT_A_REPO)
+            tips.append(target)
+            target = None
+    known = [
+        item
+        for item in remote
+        if access.object_type(item, timeout=_call_timeout(deadline)) in {"commit", "tag"}
+    ]
+    commits = (
+        access.outgoing_commits(
+            tips, known, max_commits=MAX_DIFF_COMMITS, timeout=_call_timeout(deadline)
+        )
+        if tips
+        else []
+    )
+    report = _scan_commits(access, commits, tags, allowlist, deadline, strict=strict)
+    _call_timeout(deadline)
+    _verify_root_unchanged(access, root)
+    return report
+
+
+def _scan_commits(  # noqa: PLR0913 - périmètre et politique explicites
+    access: GitAccess,
+    commits: Sequence[tuple[str, tuple[str, ...]]],
+    tags: Sequence[str],
+    allowlist: Allowlist,
+    deadline: float,
+    *,
+    strict: bool,
+) -> ScanReport:
+    """Blobs et messages d'une liste de commits, plus les messages de tags."""
     by_change = _diff_blobs(access, commits, deadline)
+    messages = _scan_commit_messages(
+        access, tuple(commit for commit, _parents in commits), tags, allowlist, deadline
+    )
     skipped: list[ScanSkip] = []
     public_digest_warnings: list[PublicDigestWarning] = []
     findings, traces, finding_commits, scanned = _scan_changes(
@@ -973,13 +1125,10 @@ def _collect_diff(
         public_digest_warnings=public_digest_warnings,
         commit_by_change=by_change,
     )
-    if access.resolve_commit("HEAD", timeout=_call_timeout(deadline)) != head_sha:
-        # HEAD a bougé pendant l'analyse : le diff figé ne décrit plus le
-        # commit courant. Refus, pas de verdict périmé.
-        raise ScanError(_MSG_INDEX_CHANGED)
-    access.require_full_history(timeout=_call_timeout(deadline))
-    _call_timeout(deadline)
-    _verify_root_unchanged(access, root)
+    findings.extend(finding for finding, _commit in messages)
+    finding_commits += tuple(commit for _finding, commit in messages)
+    if len(findings) > MAX_STAGED_FINDINGS:
+        raise ScanError(_MSG_TOO_MANY_FINDINGS)
     return ScanReport(
         scope=SCOPE_DIFF,
         findings=tuple(findings),
@@ -990,6 +1139,66 @@ def _collect_diff(
         skipped=tuple(skipped),
         finding_commits=finding_commits,
     )
+
+
+def _scan_commit_messages(
+    access: GitAccess,
+    commits: Sequence[str],
+    tags: Sequence[str],
+    allowlist: Allowlist | None,
+    deadline: float,
+) -> list[tuple[Finding, str]]:
+    """Secrets écrits dans les messages de commit, publiés avec l'historique."""
+    engine = SignatureEngine(
+        max_findings=MAX_STAGED_FINDINGS, deadline=deadline, allowlist=allowlist, strict=False
+    )
+    found: list[tuple[Finding, str]] = []
+    for commit in commits:
+        found.extend(
+            (finding, commit)
+            for finding in scan_commit_message(access, commit, TargetScanner(engine), deadline)
+        )
+    for tag in tags:
+        found.extend(
+            (finding, tag)
+            for finding in scan_tag_message(access, tag, TargetScanner(engine), deadline)
+        )
+        engine.take_traces()
+        engine.take_public_digest_warnings()
+    return found
+
+
+def scan_commit_message(
+    access: GitAccess, commit: str, scanner: TargetScanner, deadline: float
+) -> list[Finding]:
+    """Analyse un message ; les identifiants de commit cités sont ignorés.
+
+    « This reverts commit <sha> » est écrit par Git lui-même : une suite
+    hexadécimale sans nom sensible devant elle n'est donc pas signalée ici.
+    """
+    text = access.commit_message(
+        commit, max_bytes=MAX_COMMIT_BYTES, timeout=_call_timeout(deadline)
+    )
+    return _scan_message(text, COMMIT_MESSAGE_PATH, scanner)
+
+
+def scan_tag_message(
+    access: GitAccess, tag: str, scanner: TargetScanner, deadline: float
+) -> list[Finding]:
+    """Analyse le message d'un tag annoté, signature exclue."""
+    text, _target = access.tag_message(
+        tag, max_bytes=MAX_COMMIT_BYTES, timeout=_call_timeout(deadline)
+    )
+    return _scan_message(text, TAG_MESSAGE_PATH, scanner)
+
+
+def _scan_message(text: str, path: str, scanner: TargetScanner) -> list[Finding]:
+    text = prepare_text(text, path, strict=False, skipped=[])
+    return [
+        finding
+        for finding in scanner.scan(FileTarget(path=path, text=text))
+        if finding.type != "high_entropy_hex"
+    ]
 
 
 def _diff_blobs(
@@ -1049,6 +1258,8 @@ def render_json(report: ScanReport) -> str:
     }
     if report.scope == SCOPE_DIFF:
         payload["finding_commits"] = report.finding_commits
+    if report.baseline_ignored > 0:
+        payload["baseline_ignored"] = report.baseline_ignored
     return json.dumps(
         payload,
         ensure_ascii=False,
@@ -1056,6 +1267,268 @@ def render_json(report: ScanReport) -> str:
         sort_keys=True,
         allow_nan=False,
     )
+
+
+def load_guarded_baseline(
+    root: Path,
+    baseline_path: str | Path,
+    *,
+    ci: bool,
+    staged: bool,
+) -> tuple[Baseline, str | None]:
+    """Charge une baseline avec garde anti-auto-attestation (CWE-345).
+
+    - En mode ``--ci`` : la baseline DOIT vivre **hors** du dépôt scanné (une PR
+      ne peut pas s'auto-attester en y ajoutant ses propres secrets).
+    - Hors CI : si la baseline est dans le dépôt et modifiée dans l'index
+      (stagée), refus en ``ScanError`` (code 2). En mode ``--staged``, elle
+      doit en outre être suivie et propre par rapport à l'index (anti-TOCTOU).
+    - Retourne ``(baseline, rel_path_in_repo_ou_None)``. Un fichier baseline
+      validé contre le schéma fermé ``heimdall.baseline.v1`` ne contient que
+      des empreintes HMAC : son propre chemin relatif peut donc être écarté
+      des détections sans risque de masquer un vrai secret.
+    """
+    access = GitAccess(root, index_file=os.environ.get("GIT_INDEX_FILE") if staged else None)
+    try:
+        candidate = Path(baseline_path)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        raise ScanError(_MSG_NOT_A_REPO) from None
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    resolved = _resolve_root(candidate)
+    rel_baseline: str | None = None
+    if resolved.is_relative_to(access.root):
+        rel_baseline = resolved.relative_to(access.root).as_posix()
+
+    if ci:
+        if rel_baseline is not None:
+            raise ScanError(
+                "auto-attestation refusée : en mode --ci, la baseline doit être "
+                "située hors du dépôt scanné (CWE-345)"
+            )
+        return load_baseline(resolved), None
+
+    if rel_baseline is not None:
+        staged_changes = access.staged_changes(timeout=GIT_TIMEOUT_SECONDS)
+        if any(getattr(change, "path", None) == rel_baseline for change in staged_changes):
+            raise ScanError("auto-attestation refusée : baseline stagée (CWE-345)")
+        if staged:
+            verified = _is_worktree_file_clean_and_tracked(
+                access,
+                rel_baseline,
+                timeout=GIT_TIMEOUT_SECONDS,
+            )
+            if verified is None:
+                raise ScanError(
+                    "auto-attestation refusée : baseline non suivie ou modifiée en mode --staged"
+                )
+            loaded = load_baseline_bytes(verified)
+            recheck = _read_worktree_file(
+                access.root / rel_baseline, max_bytes=MAX_BASELINE_BYTES
+            )
+            if recheck is None or recheck != verified:
+                raise ScanError(
+                    "auto-attestation refusée : baseline modifiée pendant le chargement"
+                )
+            return loaded, rel_baseline
+    return load_baseline(resolved), rel_baseline
+
+
+_URI_SAFE_CHARS: Final[frozenset[str]] = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/:@!$&'()*+,;="
+)
+
+
+def _encode_sarif_uri(path: str) -> str:
+    """Encode un chemin relatif POSIX en URI RFC 3986 sans importer urllib."""
+    out: list[str] = []
+    for ch in path:
+        if ch in _URI_SAFE_CHARS:
+            out.append(ch)
+        else:
+            out.extend(f"%{byte:02X}" for byte in ch.encode("utf-8"))
+    return "".join(out)
+
+
+def apply_baseline(
+    report: ScanReport,
+    baseline: Baseline,
+    *,
+    baseline_rel_path: str | None = None,
+) -> tuple[ScanReport, int]:
+    """Filtre les findings exactement présents dans la baseline et les WARN associés.
+
+    Ne supprime JAMAIS un fichier entier par son chemin et ne fait jamais
+    confiance à un ``snippet_hash`` arbitraire : pour un fichier baseline
+    interne au dépôt (mode local uniquement ; refusé en ``--ci``), seules les
+    empreintes ``high_entropy_hex`` correspondant aux entrées qui ont
+    **effectivement correspondu à un finding réel hors baseline** sont
+    écartées. Un secret brut de 64 hex glissé dans ``snippet_hash`` ne
+    correspond à aucun finding réel du dépôt et reste donc détecté (fail-closed).
+    """
+    baseline_self_hashes: frozenset[str] = frozenset()
+    if baseline_rel_path is not None and baseline.entries:
+        matched_non_baseline_keys = {
+            (finding.file, finding.type, finding.snippet_hash)
+            for finding in report.findings
+            if finding.file != baseline_rel_path and baseline.contains(finding)
+        }
+        if matched_non_baseline_keys:
+            hasher = SnippetHasher()
+            baseline_self_hashes = frozenset(
+                hasher.hash(entry.snippet_hash)
+                for entry in baseline.entries
+                if entry.key() in matched_non_baseline_keys
+            )
+
+    def _is_suppressed(finding: Finding) -> bool:
+        if baseline.contains(finding):
+            return True
+        if (
+            baseline_rel_path is not None
+            and finding.file == baseline_rel_path
+            and finding.type == "high_entropy_hex"
+            and finding.snippet_hash in baseline_self_hashes
+        ):
+            return True
+        return False
+
+    if report.finding_commits:
+        kept_pairs = [
+            (finding, commit)
+            for finding, commit in zip(report.findings, report.finding_commits, strict=True)
+            if not _is_suppressed(finding)
+        ]
+        ignored = len(report.findings) - len(kept_pairs)
+        kept_findings = tuple(item[0] for item in kept_pairs)
+        kept_commits = tuple(item[1] for item in kept_pairs)
+    else:
+        kept_list = [finding for finding in report.findings if not _is_suppressed(finding)]
+        ignored = len(report.findings) - len(kept_list)
+        kept_findings = tuple(kept_list)
+        kept_commits = ()
+
+    remaining_hex_identities = {
+        (finding.file, finding.line, finding.snippet_hash)
+        for finding in kept_findings
+        if finding.type == "high_entropy_hex"
+    }
+    remaining_hex_locations = {
+        (finding.file, finding.line)
+        for finding in kept_findings
+        if finding.type == "high_entropy_hex"
+    }
+    kept_warnings = tuple(
+        warning
+        for warning in report.public_digest_warnings
+        if (
+            (warning.file, warning.line, warning.snippet_hash) in remaining_hex_identities
+            if warning.snippet_hash is not None
+            else (warning.file, warning.line) in remaining_hex_locations
+        )
+    )
+    filtered = ScanReport(
+        scope=report.scope,
+        findings=kept_findings,
+        traces=report.traces,
+        public_digest_warnings=kept_warnings,
+        config_hash=report.config_hash,
+        vcs_ignored=report.vcs_ignored,
+        git_ignored=report.git_ignored,
+        scanned_files=report.scanned_files,
+        skipped=report.skipped,
+        finding_commits=kept_commits,
+        baseline_ignored=report.baseline_ignored + ignored,
+    )
+    return filtered, ignored
+
+
+def render_sarif(report: ScanReport, *, version: str = "0.1.0") -> str:
+    """Rend le rapport au format SARIF 2.1.0 pour GitHub Code Scanning.
+
+    Aucune valeur secrète n'est incluse : seuls le fichier, la ligne, le type
+    de règle, l'entropie et l'empreinte HMAC-SHA-256 (``partialFingerprints``)
+    sont émis.
+    """
+    rule_ids = sorted({finding.type for finding in report.findings})
+    rules = [
+        {
+            "id": f"heimdall/{rule_id}",
+            "name": rule_id,
+            "shortDescription": {"text": f"Secret detected ({rule_id})"},
+            "defaultConfiguration": {"level": "error"},
+            "properties": {"tags": ["security", "secrets"]},
+        }
+        for rule_id in rule_ids
+    ]
+    results = []
+    for index, finding in enumerate(report.findings):
+        properties: dict[str, object] = {
+            "entropy": finding.entropy,
+            "source": finding.source,
+            "status": finding.status,
+        }
+        if report.finding_commits:
+            properties["commit"] = report.finding_commits[index]
+        results.append(
+            {
+                "ruleId": f"heimdall/{finding.type}",
+                "level": "error",
+                "message": {
+                    "text": (
+                        f"Potential secret detected (type={finding.type}, "
+                        f"source={finding.source}, entropy={finding.entropy}). "
+                        "Value is redacted."
+                    )
+                },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {
+                                "uri": _encode_sarif_uri(finding.file),
+                                "uriBaseId": "%SRCROOT%",
+                            },
+                            "region": {
+                                "startLine": finding.line,
+                            },
+                        }
+                    }
+                ],
+                "partialFingerprints": {
+                    "heimdall/snippet_hash/v1": finding.snippet_hash,
+                },
+                "properties": properties,
+            }
+        )
+    sarif_doc: dict[str, object] = {
+        "$schema": SARIF_SCHEMA_URI,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Heimdall",
+                        "version": version,
+                        "informationUri": "https://github.com/Cezar277/heimdall",
+                        "rules": rules,
+                    }
+                },
+                "originalUriBaseIds": {
+                    "%SRCROOT%": {
+                        "description": {
+                            "text": "Repository root directory.",
+                        }
+                    }
+                },
+                "properties": {
+                    "baselineIgnored": report.baseline_ignored,
+                    "allowlistIgnored": report.ignored_count,
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(sarif_doc, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
 
 
 def _visible(chemin: str) -> str:
@@ -1161,6 +1634,7 @@ __all__ = [
     "EXIT_ERROR",
     "EXIT_FINDINGS",
     "JSON_SCHEMA",
+    "SARIF_SCHEMA_URI",
     "MAX_STAGED_BYTES",
     "MAX_STAGED_FILES",
     "MAX_STAGED_FINDINGS",
@@ -1172,8 +1646,11 @@ __all__ = [
     "ScanReport",
     "Scope",
     "ToolFailure",
+    "apply_baseline",
     "collect",
+    "load_guarded_baseline",
     "render_json",
     "render_public_digest_warnings",
+    "render_sarif",
     "render_text",
 ]

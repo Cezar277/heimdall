@@ -58,6 +58,21 @@ DANGEROUS_ENV_EXACT: Final[frozenset[str]] = (
             "BASHOPTS",
             "SHELLOPTS",
             "ENV",
+            # Fichiers de configuration ou programmes exécutés par l'outil lancé.
+            "ANSIBLE_CONFIG",
+            "BROWSER",
+            "COMPOSER_HOME",
+            "CORECLR_PROFILER_PATH",
+            "ERL_FLAGS",
+            "JULIA_LOAD_PATH",
+            "KRB5_CONFIG",
+            "MYSQL_HOME",
+            "OCI_CONFIG",
+            "PGSERVICEFILE",
+            "PSMODULEPATH",
+            "R_PROFILE",
+            "R_PROFILE_USER",
+            "VIMINIT",
             "PS0",
             "PS1",
             "PS2",
@@ -251,6 +266,42 @@ ALLOWED_EXEC_SECRET_PREFIXES: Final[tuple[str, ...]] = ("TF_VAR_",)
 #: Préfixes bloqués à l'exécution (`heimdall run`) : reprend la denylist
 #: complète (chargeurs dynamiques, runtimes, redirecteurs d'outils).
 EXECUTION_DANGEROUS_ENV_PREFIXES: Final[tuple[str, ...]] = DANGEROUS_ENV_PREFIXES
+
+
+#: Variables de configuration cloud/profil autorisées au **stockage**
+#: (`vault push` / `vault pull`), sans être pour autant autorisées à
+#: l'injection automatique par `heimdall run` (règles découplées stockage vs exécution).
+ALLOWED_STORAGE_ENV_EXACT: Final[frozenset[str]] = ALLOWED_EXEC_SECRET_EXACT | frozenset(
+    {
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_ROLE_ARN",
+        "AWS_ROLE_SESSION_NAME",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ENDPOINT_URL",
+        "AWS_SDK_LOAD_CONFIG",
+    }
+)
+
+
+def is_dangerous_storage_env_var(name: object) -> bool:
+    """Vrai si un nom est interdit au stockage Vault (`push`/`pull`, fail-closed).
+
+    Politique distincte de l'injection (`is_dangerous_exec_env_var`) : des
+    variables de profil/région comme ``AWS_PROFILE`` ou ``AWS_REGION`` peuvent
+    être stockées sans que les redirecteurs d'exécution (``AWS_CONFIG_FILE``,
+    ``LD_PRELOAD``, ``GIT_DIR``, ``NODE_PATH``…) ne soient acceptés.
+    """
+    if not isinstance(name, str):
+        return True
+    upper = name.upper()
+    if upper in ALLOWED_STORAGE_ENV_EXACT:
+        return False
+    if any(upper.startswith(prefix) for prefix in ALLOWED_EXEC_SECRET_PREFIXES):
+        return False
+    return is_dangerous_exec_env_var(name)
 
 
 def is_dangerous_exec_env_var(name: object) -> bool:

@@ -162,13 +162,9 @@ def test_launcher_refuses_a_console_script_inside_the_repository(
     console.chmod(0o755)
     monkeypatch.setattr(hook_module.sys, "executable", str(python))
 
-    if sys.version_info >= (3, 11):
-        launcher = _launcher(git_repo.root)
-        assert "-I -P -m heimdall.cli.main" in launcher
-        assert str(console) not in launcher
-    else:
-        with pytest.raises(HookError):
-            _launcher(git_repo.root)
+    launcher = _launcher(git_repo.root)
+    assert "-I -P -m heimdall.cli.main" in launcher
+    assert str(console) not in launcher
 
 
 def test_launcher_refuses_a_console_symlink_under_the_repository(
@@ -185,30 +181,12 @@ def test_launcher_refuses_a_console_symlink_under_the_repository(
     console.symlink_to(outside)
     monkeypatch.setattr(hook_module.sys, "executable", str(python))
 
-    if sys.version_info >= (3, 11):
-        launcher = _launcher(git_repo.root)
-        assert "-I -P -m heimdall.cli.main" in launcher
-        assert str(console) not in launcher
-    else:
-        with pytest.raises(HookError):
-            _launcher(git_repo.root)
+    launcher = _launcher(git_repo.root)
+    assert "-I -P -m heimdall.cli.main" in launcher
+    assert str(console) not in launcher
 
 
-def test_launcher_requires_a_console_on_python_310(
-    git_repo: GitRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    venv_bin = tmp_path / "outside-venv" / "bin"
-    venv_bin.mkdir(parents=True)
-    python = venv_bin / "python"
-    python.write_text("", encoding="utf-8")
-    monkeypatch.setattr(hook_module.sys, "executable", str(python))
-    monkeypatch.setattr(hook_module.sys, "version_info", (3, 10, 0))
-
-    with pytest.raises(HookError):
-        _launcher(git_repo.root)
-
-
-def test_launcher_requires_python_311_on_windows(
+def test_launcher_uses_safe_path_on_windows(
     git_repo: GitRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     venv_scripts = tmp_path / "outside-venv" / "Scripts"
@@ -217,11 +195,11 @@ def test_launcher_requires_python_311_on_windows(
     python.write_text("", encoding="utf-8")
     (venv_scripts / "heimdall.exe").write_text("", encoding="utf-8")
     monkeypatch.setattr(hook_module.sys, "executable", str(python))
-    monkeypatch.setattr(hook_module.sys, "version_info", (3, 10, 0))
     monkeypatch.setattr(hook_module.os, "name", "nt")
 
-    with pytest.raises(HookError):
-        _launcher(git_repo.root)
+    launcher = _launcher(git_repo.root)
+    assert "-I -P -m heimdall.cli.main" in launcher
+    assert "heimdall.exe" not in launcher
 
 
 def test_launcher_uses_safe_path_on_python_311(
@@ -232,7 +210,6 @@ def test_launcher_uses_safe_path_on_python_311(
     python = venv_bin / "python"
     python.write_text("", encoding="utf-8")
     monkeypatch.setattr(hook_module.sys, "executable", str(python))
-    monkeypatch.setattr(hook_module.sys, "version_info", (3, 11, 0))
 
     launcher = _launcher(git_repo.root)
 
@@ -287,17 +264,16 @@ def test_install_force_creates_missing_hooks_parents_privately(
         assert stat.S_IMODE(parent.stat().st_mode) == 0o700
 
 
-def test_install_on_python_310_without_console_leaves_a_foreign_hook_in_place(
-    git_repo: GitRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_install_with_failing_launcher_leaves_a_foreign_hook_in_place(
+    git_repo: GitRepo, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     original = "#!/bin/sh\necho FOREIGN\n"
     hook = _write_foreign_hook(git_repo, original)
-    venv_bin = tmp_path / "outside-venv" / "bin"
-    venv_bin.mkdir(parents=True)
-    python = venv_bin / "python"
-    python.write_text("", encoding="utf-8")
-    monkeypatch.setattr(hook_module.sys, "executable", str(python))
-    monkeypatch.setattr(hook_module.sys, "version_info", (3, 10, 0))
+
+    def _reject_launcher(_root: Path) -> str:
+        raise HookError
+
+    monkeypatch.setattr(hook_module, "_launcher", _reject_launcher)
 
     with pytest.raises(HookError):
         hook_module.install_hook(git_repo.root)

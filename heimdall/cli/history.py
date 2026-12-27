@@ -9,7 +9,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from heimdall.cli.cold_start import MAX_QUALIFICATIONS, CandidateOpinion, qualify_target
-from heimdall.cli.scan import _call_timeout, _verify_root_unchanged
+from heimdall.cli.scan import (
+    _call_timeout,
+    _verify_root_unchanged,
+    scan_commit_message,
+    scan_tag_message,
+)
 from heimdall.llm.qualify import ChatFn
 from heimdall.llm.rejections import RejectionJournal
 from heimdall.mcp.errors import ToolFailure
@@ -84,6 +89,23 @@ def _tips(access: GitAccess, deadline: float) -> tuple[str, ...]:
     elif tips:
         raise ScanError("historique non analysable")
     return tuple(sorted(set(tips)))
+
+
+def _annotated_tags(access: GitAccess, deadline: float) -> list[str]:
+    """Objets tag référencés ; leur message n'est dans aucun commit."""
+    raw = _git(
+        access,
+        ("for-each-ref", "--format=%(objecttype) %(objectname)"),
+        MAX_TREE_BYTES,
+        deadline,
+    )
+    return sorted(
+        {
+            _history_object(line.removeprefix(b"tag "))
+            for line in raw.splitlines()
+            if line.startswith(b"tag ")
+        }
+    )
 
 
 def _entries(raw: bytes) -> list[tuple[str, str]]:
@@ -185,6 +207,14 @@ def _collect_history(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915 - bounded scan
     opinions: list[CandidateOpinion] = []
     commits = entries = volume = read_volume = occurrences = cache_findings = 0
     scanner = Scanner(SignatureEngine(deadline=deadline, strict=strict))
+    for tag in _annotated_tags(access, deadline):
+        for finding in scan_tag_message(access, tag, scanner, deadline):
+            records.setdefault(
+                (finding.type, finding.snippet_hash, finding.file), (finding, {})
+            )[1][tag] = None
+            occurrences += 1
+        if len(records) > MAX_RECORDS or occurrences > MAX_OCCURRENCES:
+            raise ScanError("limite historique dépassée")
     while tips:
         raw = _git(
             access,
@@ -208,6 +238,14 @@ def _collect_history(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915 - bounded scan
             if commits > MAX_COMMITS:
                 raise ScanError("limite historique dépassée")
             _verify_root_unchanged(access, root)
+            for finding in scan_commit_message(access, commit, scanner, deadline):
+                key = (finding.type, finding.snippet_hash, finding.file)
+                related = records.setdefault(key, (finding, {}))[1]
+                if commit not in related:
+                    related[commit] = None
+                    occurrences += 1
+                if len(records) > MAX_RECORDS or occurrences > MAX_OCCURRENCES:
+                    raise ScanError("limite historique dépassée")
             tree = _git(
                 access,
                 ("--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", commit),

@@ -12,11 +12,14 @@ Aucune configuration n'est créée : sans ``heimdall.toml``, l'allowlist est vid
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import typer
 
 from heimdall.cli import diagnostics
+from heimdall.cli.banner import render_compact_emblem
 from heimdall.cli.hook import (
     _INSTALL_MESSAGES,
     HookError,
@@ -123,6 +126,13 @@ def init_command(
 ) -> None:
     """Protège ce dépôt en une commande : hook pre-commit, .env ignoré, premier scan."""
     diagnostics.set_debug(debug)
+    if (
+        sys.stderr.isatty()
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("HEIMDALL_NO_BANNER", "").strip().lower() not in {"1", "true", "yes"}
+    ):
+        typer.echo(render_compact_emblem(stream=sys.stderr), err=True)
+        typer.echo("", err=True)
     # Mêmes refus que `scan`, `fix` ou `hook install` : ni argument vide (que
     # Path() changerait en « . »), ni racine qui est un lien symbolique (on
     # modifierait le .gitignore de sa cible).
