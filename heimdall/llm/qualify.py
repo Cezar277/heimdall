@@ -5,7 +5,7 @@ masqué** (``<REDACTED:type:len=N>``, produit par le serveur MCP #27) et
 force une réponse vérifiable automatiquement :
 
 - prompt système versionné, chargé depuis
-  ``heimdall/mcp/prompts/qualify_v1.md`` (jamais de code scanné dedans ; le
+  ``heimdall/mcp/prompts/qualify_v2.md`` (jamais de code scanné dedans ; le
   candidat n'apparaît que dans le message utilisateur, entre délimiteurs
   aléatoires par requête — REQ-SEC-01) ;
 - le paramètre ``format`` d'``ollama.chat`` reçoit le schéma JSON
@@ -55,6 +55,7 @@ from heimdall.mcp.prompts import (
     VERDICTS,
     CandidateTooLargeError,
     build_messages,
+    fit_context,
 )
 
 # Modèle par défaut : ADR-004 (292 Mo, seul panel à 10/10 secrets et 4/4
@@ -76,7 +77,7 @@ _MODEL_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9._:/-]{1,64}$")
 # Options du protocole mesuré en ADR-004 : température nulle
 # (reproductibilité), contexte et génération bornés. ``think`` désactivé et
 # ``format`` contraint sont passés séparément dans l'appel.
-_CHAT_OPTIONS: Final[dict[str, int]] = {"temperature": 0, "num_ctx": 1024, "num_predict": 120}
+_CHAT_OPTIONS: Final[dict[str, int]] = {"temperature": 0, "num_ctx": 6144, "num_predict": 120}
 
 # Plafond de la réponse du modèle avant parsing : ``num_predict`` 120 ne
 # borne qu'un serveur honnête — un serveur compromis (seul interlocuteur,
@@ -237,6 +238,16 @@ def _response_content(response: Any) -> Any:
     return getattr(message, "content", None)
 
 
+def _fitted(candidate: str) -> str:
+    """Réduit le contexte éloigné : Ollama tronquerait en silence, prompt compris (#296)."""
+    if not isinstance(candidate, str) or not candidate.strip():
+        return candidate  # refusé par `build_messages`, avec son propre code
+    fitted = fit_context(candidate, _CHAT_OPTIONS["num_ctx"], _CHAT_OPTIONS["num_predict"])
+    if fitted != candidate:
+        logger.info("qualification: contexte reduit pour tenir dans num_ctx")
+    return fitted
+
+
 def qualify(
     candidate: str,
     *,
@@ -271,7 +282,7 @@ def qualify(
     if isinstance(candidate, str) and len(candidate) > MAX_CANDIDATE_CHARS:
         raise QualifyError("too_large")
     try:
-        messages = build_messages(candidate)
+        messages = build_messages(_fitted(candidate))
         # Lecture unique : le digest est calculé sur la chaîne exacte
         # envoyée comme prompt système — jamais une seconde lecture
         # fichier qui pourrait diverger (remplacement entre deux lectures).

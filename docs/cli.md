@@ -147,7 +147,7 @@ pipeline dans [ci/README.md](ci/README.md).
 | `staged` (`--staged`) | le contenu indexé de chaque fichier ajouté ou modifié | aucune exclusion de chemin ; exclusions de contenu tracées ou refusées avec `--strict` |
 | `diff` (`--ci --diff REF`) | les blobs ajoutés ou modifiés par chaque commit de `REF..HEAD` | aucune exclusion de chemin ; suppressions et gitlinks sans blob ignorés ; dépassements de taille refusés ; autres exclusions de contenu tracées ou refusées avec `--strict` |
 
-« Aucune exclusion de chemin » n'implique pas une analyse des binaires ou
+« Aucune exclusion de chemin » n'implique pas une analyse des archives ou
 des portions hors borne. Dans les trois périmètres, ces exclusions ont une
 trace explicite et rendent le rapport partiel ; `--strict` les refuse en
 code 2. Un contenu inconnu n'est jamais ignoré sur son simple suffixe.
@@ -445,8 +445,11 @@ document si `count != len(findings)` (contrainte explicitée dans la
 
 ## Limites connues (honnêtes)
 
-- Le contenu binaire n'est pas analysé : il est signalé comme exclusion
-  dans un rapport partiel, ou refusé avec `--strict`. Les noms de fichiers
+- D'un binaire, seules les chaînes imprimables sont analysées, et seulement
+  avec les formats dédiés (AWS, GitHub, PEM, URL avec mot de passe...) : un
+  mot de passe sans format dans une base SQLite n'est pas vu (#294). Une
+  archive compressée n'est pas ouverte : rapport partiel. `--strict` refuse
+  tout binaire. Les noms de fichiers
   ne cachent pas de contenu textuel ; les fichiers suivis et les textes
   non ignorés restent analysés. Un contenu écarté interdit le code 0 :
   le verdict vaut 1 avec finding, 2 sinon.

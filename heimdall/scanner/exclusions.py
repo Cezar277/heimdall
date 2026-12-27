@@ -24,7 +24,9 @@ scannés. Le contenu n'est jamais exécuté.
 from __future__ import annotations
 
 import codecs
+import re
 import warnings
+from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Final
 
@@ -38,7 +40,9 @@ ARBRES_HORS_PERIMETRE: Final[frozenset[str]] = frozenset({".git", ".hg", ".svn"}
 #: n'est pas exporté. Aucun périmètre ne doit être branché sur ce nom.
 __all__ = [
     "ARBRES_HORS_PERIMETRE",
+    "binary_strings",
     "decode_text",
+    "is_plain_binary",
     "est_base_vcs",
     "est_chemin_hors_perimetre",
 ]
@@ -116,6 +120,53 @@ _BINARY_MAGIC: Final[tuple[bytes, ...]] = (
     b"\xfe\xed\xfa\xcf",
     b"\xcf\xfa\xed\xfe",
 )
+
+
+# Conteneurs compressés : leur contenu reste illisible sans décompression, donc
+# l'analyse de leurs chaînes ne vaut jamais un verdict propre.
+_ARCHIVE_MAGIC: Final[tuple[bytes, ...]] = (
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"PK\x07\x08",
+    b"\x1f\x8b",
+    b"BZh",
+    b"\xfd7zXZ\x00",
+    b"7z\xbc\xaf\x27\x1c",
+    b"Rar!\x1a\x07",
+    b"\x28\xb5\x2f\xfd",
+)
+# Suites imprimables d'au moins 12 caractères, en ASCII ou en UTF-16 (LE et BE).
+_PRINTABLE_RUN: Final[re.Pattern[bytes]] = re.compile(
+    rb"[\t\x20-\x7e]{12,}|(?:\x00[\t\x20-\x7e]){12,}|(?:[\t\x20-\x7e]\x00){12,}"
+)
+# Sépare deux chaînes d'une même ligne : ni valeur ni opérateur d'affectation.
+_RUN_SEPARATOR: Final[str] = " \x00 "
+
+
+def is_plain_binary(data: bytes) -> bool:
+    """Vrai pour une image, une police, un exécutable... : format connu, non compressé.
+
+    Un texte rendu indécodable par quelques octets n'en est pas un : le lire en
+    surface suffirait à y cacher un secret coupé en deux. Une archive non plus,
+    puisque ses entrées ne sont pas décompressées.
+    """
+    return _is_known_binary(data) and not data.startswith(_ARCHIVE_MAGIC)
+
+
+def binary_strings(data: bytes, *, keep: Callable[[str], bool]) -> str:
+    """Chaînes imprimables d'un binaire, à leur numéro de ligne d'origine (#294).
+
+    Linéaire et borné par la taille déjà plafonnée du fichier. Rien n'est
+    décompressé ni exécuté. Seules les chaînes acceptées par ``keep`` sont rendues.
+    """
+    rows: list[str] = []
+    for line in data.split(b"\n"):
+        runs = (
+            run.group().replace(b"\x00", b"").decode("ascii")
+            for run in _PRINTABLE_RUN.finditer(line)
+        )
+        rows.append(_RUN_SEPARATOR.join(run for run in runs if keep(run)))
+    return "\n".join(rows)
 
 
 def _printable_ratio(text: str) -> float:

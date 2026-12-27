@@ -396,6 +396,25 @@ tests : c'est pourquoi le test relit **aussi** la liste des mots-clés
 (`test_keywords_are_a_context_filter`) et que la règle ne déclare que des
 noms qu'elle reconnaît effectivement.
 
+## Second étage des règles heuristiques
+
+Les formats dédiés (préfixe publié, PEM, URL avec identifiants, `Authorization`)
+bloquent directement. Les règles `credential_*` et `context_*` reposent sur un nom ou
+un mot voisin : leurs candidats passent par
+`heimdall/scanner/signatures/plausibility.py`, qui écarte :
+
+| Écarté | Exemple |
+|---|---|
+| nom dont le suffixe décrit autre chose qu'un secret | `password_hint`, `token_url`, `secretName`, `token_ttl` |
+| expression de code sans guillemets, annotation de type | `password = cfg.db.password`, `token: AuthToken = …` |
+| référence | `${DB_PASS}`, `$_POST[…]`, `!vault …`, `{{ secret }}` |
+| phrase, URL sans identifiants, route, quantité | `max_tokens: 4096`, `"/api/v1/secrets"` |
+
+Sous un nom descriptif, une valeur mêlant lettres, chiffres et signe rare
+(`!$&%#@?*`) reste signalée. Une valeur écartée ici reste soumise à l'entropie, donc une
+clé aléatoire rangée sous `token_name` est toujours vue. Le masquage MCP n'applique
+**pas** ce filtre : masquer en trop est sans danger, masquer trop peu ne l'est pas.
+
 ## Comptes sans nom sensible
 
 `bob:soleil42bleu` a exactement la forme de `branch:fix42login`. Sans autre indice,
@@ -407,6 +426,10 @@ le scanner ne tranche donc que si la valeur porte un signe étranger aux identif
   `adresse@domaine:valeur` est signalée même sans signe distinctif ;
 - `context_account_pair` : même chose dans un couple de littéraux ;
 - `context_hashed_literal` : littéral passé à une fonction de hachage.
+
+Le nom du fichier peut lever le doute : dans `passwords.txt`, `logins.csv`,
+`comptes.txt`..., chaque ligne `compte:valeur` est signalée même sans signe distinctif
+(`heimdall/scanner/tabular.py`). Ailleurs, `bob:soleil42bleu` n'est pas bloqué.
 
 Deux règles ont un indice et acceptent toute valeur de 8 caractères ou plus mêlant
 lettres et chiffres : `context_session_cookie` (cookie de session) et

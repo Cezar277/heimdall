@@ -21,7 +21,8 @@ heimdall deep-scan --ci --strict .
 | --- | --- | --- |
 | Texte UTF-8, UTF-16 ou UTF-32 | analysé, avec ou sans BOM lorsque l'heuristique est applicable | analysé avec les gardes de décodage historiques |
 | Texte Latin-1 / CP1252 | repli CP1252 sans remplacement ; octets non définis : exclusion `binary`, rapport partiel ; candidats ASCII préservés avec du bruit décodable | UTF-8 invalide refusé |
-| Binaire connu ou contenu sans décodage textuel plausible | ignoré, trace `binary` | code 2 |
+| Vrai binaire (signature d'image, d'exécutable, de police... **et** au moins la moitié d'octets non textuels) | chaînes imprimables d'au moins 12 caractères (ASCII, UTF-16) analysées avec les formats dédiés seulement ; aucune trace, donc code 0 si rien n'est trouvé (#294) | code 2 |
+| Archive compressée (ZIP, gzip, bzip2, xz, 7z, RAR, zstd), ou contenu indécodable sans signature connue (un octet invalide au milieu d'un secret suffirait à le cacher) | mêmes chaînes analysées, mais lecture incomplète : trace `binary`, rapport partiel | code 2 |
 | Fichier/blob > 1 Mio (ou plafond explicitement abaissé) | ignoré sans lire son contenu, trace `too_large` | code 2 |
 | Lien rencontré dans l'arbre de travail | jamais suivi, trace `symlink` | code 2 |
 | Jeton lexical > 4096 caractères | jeton découpé en fenêtres chevauchantes de 4096 caractères ; sortie plafonnée à ~2 Mio de **caractères** (pas d'octets : un texte UTF-8 multioctets peut dépasser 2 Mio une fois encodé), pas choisi pour tenir dans ce budget (garantie adaptative : recouvrement entre fenêtres = 4096 - pas ; 4079 pour 8 Kio, ~336 seulement pour un jeton d'1 Mio dans un fichier d'1 Mio, la trace `long_token` et le code 2 restant alors la garantie) ; trace `long_token` avec sa ligne | code 2 |
@@ -37,6 +38,15 @@ Les racines et leurs ancêtres symboliques restent refusés. Les symlinks
 internes sont écartés avant toute résolution ou ouverture de leur cible.
 Dans l'index ou l'historique, le blob Git d'un lien contient son nom de
 cible : ce texte peut être analysé sans suivre le lien sur le disque.
+
+### Binaires : ce qui est vu, ce qui ne l'est pas
+
+Une image propre ne bloque plus le hook : ce blocage poussait à `--no-verify`.
+En échange, un binaire n'est lu qu'en surface. Un jeton à format connu, une clé
+PEM ou une URL avec mot de passe y sont trouvés, à leur ligne d'origine.
+L'entropie et les règles fondées sur un nom (`password = …`) n'y sont pas
+appliquées : des octets compressés ou une table de symboles les déclenchent au
+hasard. Pour un dépôt qui ne doit contenir aucun binaire, utiliser `--strict`.
 
 ## Rapport et codes de sortie
 

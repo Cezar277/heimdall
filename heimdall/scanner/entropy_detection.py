@@ -48,6 +48,24 @@ _HEX_AFFIX = 2
 _UNUSUAL_MAX = 64
 _UNUSUAL_ADJUSTMENT = 0.9
 _UNUSUAL_PAIR_SHARE = 0.6
+# Littéral entier (`"…"`, `NOM=…`) : la position écarte déjà les fragments de code,
+# le critère peut être plus souple.
+_LITERAL_ADJUSTMENT = 1.0
+_LITERAL_PAIR_SHARE = 0.7
+_LITERAL_MAX_WORDS = 0.6
+_LITERAL_BEFORE = "\"'`="
+_LITERAL_AFTER = "\"'`"
+_WORDY_PAIR_SHARE = 0.75
+_CAMEL_COVERAGE = 0.8
+# Empreinte SRI complète, à la longueur exacte et seulement dans un champ
+# `integrity` : l'étiquette `sha384-` seule ne suffit pas à cacher un secret.
+_INTEGRITY_FIELD = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])integrity[\"']?[ \t]{0,4}[:=]?[ \t]{0,4}[\"']?"
+    r"(?:sha\d{3}-[A-Za-z0-9+/=]{44,88} )?\Z"
+)
+_SRI_DIGEST = re.compile(
+    r"sha256-[A-Za-z0-9+/]{43}=|sha384-[A-Za-z0-9+/]{64}|sha512-[A-Za-z0-9+/]{86}=="
+)
 _DIGIT_GROUPS = re.compile(r"[0-9]+")
 # En-tête JWT public (`{"alg":…`, `{"typ":…`) ou remplissage par un même caractère.
 _NOT_RANDOM = re.compile(r"eyJ(?:hbGci|0eXAi)|.*(.)\1{5}", re.DOTALL)
@@ -221,6 +239,28 @@ def _word_share(pattern: re.Pattern[str], value: str) -> float:
     return sum(len(word.group()) for word in pattern.finditer(value)) / len(value)
 
 
+def _is_public_integrity(token: re.Match[str]) -> bool:
+    """Vrai pour l'empreinte SRI d'un champ `integrity` (HTML, `package-lock.json`)."""
+    if _SRI_DIGEST.fullmatch(token.group()) is None:
+        return False
+    before = token.string[max(0, token.start() - 128) : token.start()]
+    return _INTEGRITY_FIELD.search(before) is not None
+
+
+def _is_made_of_words(value: str) -> bool:
+    """Vrai pour un chemin ou identifiant long : que des mots, presque pas de chiffres.
+
+    Un tirage aléatoire de 40 caractères remplit ces conditions moins d'une fois sur mille.
+    """
+    digits = sum(char.isdigit() for char in value)
+    if digits <= 1 and _word_share(_CAMEL_WORD, value) >= _CAMEL_COVERAGE:
+        return True
+    return (
+        digits <= len(value) // 16
+        and common_pair_share(value) >= _WORDY_PAIR_SHARE
+    )
+
+
 def _has_unusual_pairs(value: str) -> bool:
     """Vrai si le jeton mêle chiffres et lettres sans ressembler à des mots."""
     groups = len(_DIGIT_GROUPS.findall(value))
@@ -233,6 +273,30 @@ def _has_unusual_pairs(value: str) -> bool:
         and _INTEGRITY.match(value) is None
         and _NOT_RANDOM.match(value) is None
         and common_pair_share(value) <= _UNUSUAL_PAIR_SHARE
+    )
+
+
+def _is_random_literal(token: re.Match[str]) -> bool:
+    """Vrai pour un littéral entier de casse mixte, avec chiffre, sans aspect de mot."""
+    value, line = token.group(), token.string
+    if not (
+        SHORT_TOKEN_MIN <= len(value) <= _UNUSUAL_MAX
+        and line[max(0, token.start() - 1) : token.start()] in tuple(_LITERAL_BEFORE)
+        and (token.end() == len(line) or line[token.end()].isspace()
+             or line[token.end()] in _LITERAL_AFTER)
+    ):
+        return False
+    return (
+        any(char.isdigit() for char in value)
+        and any(char.islower() for char in value)
+        and any(char.isupper() for char in value)
+        and "/" not in value
+        and _NUMBER.search(value) is None
+        and _INTEGRITY.match(value) is None
+        and _NOT_RANDOM.match(value) is None
+        and _HEX.fullmatch(value, _HEX_AFFIX) is None
+        and common_pair_share(value) <= _LITERAL_PAIR_SHARE
+        and _word_share(_CAMEL_WORD, value) < _LITERAL_MAX_WORDS
     )
 
 
@@ -349,6 +413,8 @@ def _entropy_matches(
         ):
             continue
         hexadecimal = _HEX.fullmatch(value) is not None or _UUID.fullmatch(value) is not None
+        if not hexadecimal and (_is_public_integrity(token) or _is_made_of_words(value)):
+            continue
         threshold = config.hex_threshold if hexadecimal else config.base64_threshold
         if (
             not hexadecimal and SHORT_TOKEN_MIN <= len(value) <= SHORT_TOKEN_MAX
@@ -364,6 +430,8 @@ def _entropy_matches(
             )
         elif not hexadecimal and config.short_token_adjustment > 0:
             threshold = max(0.0, threshold - _random_adjustment(value))
+        if not hexadecimal and config.short_token_adjustment > 0 and _is_random_literal(token):
+            threshold = min(threshold, max(0.0, config.base64_threshold - _LITERAL_ADJUSTMENT))
         if shannon_entropy(value.encode("ascii")) >= threshold:
             yield SignatureMatch(
                 "high_entropy_hex" if hexadecimal else "high_entropy_base64",

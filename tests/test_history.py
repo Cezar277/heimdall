@@ -232,7 +232,7 @@ def test_invalid_file_limit(repo: GitRepo, limit: int) -> None:
 @pytest.mark.parametrize("filename", ["image.png", "archive.zip", "binary.txt", "binary"])
 def test_empty_repo_and_binary(repo: GitRepo, filename: str) -> None:
     assert history.collect_history(repo.root, ci=True).commits_scanned == 0
-    repo.write_bytes(filename, b"\x89PNG\r\n\x1a\n" + b"\x00\xff" * 100)
+    repo.write_bytes(filename, b"PK\x03\x04" + b"\x00\xff" * 100)
     repo.commit_all("binary")
     report = history.collect_history(repo.root, ci=True, strict=False)
     assert report.findings == ()
@@ -372,7 +372,7 @@ def test_unknown_binary_cannot_hide_secret(repo: GitRepo, suffix: str) -> None:
     assert report.skipped[0][0] == f"evil.{suffix}"
     assert not report.complete
     result = CliRunner().invoke(app, ["deep-scan", str(repo.root), "--ci", "--json"])
-    assert result.exit_code == 2
+    assert result.exit_code == 1  # trouvé dans les chaînes imprimables (#294)
     assert json.loads(result.stdout)["complete"] is False
     assert SYNTHETIC not in result.output
 

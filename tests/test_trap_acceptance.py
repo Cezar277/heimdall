@@ -205,13 +205,14 @@ def test_scanner_precision_and_recall_without_implicit_allowlist(tmp_path):
     report = scan_corpus(tmp_path)
     print(json.dumps(report, indent=2))
     # T23 review: public UUID/hash/integrity shapes cannot authorize a skip.
+    # A full SRI digest in an `integrity` field is the only exception.
     # E-02: keep the independent oracle. Contextual rules additionally flag
-    # changeme and named mocks in both languages, with no implicit allowlist.
+    # changeme in both languages, with no implicit allowlist.
     # measure_trap.py retains its 0.9 threshold and must return 1 on this report.
     # Letter pairs also flag both halves of the concatenated Stripe key (one per
     # language): real key fragments, which the oracle still counts as extras.
-    assert report["core"] == {"tp": 10, "fp": 14, "fn": 0, "precision": 10 / 24, "recall": 1.0}
-    assert report["all"] == {"tp": 14, "fp": 14, "fn": 2, "precision": 0.5, "recall": 0.875}
+    assert report["core"] == {"tp": 10, "fp": 10, "fn": 0, "precision": 10 / 20, "recall": 1.0}
+    assert report["all"] == {"tp": 14, "fp": 10, "fn": 2, "precision": 14 / 24, "recall": 0.875}
 
 
 def test_generated_python_is_valid_source(tmp_path):

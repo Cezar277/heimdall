@@ -69,7 +69,13 @@ from heimdall.scanner.finding import Finding
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import FileTarget, _open_flags, _resolve_root
 from heimdall.scanner.interface import Scanner as TargetScanner
-from heimdall.scanner.policy import ScanSkip, prepare_text, skip_file
+from heimdall.scanner.policy import (
+    ScanSkip,
+    prepare_binary,
+    prepare_text,
+    signatures_only,
+    skip_file,
+)
 from heimdall.scanner.public_digests import PublicDigestWarning
 from heimdall.scanner.signature_engine import SignatureEngine
 
@@ -764,8 +770,9 @@ def _scan_blob(  # noqa: PLR0913 - accès, bornes et politique de contenu explic
         raise ScanError(_MSG_TOO_LARGE)
     text = decode_text(data, strict=strict)
     if text is None:
-        skip_file(change.path, "binary", strict=strict, skipped=skipped)
-        return []
+        text = prepare_binary(data, change.path, strict=strict, skipped=skipped)
+        _check_skip_budget(skipped)
+        return signatures_only(scanner.scan(FileTarget(path=change.path, text=text)))
     text = prepare_text(text, change.path, strict=strict, skipped=skipped)
     _check_skip_budget(skipped)
     return scanner.scan(FileTarget(path=change.path, text=text))

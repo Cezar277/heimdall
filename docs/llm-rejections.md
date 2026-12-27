@@ -5,7 +5,7 @@ autorisation de retirer un Finding ou de committer. La qualification
 structurée v1 ne contient pas de justification libre : le journal conserve
 le motif fermé `faux_positif_propose_par_llm_validation_humaine_requise`.
 Cela évite de recopier un secret ou une instruction injectée dans une
-explication du modèle. Le contrat `qualify_v1` reste inchangé.
+explication du modèle. Le schéma `QUALIFY_FORMAT_V1` reste inchangé.
 
 ## Utilisation
 

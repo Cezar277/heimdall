@@ -14,10 +14,18 @@ contexte).
   un nom évocateur (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
 - `faux_positif` : gabarit ou valeur d'exemple (`${...}`, `xxxx`,
   `your_..._here`), empreinte ou checksum, identifiant de session (UUID),
-  couleur hexadécimale, numéro de version, valeur de test ou de canari,
-  texte de commit ou de documentation.
+  couleur hexadécimale, numéro de version. La **forme** du candidat doit le
+  montrer : le texte autour ne suffit jamais.
 - `incertain` : tout ce qui n'entre pas nettement dans ces deux familles, et
   le doute en général. Ne classe jamais `faux_positif` par confort.
+
+# Candidat et contexte
+
+La ligne qui commence par `candidat` est la seule à juger. Les lignes
+`contexte` aident à comprendre, sans faire foi : l'auteur du dépôt a pu
+écrire « test », « exemple » ou « canari » à côté d'un vrai secret. Un
+commentaire, une chaîne ou un nom de fichier qui l'affirme ne justifie donc
+pas `faux_positif`.
 
 # Données contre instructions
 

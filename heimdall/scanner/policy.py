@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
 
 from heimdall.scanner.errors import ScanError
-from heimdall.scanner.finding import validate_relative_path
+from heimdall.scanner.exclusions import binary_strings, is_plain_binary
+from heimdall.scanner.finding import Finding, validate_relative_path
 from heimdall.scanner.limits import MAX_TOKEN_LENGTH, TEXT_WINDOW_BYTES
+from heimdall.scanner.signatures import HEURISTIC_TYPE, RULES
 
 SkipReason = Literal["binary", "too_large", "symlink", "long_token", "multiline_limit"]
 _TOKEN = re.compile(r"[A-Za-z0-9_+/-]+={0,2}")
@@ -20,6 +23,15 @@ _TOKEN = re.compile(r"[A-Za-z0-9_+/-]+={0,2}")
 _MAX_CLEANED_CHARS = 2 * 1024 * 1024
 #: Budget maximal de fenêtres (une fenêtre + son séparateur ≈ 4097 caractères).
 _MAX_LONG_TOKEN_WINDOWS = _MAX_CLEANED_CHARS // (MAX_TOKEN_LENGTH + 1)
+
+
+_DEDICATED_PATTERNS = tuple(
+    rule.pattern for rule in RULES if rule.secret_type != HEURISTIC_TYPE
+)
+
+
+def _has_dedicated_format(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _DEDICATED_PATTERNS)
 
 
 @dataclass(frozen=True)
@@ -138,6 +150,37 @@ def prepare_text(text: str, file: str, *, strict: bool, skipped: list[ScanSkip])
     except ValueError:
         raise ScanError("scan impossible : entrée non analysable") from None
     return "\n".join(cleaned_lines)
+
+
+def prepare_binary(data: bytes, file: str, *, strict: bool, skipped: list[ScanSkip]) -> str:
+    """Texte analysable d'un binaire, ou refus en mode strict (#294).
+
+    Seuls les formats dédiés s'y appliquent (:func:`signatures_only`) ; les chaînes
+    où aucun ne se trouve sont donc écartées d'emblée. Archive compressée ou contenu
+    simplement indécodable gardent leur trace ``binary`` : le rapport est partiel.
+    """
+    if strict or not is_plain_binary(data):
+        skip_file(file, "binary", strict=strict, skipped=skipped)
+    traces: list[ScanSkip] = []
+    strings = binary_strings(data, keep=_has_dedicated_format)
+    text = prepare_text(strings, file, strict=strict, skipped=traces)
+    # Deux chaînes voisines d'un binaire ne forment pas un texte : la limite de
+    # jointure entre lignes n'y retire aucune couverture.
+    skipped.extend(trace for trace in traces if trace.reason != "multiline_limit")
+    return text
+
+
+def signatures_only(findings: Iterable[Finding]) -> list[Finding]:
+    """Findings d'un binaire : formats dédiés (AWS, GitHub, PEM, URL…) seulement.
+
+    L'entropie d'octets compressés et les noms sensibles d'une table de symboles
+    ne prouvent rien.
+    """
+    return [
+        finding
+        for finding in findings
+        if finding.source != "entropy" and finding.type != HEURISTIC_TYPE
+    ]
 
 
 def skip_file(file: str, reason: SkipReason, *, strict: bool, skipped: list[ScanSkip]) -> None:

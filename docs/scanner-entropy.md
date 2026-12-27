@@ -30,13 +30,23 @@ plus 60 % des paires sont courantes, avec au moins deux groupes de chiffres, le
 seuil descend de 0,9 bit (3,6 au défaut). Sont écartés : jetons avec `/`, en-têtes
 JWT publics, empreintes SRI, remplissages et nombres de quatre chiffres isolés.
 
+Un littéral entier (`"…"`, `` `…` `` ou collé à `=`) de casse mixte avec un chiffre a droit à
+un critère plus souple (70 % de paires courantes, seuil abaissé d'un bit) : sa position
+exclut déjà les fragments de code. Sur 15 millions de lignes de code et de doc
+installées, ce réglage ajoute trois identifiants signalés à tort.
+
+Deux exclusions publiques : un identifiant fait uniquement de mots (75 % de paires
+courantes et presque aucun chiffre), et l'empreinte SRI complète d'un champ
+`integrity`. L'étiquette `sha384-` ailleurs n'exclut rien.
+
 Détection mesurée sur 500 tirages uniformes, sans aucun nom devant :
 
-| Longueur | Lettres mixtes + chiffres | Minuscules + chiffres |
-| --- | --- | --- |
-| 20 | 90 % | 64 % |
-| 24 | 86 % | 91 % |
-| 32 | 97 % | 92 % |
+| Longueur | Lettres mixtes + chiffres | Même jeton en littéral `"…"` | Minuscules + chiffres |
+| --- | --- | --- | --- |
+| 20 | 90 % | 94 % | 64 % |
+| 24 | 86 % | 92 % | 91 % |
+| 28 | 91 % | 95 % | 92 % |
+| 32 | 97 % | 98 % | 92 % |
 
 Les autres longueurs et l'hexadécimal conservent leurs seuils. La correction peut être désactivée
 avec `short_token_adjustment=0` ; un seuil base64 de 6 reste trop élevé
@@ -162,11 +172,11 @@ Mesure reproductible sur le corpus T21, oracle inchangé (34 cas, dont
 
 | Périmètre | VP | FP | FN | Précision | Rappel |
 | --- | --- | --- | --- | --- | --- |
-| `core` (sans obfuscations) | 10 | 14 | 0 | 0,4167 | 1,00 |
-| `all` | 14 | 14 | 2 | 0,50 | 0,875 |
+| `core` (sans obfuscations) | 10 | 10 | 0 | 0,50 | 1,00 |
+| `all` | 14 | 10 | 2 | 0,5833 | 0,875 |
 
-Quatorze fausses alertes : UUID, SHA-256, commit et intégrité, noms sensibles avec
-`changeme` ou un mock, et un fragment de clé reconstruite, dans chaque langage. Le seuil de précision de 90 % de `measure_trap.py`
+Dix fausses alertes : UUID, SHA-256, commit (bloquants par décision, #298), nom sensible
+avec `changeme`, et un fragment de clé reconstruite, dans chaque langage. Le seuil de précision de 90 % de `measure_trap.py`
 reste inchangé : cette commande retourne **1**, car ce critère T21 n'est
 plus satisfait sans l'allowlist. L'oracle n'est ni modifié ni filtré et le
 test de régression vérifie ces comptes exacts ; une suite pytest verte ne

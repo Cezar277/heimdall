@@ -126,7 +126,7 @@ Tests complémentaires (même fichiers) : corpus d'obfuscations exigé
   (surface MCP fermée, masquage avant sérialisation, messages sans caractères
   de contrôle, machine d'états Finding exigeant l'humain). Livraison partielle
   par #80 (T28.2) : `tests/security/test_prompt_injection.py::test_qualify_prompt_isolated_and_output_constrained`
-  prouve le prompt système versionné (`heimdall/mcp/prompts/qualify_v1.md`,
+  prouve le prompt système versionné (`heimdall/mcp/prompts/qualify_v2.md`,
   sans donnée scannée), le délimiteur aléatoire par requête, le schéma JSON
   strict transmis au paramètre `format` d'Ollama (`additionalProperties: false`,
   enum fermé) et revalidé côté client par pydantic strict (`QualifyVerdict`,

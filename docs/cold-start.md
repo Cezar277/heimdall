@@ -112,7 +112,7 @@ Le scan ne fait aucun checkout, fetch, filtre textconv ou réécriture.
 Les variables Git héritées, les remplacements et les grafts locaux sont
 neutralisés. Les symlinks ne sont jamais suivis sur le disque : leur blob Git
 `120000`, qui contient le texte de leur cible, est scanné comme en `--staged`.
-Les commits de sous-modules (`160000`) sont exclus. Les binaires et contenus
+Les commits de sous-modules (`160000`) sont exclus. Les archives et contenus
 hors borne sont désormais signalés dans `skipped` avec leur chemin et leur
 commit, et rendent `complete: false` (#229). `deep-scan --strict` les refuse.
 Sans `--strict`, un rapport historique partiel produit 1 si un candidat est
@@ -135,8 +135,9 @@ Le nom du fichier n'autorise aucune exclusion : le contenu et ses limites
 décident du traitement, avec des traces ou un refus en mode strict. Le parseur d'arbres convertit aussi les noms non UTF-8
 et chemins invalides en `ScanError` statique.
 
-`complete=True` signifie complet dans ce périmètre : aucun binaire ou blob
-indécodable ne peut produire un rapport propre. Les fichiers trop volumineux
+`complete=True` signifie complet dans ce périmètre : les chaînes
+imprimables des binaires sont analysées, et une archive compressée, illisible,
+ne peut pas produire un rapport propre. Les fichiers trop volumineux
 sont signalés dans `skipped`, avec `complete=False` et un code de sortie 2.
 
 ## Taille, lots et mémoire (#109)

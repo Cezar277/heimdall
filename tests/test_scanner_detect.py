@@ -797,9 +797,11 @@ def test_the_deprecated_binary_helper_is_not_exported() -> None:
     assert "is_known_binary" not in exclusions.__all__
     assert set(exclusions.__all__) == {
         "ARBRES_HORS_PERIMETRE",
+        "binary_strings",
         "decode_text",
         "est_base_vcs",
         "est_chemin_hors_perimetre",
+        "is_plain_binary",
     }
 
 

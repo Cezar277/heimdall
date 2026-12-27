@@ -73,7 +73,7 @@ def test_rejection_is_durable_visible_and_never_removes_finding(
     assert entry["file"] == finding.file
     assert entry["line"] == finding.line
     assert entry["model"] == audit.DEFAULT_MODEL
-    assert entry["prompt_version"] == "qualify_v1"
+    assert entry["prompt_version"] == "qualify_v2"
     assert entry["prompt_sha256"] == audit.prompt_digest()
     assert entry["date"].endswith("+00:00")
     assert entry["justification"] == audit.JUSTIFICATION

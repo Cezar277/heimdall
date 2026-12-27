@@ -63,7 +63,14 @@ from heimdall.scanner.gitignore import GitExclusions, _PinnedRoot, collect_git_e
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import _open_flags, _resolve_root
 from heimdall.scanner.limits import MULTILINE_WINDOW
-from heimdall.scanner.policy import ScanSkip, SkipReason, prepare_text, skip_file
+from heimdall.scanner.policy import (
+    ScanSkip,
+    SkipReason,
+    prepare_binary,
+    prepare_text,
+    signatures_only,
+    skip_file,
+)
 from heimdall.scanner.public_digests import (
     PublicDigestKind,
     PublicDigestWarning,
@@ -210,6 +217,7 @@ class Scanner:
 
     __slots__ = (
         "_allowlist",
+        "_binary",
         "_hasher",
         "_entropy_config",
         "_files_scanned",
@@ -257,6 +265,7 @@ class Scanner:
         self._max_findings = _checked_bound(max_findings, MAX_FINDINGS)
         self._max_file_bytes = _checked_bound(max_file_bytes, MAX_FILE_BYTES)
         self._skipped_files = skipped_files
+        self._binary: bytes | None = None
         self._skipped: list[ScanSkip] = []
         if type(strict) is not bool:
             raise ValueError("politique de contenu invalide")
@@ -592,6 +601,7 @@ class Scanner:
                 if total > self._max_bytes:
                     raise ScanError(_SCAN_ERROR)
                 if text is None:
+                    findings.extend(self._scan_binary(relative, deadline))
                     continue
                 before_skips = len(self._skipped)
                 text = prepare_text(text, relative, strict=self._strict, skipped=self._skipped)
@@ -932,8 +942,23 @@ class Scanner:
                 raise ScanError(_SCAN_ERROR) from None
         text = decode_text(data, strict=self._strict)
         if text is None:
-            self._skip(relative, "binary")
+            self._binary = data
         return text, len(data)
+
+    def _scan_binary(self, relative: str, deadline: float | None) -> list[Finding]:
+        """Signatures des chaînes imprimables du binaire qui vient d'être lu (#294)."""
+        data, self._binary = self._binary, None
+        if data is None:
+            return []
+        if len(self._skipped) >= self._max_files:
+            raise ScanError(_SCAN_ERROR)
+        before = len(self._skipped)
+        text = prepare_binary(data, relative, strict=self._strict, skipped=self._skipped)
+        if len(self._skipped) == before:
+            self._files_scanned += 1
+        elif self._skipped_files is not None:
+            self._skipped_files.append(relative)
+        return signatures_only(self._scan_text(text, relative, deadline=deadline))
 
     def _scan_text(
         self,
@@ -955,7 +980,7 @@ class Scanner:
         numbers = accumulate(
             (piece.endswith("\n") for piece in text.splitlines(keepends=True)), initial=1
         )
-        columns = column_matches(lines)
+        columns = column_matches(lines, relative)
         preceding: tuple[SignatureMatch, ...] = ()
         for index, (line, line_number) in enumerate(zip(lines, numbers, strict=False)):
             # Contrôle périodique **intra-fichier** : un seul fichier de

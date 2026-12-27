@@ -45,6 +45,19 @@ _DEFAULT_LINE: Final[re.Pattern[str]] = re.compile(
 )
 
 
+_ACCOUNT_LIST_FILE: Final[re.Pattern[str]] = re.compile(
+    r"(?:[a-z0-9]{1,20}[_. -]){0,3}(?:pass(?:word|wd)s?|credentials?|creds|identifiants?|mdps?"
+    r"|mots?[_ -]?de[_ -]?passe|logins?|comptes)(?:[_ -][a-z0-9]{1,20}){0,2}"
+    r"(?:\.(?:txt|csv|tsv|lst|list|dat|log|bak))?",
+    re.IGNORECASE,
+)
+_MAX_ACCOUNT_LINE: Final[int] = 512
+_ACCOUNT_LINE: Final[re.Pattern[str]] = re.compile(
+    r"[ \t]{0,8}(?:[-*][ \t]{1,4})?[\w.@+-]{1,64}(?:[ \t]{0,4}[:;,|=/][ \t]{0,4}|[ \t]{1,8})"
+    r"(?P<value>(?!//)(?=[^\s]{0,64}[0-9!$&%#])(?=[^\s]{0,64}[A-Za-z])[^\s:;,|<>]{6,64})\s{0,8}"
+)
+
+
 def next_content(line: str, following: Sequence[str]) -> str | None:
     """Ligne à joindre à ``line`` : vides et commentaires sont sautés.
 
@@ -235,10 +248,30 @@ def secret_cells(lines: Sequence[str]) -> Iterator[tuple[int, int, int]]:
             current = header
 
 
-def column_matches(lines: Sequence[str]) -> dict[int, list[SignatureMatch]]:
+def is_account_list(path: str) -> bool:
+    """Vrai si le nom du fichier annonce une liste de comptes (``passwords.txt``)."""
+    return _ACCOUNT_LIST_FILE.fullmatch(path.replace("\\", "/").rsplit("/", 1)[-1]) is not None
+
+
+def _listed_accounts(lines: Sequence[str], path: str) -> Iterator[tuple[int, int, int]]:
+    """Valeurs des lignes `compte:valeur` d'un fichier qui s'annonce comme tel.
+
+    Rien dans la ligne ne distingue `bob:soleil42bleu` de `branch:fix42login` ;
+    le nom du fichier, si.
+    """
+    if not is_account_list(path):
+        return
+    for row, line in enumerate(lines):
+        match = _ACCOUNT_LINE.fullmatch(line[:_MAX_ACCOUNT_LINE])
+        if match is not None:
+            yield row, match.start("value"), match.end("value")
+
+
+def column_matches(lines: Sequence[str], path: str = "") -> dict[int, list[SignatureMatch]]:
     """Candidats des colonnes sensibles, rangés par indice de ligne."""
     found: dict[int, list[SignatureMatch]] = {}
-    for row, start, end in secret_cells(lines):
+    cells = dict.fromkeys((*secret_cells(lines), *_listed_accounts(lines, path)))
+    for row, start, end in cells:
         value = lines[row][start:end]
         found.setdefault(row, []).append(
             SignatureMatch("credential", "table_column", value, start, spans=((start, end),))

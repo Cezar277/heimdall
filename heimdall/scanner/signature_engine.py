@@ -178,7 +178,7 @@ class SignatureEngine:
                 rows.append("")
             positions.append(len(rows))
             rows.append(line)
-        columns = column_matches(rows)
+        columns = column_matches(rows, cible.path)
         preceding: tuple[SignatureMatch, ...] = ()
         for index, (line_number, line) in enumerate(lines):
             # Contrôle périodique intra-cible (cf. `deadline`) : sans lui, la

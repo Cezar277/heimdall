@@ -24,7 +24,14 @@ from heimdall.scanner.errors import ScanError
 from heimdall.scanner.exclusions import decode_text
 from heimdall.scanner.finding import Finding, validate_relative_path
 from heimdall.scanner.interface import FileTarget, Scanner
-from heimdall.scanner.policy import ScanSkip, SkipReason, prepare_text, skip_file
+from heimdall.scanner.policy import (
+    ScanSkip,
+    SkipReason,
+    prepare_binary,
+    prepare_text,
+    signatures_only,
+    skip_file,
+)
 from heimdall.scanner.signature_engine import SignatureEngine
 
 BATCH_SIZE = 128
@@ -279,12 +286,15 @@ def _collect_history(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915 - bounded scan
                         if text is None:
                             if strict:
                                 raise ScanError("historique non analysable")
-                            content_skips.append(_scan_skip(file, "binary"))
-                            text = ""
-                        text = prepare_text(text, file, strict=strict, skipped=content_skips)
+                            text = prepare_binary(data, file, strict=strict, skipped=content_skips)
+                            binary = True
+                        else:
+                            text = prepare_text(text, file, strict=strict, skipped=content_skips)
+                            binary = False
                         cache_skips[oid] = tuple((item.reason, item.line) for item in content_skips)
                         target = FileTarget(file, text)
-                        cached = tuple(scanner.scan(target))
+                        found = scanner.scan(target)
+                        cached = tuple(signatures_only(found) if binary else found)
                         if llm and not ci:
                             unique = {(f.type, f.snippet_hash): f for f in cached}
                             new = [f for key, f in unique.items() if key not in qualified]

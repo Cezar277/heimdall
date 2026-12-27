@@ -23,6 +23,7 @@ from heimdall.scanner.signatures.credentials import RULES as CREDENTIAL_RULES
 from heimdall.scanner.signatures.github_jwt import RULES as GITHUB_JWT_RULES
 from heimdall.scanner.signatures.model import Rule, RuleMatch, validate_rules
 from heimdall.scanner.signatures.pem import RULES as PEM_RULES
+from heimdall.scanner.signatures.plausibility import is_named_noise, is_nearby_noise
 from heimdall.scanner.signatures.service_tokens import RULES as SERVICE_TOKEN_RULES
 from heimdall.scanner.signatures.stripe_slack import (
     ROTATING_INNER_RULE_IDS,
@@ -192,6 +193,23 @@ def find_signature_matches(line: str) -> tuple[SignatureMatch, ...]:
     return tuple(result)
 
 
+#: Type des règles fondées sur un nom ou un mot voisin, sans format dédié.
+HEURISTIC_TYPE: Final[str] = "credential"
+#: Aucune règle n'accepte moins de quatre caractères : une ligne vide ne coûte rien.
+_MIN_LINE = 4
+
+
+def _is_noise(rule: Rule, match: RuleMatch, line: str) -> bool:
+    """Second étage : seules les règles heuristiques (nom ou proximité) y passent."""
+    if rule.secret_type != HEURISTIC_TYPE:
+        return False
+    value, span = match.group("value"), match.span("value")
+    if "key" in rule.pattern.groupindex:
+        quoted = not rule.id.endswith("_unquoted")
+        return is_named_noise(match.group("key"), value, line, span, quoted=quoted)
+    return is_nearby_noise(value, line, span[0])
+
+
 def _find_in(line: str) -> tuple[SignatureMatch, ...]:
     """Signatures présentes dans une ligne, dédupliquées par (type, valeur).
 
@@ -215,6 +233,8 @@ def _find_in(line: str) -> tuple[SignatureMatch, ...]:
        hache immédiatement et ne rend que des ``Finding`` sans valeur.
     """
     rotatifs = _matches_rotatifs(line)
+    if len(line.strip()) < _MIN_LINE:
+        return ()
     # Bornes des formes rotatives **effectivement reconnues** : la
     # neutralisation ne teste pas le seul préfixe `xoxe.`, elle exige que la
     # charge complète (longueur et frontière avale) ait été reconnue.
@@ -226,6 +246,8 @@ def _find_in(line: str) -> tuple[SignatureMatch, ...]:
     for rule in RULES:
         rule_matches = rotatifs if rule.id == ROTATING_RULE_ID else rule.matches(line)
         for match in rule_matches:
+            if _is_noise(rule, match, line):
+                continue
             if rule.id in ROTATING_INNER_RULE_IDS:
                 debut = match.start("value")
                 fin = match.end("value")

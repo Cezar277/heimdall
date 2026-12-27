@@ -6,13 +6,17 @@ de fichier tente de blanchir un secret ou de détourner un outil (STRIDE :
 tampering, elevation of privilege ; REQ-SEC-01 et REQ-SEC-02).
 
 `heimdall.mcp.prompts.build_messages` conserve le système versionné
-`qualify_v1` sans interpolation. Le code déjà masqué est envoyé uniquement
+`qualify_v2` sans interpolation. Le code déjà masqué est envoyé uniquement
 dans le message utilisateur. Chaque requête utilise un nonce aléatoire de
 64 bits ; les séquences `<data_…>` et `</data_…>` issues du dépôt sont
 échappées avant insertion, sans distinction de casse et même si la balise
 est incomplète. Une collision du nonce ne permet donc pas de
-fermer le bloc. Les marqueurs `<REDACTED:…>` restent lisibles. Le prompt
-système et son schéma sont inchangés ; son nom et le SHA-256 de la chaîne
+fermer le bloc. Un marqueur `<REDACTED:…>` écrit dans le dépôt est échappé
+avant le masquage : seuls les vrais marqueurs restent lisibles (#293).
+
+`qualify_v2` sépare la ligne `candidat` des lignes `contexte`, et ne traite plus
+« valeur de test ou de canari » comme un faux positif : l'auteur du dépôt peut
+écrire ces mots à côté d'un vrai secret. Le schéma est inchangé ; le nom du prompt et le SHA-256 de la chaîne
 effectivement envoyée restent journalisés.
 
 `heimdall.llm.qualify` ne transmet aucun outil à Ollama. Son unique sortie

@@ -1,0 +1,89 @@
+password_header = "X-Auth-Token2"
+token_header: "x-csrf-token-v2"
+API_KEY_HEADER = "X-Api-Key-V1"
+password_label = "Mot de passe 2FA"
+password_label = "MotDePasse2"
+token_name = "access_token_v2"
+secret_name = "prod-db-secret-01"
+SECRET_NAME: my-app-secret-v2
+token_store = "redis-cluster1"
+token_type = "Bearer2Token"
+token_type = "urn:ietf:params:oauth:token-type:jwt2"
+password_path = "/run/secrets/db1"
+password_file = "/etc/app/pass1.txt"
+secret_path = "secret/data/app1"
+token_url = "https://auth.ex.fr/oauth2/token"
+TOKEN_URL=https://auth.ex.fr/oauth2/v2/token
+password_msg = "Au moins 8 caractères"
+password_error_msg = "Min8Characters"
+password_hint = "rue2enfance"
+password_note = "see docs section 4"
+token_count = 128000
+max_tokens = 4096
+token_ttl = "3600s"
+token_ttl = "15minutes"
+password_min_length = 12
+password_regex = "^(?=.*[0-9])[a-z]{8,}$"
+password = settings.DB_PASSWORD2
+password = cfg.db1.password
+password: Optional[str] = None
+password: SecretStr1 = Field(min_length=8)
+def login(password: str, otp2: int):
+token = request.headers["X-Auth-Token2"]
+token = tokenizer.encode("hello world 42")
+token = next(tokens2)
+secret = os.environ["APP_SECRET_V2"]
+password = getpass.getpass("Password (8 chars): ")
+password = "Le mot de passe doit faire 8 lettres"
+help="Password, at least 8 chars"
+password_field_id = "input-password-1"
+password_input = driver.find_element(By.ID, "password1")
+token_endpoint = "/oauth2/token"
+secret_key_ref: db-credentials-v1
+secretName: tls-cert-2026
+secretKeyRef: {name: db-creds1, key: password1}
+passwordSecretRef: vault-kv2-path
+password_policy = "min12-upper1"
+password_algorithm = "pbkdf2_sha256"
+password_hash_algo = "argon2id-v19"
+key: value1
+primary_key = "user_id2"
+foreign_key = "orders2items"
+cache_key = "user42profile"
+sort_key = "created_at2"
+partition_key = "tenant1region2"
+key = "row12column34"
+keyboard = "azerty105fr"
+public_key_path = "~/.ssh/id_rsa2.pub"
+api_key_env = "OPENAI_API_KEY2"
+api_key_id = "key-id-0001"
+"passwordResetUrl": "https://ex.fr/reset2"
+"passwordPlaceholder": "ex: abc12345"
+"tokenEndpointAuthMethod": "client_secret_post2"
+"secretsmanager": "aws-sdk-v3"
+"tokenizer": "cl100k_base"
+"token_limit": "8192tokens"
+integrity="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC"
+"integrity": "sha512-v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZNrsQ+LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvSg=="
+<input type="password" id="password2" name="password2">
+<label for="password2">Mot de passe</label>
+logger.info("token refreshed in %d ms2", ms)
+raise ValueError("password must contain 8 characters")
+assert "password1" in form.fields
+form.fields["password1"].widget = PasswordInput2()
+const passwordRules = "minLength8";
+translate("password.reset.step2")
+i18n.t('auth.password2.label')
+$password = $_POST['password1'];
+password = var.db_password1
+password = data.vault.db1.password
+password = "${var.db_password1}"
+password: ${{ secrets.DB_PASS1 }}
+password: "{{ vault_db1_pass }}"
+password: !vault db1secret
+ENV TOKEN_FILE=/run/secrets/token1
+cy.get("#password1")
+page.locator("#password1").click()
+await expect(page.locator('[name=password1]')).toBeVisible()
+curl -H "X-Token: $TOKEN1" http://h
+mysql -u root -p$DB_PASS1

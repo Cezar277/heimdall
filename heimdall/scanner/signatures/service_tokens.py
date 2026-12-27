@@ -32,6 +32,8 @@ def _rule(name: str, prefix: str) -> Rule:
         regex=(
             r"(?P<value>(?<![A-Za-z0-9_])"
             + re.escape(prefix)
+            # `npm_package_config_port` : variable d'environnement, pas un jeton.
+            + (r"(?![a-z]+(?:_[a-z]+)*(?![A-Za-z0-9_+/=-]))" if prefix == "npm_" else "")
             + r"[A-Za-z0-9_+/=-]{"
             + str(minimum)
             + r",256}(?![A-Za-z0-9_+/=-]))"

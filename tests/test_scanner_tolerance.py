@@ -24,7 +24,8 @@ from heimdall.scanner.exclusions import decode_text
 from heimdall.scanner.policy import _MAX_CLEANED_CHARS, ScanSkip, prepare_text
 
 SYNTHETIC = fake_token("ghp_", 36)
-BINARY = b"\x89PNG\r\n\x1a\n" + b"\x00\xff" * 200
+# Une archive : seule catégorie de binaire connu encore exclue (#294).
+BINARY = b"PK\x03\x04" + b"\x00\xff" * 200
 
 
 @pytest.fixture(autouse=True)
