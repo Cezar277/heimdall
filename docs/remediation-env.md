@@ -57,6 +57,10 @@ locaux nécessaires suite au remplacement d'un secret par une variable d'environ
 - **Idempotence stricte (piège évité)** : l'appel répété n'ajoute pas la règle
   en plusieurs exemplaires. Les motifs existants (`.env`, `/.env`, `*.env`, `.env*`)
   sont détectés avant toute écriture.
+- **Négations** (#290) : `!*`, `!.e*`, `!**/.env` ou `!.env` après la règle la rendent
+  sans effet ; elle est alors ajoutée à la fin. Dans un dépôt, `git check-ignore
+  --no-index` a le dernier mot, et `heimdall init` ne dit « ignoré par Git » que si Git
+  le confirme.
 - **Propreté du format** : insertion propre sur une nouvelle ligne, même si le
   fichier existant ne se termine pas par un saut de ligne.
 

@@ -36,6 +36,7 @@ Confinement et sécurité :
 
 from __future__ import annotations
 
+import fnmatch
 import itertools
 import os
 import re
@@ -59,6 +60,7 @@ from heimdall.vault.atomic import (
     _open_file_read_fd,
     check_file_mode_600,
     format_env_value,
+    git_ignore_verdict,
     is_git_ignored,
     is_git_tracked,
     split_env_lines,
@@ -766,6 +768,25 @@ def _pattern_matches_target(rule: str, target: str) -> bool:
     )
 
 
+def _negation_may_reach(rule: str, target: str) -> bool:
+    """Vrai si une règle ``!…`` peut rendre la cible visible (``!*``, ``!.e*``, ``!**/.env``).
+
+    Jugement prudent sur le dernier segment : une règle ajoutée en trop est sans
+    effet, une règle manquante laisse partir le ``.env``.
+    """
+    last = rule.rstrip("/").rsplit("/", 1)[-1].replace("\\", "").replace("[^", "[!")
+    return fnmatch.fnmatchcase(Path(target).name, last or "*")
+
+
+def _needs_env_rule(content: str, target: Path, pattern: str) -> bool:
+    """Vrai s'il faut ajouter ``pattern`` : texte non couvert, ou Git le contredit."""
+    if not _is_env_covered_in_gitignore(content, pattern=pattern):
+        return True
+    last = next((line.rstrip() for line in reversed(content.split("\n")) if line.strip()), "")
+    # Déjà en dernière position : une règle de plus n'y changerait rien.
+    return last != pattern and git_ignore_verdict(target) is False
+
+
 def _is_env_covered_in_gitignore(content: str, pattern: str = ".env") -> bool:
     """Vérifie si une règle non commentée dans .gitignore couvre déjà le motif.
 
@@ -784,8 +805,7 @@ def _is_env_covered_in_gitignore(content: str, pattern: str = ".env") -> bool:
         if not line or line.startswith("#"):
             continue
         if line.startswith("!"):
-            negated = line[1:]
-            if _pattern_matches_target(negated, clean_target):
+            if _negation_may_reach(line[1:], clean_target):
                 covered = False
         elif _pattern_matches_target(line, clean_target):
             covered = True
@@ -817,7 +837,7 @@ def _prepare_gitignore_update(gitignore_file: Path, clean_pattern: str) -> tuple
 
     mode = _harden_default_file_mode(mode)
 
-    if _is_env_covered_in_gitignore(existing_content, pattern=clean_pattern):
+    if not _needs_env_rule(existing_content, gitignore_file.parent / clean_pattern, clean_pattern):
         return None
 
     if existing_content and not existing_content.endswith("\n"):
@@ -1210,7 +1230,8 @@ def plan_gitignore_change(
     except EnvRemediationError:
         raise
 
-    if _is_env_covered_in_gitignore(existing_content, pattern=clean_pattern):
+    target = confined.absolute.parent / clean_pattern
+    if not _needs_env_rule(existing_content, target, clean_pattern):
         return None
 
     if existing_content and not existing_content.endswith("\n"):

@@ -883,6 +883,27 @@ def is_git_ignored(path: Path) -> bool:
         return False
 
 
+def git_ignore_verdict(path: Path) -> bool | None:
+    """Verdict de Git sur les règles d'exclusion d'un chemin, même absent ou suivi.
+
+    ``None`` : pas de dépôt, ou Git indisponible — l'appelant ne doit alors rien
+    affirmer. ``--no-index`` interroge les règles seules : un ``.env`` déjà suivi
+    n'y change rien.
+    """
+    top = _get_git_toplevel(path.parent)
+    if top is None:
+        return None
+    try:
+        relative = (path.parent.resolve() / path.name).relative_to(top.resolve())
+        completed = GitAccess(top).execute(
+            ("check-ignore", "--no-index", "-q", "--", str(relative)),
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except Exception:
+        return None
+    return {0: True, 1: False}.get(completed.returncode)
+
+
 def posix_permissions_enforced() -> bool:
     """Indique si la plateforme applique réellement les modes POSIX (``0600``).
 
@@ -924,6 +945,7 @@ __all__ = [
     "check_file_mode_600",
     "format_env_value",
     "split_env_lines",
+    "git_ignore_verdict",
     "is_git_ignored",
     "is_git_tracked",
     "mode_600_suffix",

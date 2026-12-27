@@ -29,7 +29,7 @@ from heimdall.llm.rejections import (
     journal_encode,
     journal_locked,
 )
-from heimdall.mcp.masking import mask_text
+from heimdall.mcp.masking import mask_text_keeping
 from heimdall.scanner.finding import Finding, validate_relative_path
 
 MAX_CHANGES: Final[int] = 32
@@ -168,7 +168,7 @@ def _net(text: str) -> str:
     exacte seraient un oracle pour un candidat heuristique non listé dans
     ``secrets``. Ce rendu n'affiche donc qu'un marqueur de longueur fixe.
     """
-    masked, _ = mask_text(text)
+    masked = mask_text_keeping(text, _ENV_REFERENCE)
     masked = _REDACTION.sub(MASKED_MARKER, masked)
     if "<REDACTED:" in masked:
         # Marqueur non reconnu : refus plutôt que réaffichage d'un type ou
@@ -201,16 +201,11 @@ def _masked(text: str, pattern: re.Pattern[str] | None) -> str:
         # longueur (deux secrets de même famille deviendraient distincts
         # sur un écran partagé ou un journal de session).
         text = pattern.sub(MASKED_MARKER, text)
-    # Le masque MCP est volontairement très conservateur sur les appels.
-    # Préserver uniquement la grammaire fermée des références d'environnement,
-    # après suppression des valeurs connues, garde le remplacement lisible.
-    chunks: list[str] = []
-    start = 0
-    for match in _ENV_REFERENCE.finditer(text):
-        chunks.extend((_net(text[start : match.start()]), match[0]))
-        start = match.end()
-    chunks.append(_net(text[start:]))
-    return "".join(chunks)
+    # Le masque MCP est volontairement très conservateur sur les appels : seule
+    # la grammaire fermée des références d'environnement reste lisible. Le texte
+    # est masqué entier (#280) : le découper autour d'une référence ferait perdre
+    # le nom sensible qui qualifie la valeur suivante.
+    return _net(text)
 
 
 def render_diff(proposal: Proposal) -> str:

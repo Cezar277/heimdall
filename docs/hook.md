@@ -16,7 +16,7 @@ en code 2 si la racine n'est pas un dépôt, si le hook existant ne peut pas
 être conservé, ou si l'écriture échoue. Les messages sont statiques : aucun
 chemin ni contenu n'est reflété. `--force` est requis pour un
 `core.hooksPath` absolu qui sort du dépôt **et** du répertoire Git commun
-(worktrees liés).
+(worktrees liés), et pour un dossier de hooks versionné par le dépôt.
 
 ## Ce que fait le hook installé
 
@@ -89,6 +89,11 @@ il respecte `core.hooksPath` et les worktrees liés. Le chemin est **résolu**
 rester dans le dépôt ; un absolu doit rester dans le dépôt ou dans le
 répertoire Git commun, sinon `--force` est exigé. Sans `--force`, la commande
 refuse en code 2 avant toute écriture.
+
+Un dossier de hooks **versionné** (`core.hooksPath = .githooks` avec des fichiers
+suivis par Git) est refusé lui aussi (#292) : l'installation renommerait un hook
+partagé et y écrirait des chemins propres à cette machine, qui partiraient au
+prochain commit. `--force` l'autorise, avec un avertissement.
 
 Trois hooks sont gérés ensemble, avec les mêmes règles :
 

@@ -24,13 +24,15 @@ from heimdall.cli.hook import (
     _INSTALL_MESSAGES,
     HookError,
     OutsideRepositoryError,
+    TrackedHooksError,
     install_hook,
 )
-from heimdall.cli.scan import collect
+from heimdall.cli.scan import _visible, collect
 from heimdall.mcp.errors import ToolFailure
 from heimdall.mcp.gitdiff import GitAccess
 from heimdall.remediation.env import EnvRemediationError, ensure_gitignore_ignores_env
 from heimdall.scanner.errors import ScanError
+from heimdall.vault.atomic import git_ignore_verdict
 
 _MAX_LISTED_FINDINGS = 10
 _SCAN_FAILURE = "premier scan impossible (erreur d'outillage)."
@@ -62,6 +64,12 @@ def _step_hook(root: Path) -> bool:
             "lancez `heimdall hook install --force` si c'est voulu."
         )
         return False
+    except TrackedHooksError:
+        typer.echo(
+            "✗ hook : core.hooksPath désigne un dossier versionné par ce dépôt — "
+            "lancez `heimdall hook install --force` si c'est voulu."
+        )
+        return False
     except HookError:
         typer.echo("✗ hook : installation impossible (hook illisible ou dépôt inhabituel).")
         return False
@@ -81,8 +89,17 @@ def _step_gitignore(root: Path) -> bool:
     except Exception as exc:
         _report_step_failure(".gitignore : mise à jour impossible (erreur d'outillage).", exc)
         return False
+    verdict = git_ignore_verdict(root / ".env")
+    if verdict is False:
+        typer.echo(
+            "✗ .env n'est pas ignoré par Git : une autre règle l'inclut "
+            "(`git check-ignore --no-index -v .env` la montre)."
+        )
+        return False
     if changed:
         typer.echo("✓ .env ajouté à .gitignore.")
+    elif verdict is None:
+        typer.echo("✓ règle .env présente dans .gitignore (non vérifiée auprès de Git).")
     else:
         typer.echo("✓ .env déjà ignoré par Git.")
     return True
@@ -107,7 +124,7 @@ def _step_scan(root: Path) -> bool:
         f"! premier scan : {len(findings)} secret(s) détecté(s) (valeurs jamais affichées) :"
     )
     for finding in findings[:_MAX_LISTED_FINDINGS]:
-        typer.echo(f"    {finding.file}:{finding.line}  {finding.type}")
+        typer.echo(f"    {_visible(finding.file)}:{finding.line}  {_visible(finding.type)}")
     if len(findings) > _MAX_LISTED_FINDINGS:
         typer.echo(f"    … et {len(findings) - _MAX_LISTED_FINDINGS} autre(s) : `heimdall scan`.")
     typer.echo("  → lancez `heimdall fix` pour les déplacer vers .env (validation Y/N).")

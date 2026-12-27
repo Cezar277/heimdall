@@ -15,7 +15,7 @@ historique de conversation Ollama.
 import math
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -1443,6 +1443,32 @@ def mask_text(text: str) -> tuple[str, int]:
     if not matches:
         return text, 0
     return _render_masked(text, matches, preserve_newlines=False), len(matches)
+
+
+def _outside(match: _Match, text: str, kept: Sequence[tuple[int, int]]) -> Iterator[_Match]:
+    """Morceaux de ``match`` hors des intervalles à garder, sans ponctuation seule."""
+    cursor = match.start
+    for start, end in (*kept, (match.end, match.end)):
+        if end <= cursor or start > match.end:
+            continue
+        stop = min(start, match.end)
+        if any(character.isalnum() for character in text[cursor:stop]):
+            yield _Match(cursor, stop, match.secret_type, stop - cursor)
+        cursor = max(cursor, end)
+
+
+def mask_text_keeping(text: str, keep: re.Pattern[str]) -> str:
+    """Comme ``mask_text``, en laissant lisibles les passages reconnus par ``keep``.
+
+    Le texte est analysé **entier** : le nom porté par une référence
+    (``process.env.API_TOKEN = "…"``) qualifie toujours la valeur voisine.
+    """
+    text, _ = drop_invisible(text)
+    kept = [match.span() for match in keep.finditer(text)]
+    matches = [
+        piece for match in _iter_matches(fold(text)) for piece in _outside(match, text, kept)
+    ]
+    return _render_masked(text, matches, preserve_newlines=False)
 
 
 def mask_lines(lines: Sequence[str]) -> list[str]:

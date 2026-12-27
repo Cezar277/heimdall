@@ -113,6 +113,13 @@ class OutsideRepositoryError(HookError):
         super().__init__("hooksPath hors du dépôt : utiliser --force")
 
 
+class TrackedHooksError(HookError):
+    """Le dossier de hooks contient des fichiers versionnés par le dépôt."""
+
+    def __init__(self) -> None:
+        super().__init__("dossier de hooks versionné : utiliser --force")
+
+
 class InstallOutcome(StrEnum):
     """Résultat d'une installation, pour un message CLI statique."""
 
@@ -282,6 +289,24 @@ def _inside_allowed_roots(access: GitAccess, path: Path) -> bool:
     """Vrai si ``path`` est dans le worktree ou dans le Git commun."""
     common = _git_common_dir(access)
     return path.is_relative_to(access.root) or path.is_relative_to(common)
+
+
+def _has_tracked_hooks(access: GitAccess, path: Path) -> bool:
+    """Vrai si Git suit un fichier du dossier de hooks (``core.hooksPath = .githooks``).
+
+    Y écrire modifierait des fichiers partagés avec toute l'équipe : renommage du
+    hook existant et chemins locaux de cette machine partiraient au prochain commit.
+    """
+    if path.is_relative_to(_git_common_dir(access)) or not path.is_relative_to(access.root):
+        return False
+    relative = path.relative_to(access.root).as_posix()
+    try:
+        completed = access.execute(("ls-files", "-z", "--", f":(literal){relative}"))
+    except ToolFailure:
+        raise HookError from None
+    if completed.returncode != 0:
+        raise HookError
+    return bool(completed.stdout)
 
 
 def _validate_hooks_directory(access: GitAccess, path: Path) -> None:
@@ -621,7 +646,8 @@ def install_hook(root: Path, *, force: bool = False, no_allowlist: bool = False)
     Un hook existant est conservé : renommé en ``pre-commit.heimdall-legacy``
     puis chaîné s'il est exécutable. Si une sauvegarde existe déjà, un nouveau
     hook étranger est refusé au lieu d'être écrasé. Un ``hooksPath`` absolu
-    hors du dépôt et du répertoire Git commun exige ``force=True``.
+    hors du dépôt et du répertoire Git commun exige ``force=True``, comme un
+    dossier de hooks versionné par le dépôt.
     """
     access = _open_repository(root)
     _ensure_interpreter_outside_repository(access)
@@ -630,6 +656,8 @@ def install_hook(root: Path, *, force: bool = False, no_allowlist: bool = False)
     outside = not _inside_allowed_roots(access, hooks_directory)
     if not force and outside:
         raise OutsideRepositoryError
+    if not force and _has_tracked_hooks(access, hooks_directory):
+        raise TrackedHooksError
     _verify_root(access)
     _ensure_hooks_directory(hooks_directory, outside=outside)
     # Le mkdir peut avoir changé le ctime de la racine : on rouvre pour
@@ -660,6 +688,14 @@ def install_hook(root: Path, *, force: bool = False, no_allowlist: bool = False)
             raise HookError from None
         raise
     return outcomes[0]
+
+
+def _installed_in_tracked_directory(root: Path) -> bool:
+    try:
+        access = _open_repository(root)
+        return _has_tracked_hooks(access, _git_path(access, "hooks"))
+    except HookError:
+        return False
 
 
 def _install_one(
@@ -1175,10 +1211,23 @@ def hook_install(
     except OutsideRepositoryError:
         typer.echo("hook pre-commit : hooksPath hors du dépôt (utiliser --force)", err=True)
         raise typer.Exit(code=2) from None
+    except TrackedHooksError:
+        typer.echo(
+            "hook pre-commit : core.hooksPath désigne un dossier versionné par ce dépôt ; "
+            "rien n'a été modifié (utiliser --force)",
+            err=True,
+        )
+        raise typer.Exit(code=2) from None
     except HookError:
         typer.echo("hook pre-commit : installation impossible", err=True)
         raise typer.Exit(code=2) from None
     typer.echo(_INSTALL_MESSAGES[outcome])
+    if force and _installed_in_tracked_directory(Path(path)):
+        typer.echo(
+            "Attention : ces hooks sont dans un dossier versionné ; ne commitez pas "
+            "les chemins propres à cette machine.",
+            err=True,
+        )
     raise typer.Exit(code=0)
 
 
