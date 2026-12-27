@@ -32,8 +32,8 @@ dependencies = [
   "pydantic-settings==2.15.0", # Settings via variables d'environnement (#25)
   "uvicorn==0.54.0",        # Serveur ASGI du Vault (#25), réseau privé + TLS uniquement
   "mcp==2.3.0",             # SDK officiel du serveur MCP stdio (#27)
-  "ollama==0.6.4",          # Client du LLM 100 % local, jamais d'appel Internet
-  "cryptography==50.0.2",   # Chiffrement au repos du Vault — import confiné à heimdall/vault/crypto.py
+  "ollama==0.6.5",          # Client du LLM 100 % local, jamais d'appel Internet
+  "cryptography==51.0.1",   # Chiffrement au repos du Vault — import confiné à heimdall/vault/crypto.py
   "argon2-cffi==25.1.0",    # Dérivation/hachage côté Vault — import confiné à heimdall/vault/crypto.py
   "httpx==0.29.0",          # Client HTTP (tests ASGI + futur client Vault avec verify obligatoire)
   "typer==0.29.1",          # CLI `heimdall` (Typer au-dessus de Click)
@@ -43,8 +43,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "pytest==9.2.0",
-  "ruff==0.17.6",
-  "mypy==2.4.1",
+  "ruff==0.17.8",
+  "mypy==2.5.0",
   "bandit==1.9.4",
   "setuptools==84.2.1",     # backend de build, installé depuis le lock en CI
   "pytest-cov==7.1.0",      # couverture + seuil CI (#20), aligné sur tests/security
@@ -55,7 +55,7 @@ dev = [
   "httpx2==2.14.0",
   # Dépendances des tests de contrats (#14/#15/#16), alignées sur tests/contracts/requirements.txt
   "jsonschema==4.26.0",
-  "PyYAML==6.0.4",
+  "PyYAML==6.0.5",
   "openapi-spec-validator==0.9.0",
 ]
 
