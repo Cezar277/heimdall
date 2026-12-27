@@ -72,8 +72,10 @@ import ipaddress
 import logging
 import os
 import re
+import sys
 import unicodedata
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
@@ -2174,6 +2176,8 @@ def create_app(
 
 
 _APP_HOLDER: dict[str, FastAPI] = {}
+#: Posé par ``run_server`` seul : TLS et réglages uvicorn viennent d'être imposés.
+_launched_by_run_server: ContextVar[bool] = ContextVar("launched_by_run_server", default=False)
 _app_lock = Lock()
 
 
@@ -2187,13 +2191,37 @@ def get_app() -> FastAPI:
     accidentelle de `vault.db` par un import). La construction (backend SQLite,
     ``vault.db`` 600, pepper éphémère) n'a lieu qu'à l'appel explicite de
     cette factory, donc au démarrage du serveur via `run_server`.
+
+    En production, `run_server` (``heimdall vault serve``) est le point d'entrée :
+    il impose TLS et les réglages uvicorn durcis. Lancée directement
+    (``uvicorn --factory``), la fabrique ne peut pas les vérifier : elle refuse,
+    sauf ``HEIMDALL_VAULT_EXTERNAL_TLS=1`` qui confirme que TLS est terminé en
+    amont **et** qu'uvicorn reçoit ``--no-proxy-headers --no-server-header
+    --no-date-header --limit-concurrency 100`` (#295).
     """
     if "app" not in _APP_HOLDER:
         with _app_lock:
             if "app" not in _APP_HOLDER:
-                _require_valid_env_mode()
+                _require_hardened_launch(_require_valid_env_mode())
                 _APP_HOLDER["app"] = create_app()
     return _APP_HOLDER["app"]
+
+
+def _require_hardened_launch(env_mode: str) -> None:
+    """Refuse la fabrique nue en production (code 2, message actionnable)."""
+    if (
+        env_mode not in _PRODUCTION_ENV_MODES
+        or _launched_by_run_server.get()
+        or os.environ.get("HEIMDALL_VAULT_EXTERNAL_TLS", "").strip() == "1"
+    ):
+        return
+    print(  # noqa: T201
+        "Erreur : en production, lancer `heimdall vault serve`. Derrière un proxy TLS, "
+        "confirmer avec HEIMDALL_VAULT_EXTERNAL_TLS=1 et les options uvicorn de "
+        "docs/contracts/vault-api.md.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 def _require_valid_env_mode() -> str:
@@ -2245,6 +2273,7 @@ def run_server() -> None:
             "HEIMDALL_VAULT_SSL_CERTFILE et HEIMDALL_VAULT_SSL_KEYFILE. "
             "Le HTTP en clair reste réservé au développement local."
         )
+    _launched_by_run_server.set(True)
     uvicorn.run(
         get_app(),
         host=server_settings.host,

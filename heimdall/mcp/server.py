@@ -678,6 +678,18 @@ def _absent_or_internal(error: OSError) -> ToolFailure:
     return errors.ToolFailure("INTERNAL")
 
 
+def _protection_flags() -> int:
+    """``O_NOFOLLOW`` et ``O_CLOEXEC`` ; refus explicite si le premier manque (#296).
+
+    Remplacer le drapeau absent par 0 suivrait un lien substitué sans le dire.
+    """
+    nofollow: int | None = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        logger.error("lecture refusee : plateforme sans O_NOFOLLOW")
+        raise errors.ToolFailure("INTERNAL")
+    return nofollow | getattr(os, "O_CLOEXEC", 0)
+
+
 def _read_extract(absolute: Path, start_line: int, max_lines: int) -> tuple[list[str], int, bool]:
     """Lit les lignes demandées, ou lève le code d'erreur du contrat.
 
@@ -697,8 +709,9 @@ def _read_extract(absolute: Path, start_line: int, max_lines: int) -> tuple[list
         raise errors.ToolFailure("BINARY_FILE")
     if before.st_size > MAX_FILE_BYTES:
         raise errors.ToolFailure("TOO_LARGE")
+    protections = _protection_flags()
     try:
-        handle = os.open(absolute, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | _NONBLOCK)
+        handle = os.open(absolute, os.O_RDONLY | protections | _NONBLOCK)
     except OSError as error:
         # Supprimé entre `lstat` et `open` → `NOT_FOUND` ; le reste (lien
         # substitué, droits, panne) → `INTERNAL` (voir `_absent_or_internal`).

@@ -530,6 +530,16 @@ def _check_regular_file(path: Path) -> None:
         raise PermissionError("Chemin de base de données refusé : lien physique interdit")
 
 
+def _nofollow_flags() -> int:
+    """``O_NOFOLLOW`` exigé (jamais remplacé par 0) et ``O_CLOEXEC`` s'il existe."""
+    nofollow: int | None = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise RuntimeError(
+            "Environnement non supporté : O_NOFOLLOW requis pour refuser les liens symboliques."
+        )
+    return nofollow | getattr(os, "O_CLOEXEC", 0)
+
+
 def _harden_created_parents(missing_parents: list[Path]) -> None:
     """Durcit uniquement les répertoires effectivement créés par mkdir (POSIX).
 
@@ -550,7 +560,7 @@ def _harden_created_parents(missing_parents: list[Path]) -> None:
                 "Environnement non supporté : système POSIX requis pour sécuriser les répertoires."
             )
         return
-    dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_DIRECTORY", 0)
+    dir_flags = os.O_RDONLY | _nofollow_flags() | getattr(os, "O_DIRECTORY", 0)
     for new_dir in missing_parents:
         try:
             dir_fd = os.open(new_dir, dir_flags)
@@ -691,7 +701,7 @@ def _connect_pinned_fd(path: Path) -> tuple[sqlite3.Connection, tuple[int, int]]
     Retourne la connexion et l'identité (st_dev, st_ino) du descripteur épinglé
     pour la re-vérification post-ouverture du chemin.
     """
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    flags = os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | _nofollow_flags()
     try:
         fd = os.open(path, flags, _SECURE_FILE_MODE)
     except OSError as exc:

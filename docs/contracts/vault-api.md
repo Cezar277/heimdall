@@ -373,7 +373,8 @@ Colonnes persistées : `occurred_at`, `key_id`, `key_fingerprint`, `project`,
   jamais la clé) et `key_fingerprint` est une **empreinte tronquée** de 16
   caractères hexadécimaux (HMAC calculé avec le pepper serveur) qui permet de
   corréler les accès d'une même clé, y compris pour une clé inconnue.
-- **Chaînage par hash** : `entry_hash = SHA-256(charge canonique JSON)` et
+- **Chaînage par hash** : `entry_hash = HMAC-SHA-256(charge canonique JSON)`, avec la
+  clé d'audit (SHA-256 seul en développement sans clé), et
   `previous_hash` référence l'événement précédent (`GENESIS` pour le premier).
   Modifier, insérer ou supprimer une ligne casse la chaîne ; `verify` localise
   la première ligne invalide. On parle de journal **résistant à l'altération**,
@@ -578,6 +579,16 @@ locale en développement ; le certificat doit porter le SAN IP `127.0.0.1` pour
 accepté, client sans confiance rejeté (aucun repli non vérifié), pas de
 downgrade en clair, TLS 1.3 observé. La révocation des clés API reste suivie
 séparément.
+
+La fabrique `heimdall.vault.app:get_app` ne peut vérifier ni TLS ni les options
+d'uvicorn : en production elle refuse de démarrer (code 2). Derrière un proxy qui
+termine TLS, le confirmer explicitement et reprendre les réglages de `run_server` :
+
+```sh
+HEIMDALL_VAULT_EXTERNAL_TLS=1 uvicorn --factory heimdall.vault.app:get_app \
+  --host 127.0.0.1 --workers 1 --no-proxy-headers --no-server-header \
+  --no-date-header --limit-concurrency 100
+```
 
 Cette règle porte sur les clés d'authentification du serveur ; le
 client doit conserver son credential dans un stockage local protégé pour
