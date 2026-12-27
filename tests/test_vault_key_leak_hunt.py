@@ -32,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Canaris volontairement factices : aucune valeur réelle, uniquement des
 # marqueurs uniques pour prouver l'absence de fuite dans les sorties.
-_MASTER_KEY = "leak-hunt-master-key-0123456789abcdef"  # noqa: S105
+_MASTER_KEY = "k7Wq2ZxN9vRt4LbM8sYd3HcF6gJp1TuE"  # noqa: S105
 _PEPPER = "leak-hunt-pepper-0123456789abcdef0123456789abcdef"  # noqa: S105
 _SECRET_VALUE = "CANARY_SECRET_VALUE_LEAK_HUNT_0123456789"  # noqa: S105
 
@@ -98,6 +98,8 @@ _SAFE_ATTRIBUTES = frozenset(
         "key_hash",
         "project_id",
         "created_at",
+        "scope",
+        "expires_at",
         "name",
         "path",
         "status",

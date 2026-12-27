@@ -73,6 +73,7 @@ import logging
 import os
 import re
 import unicodedata
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
@@ -122,6 +123,7 @@ from heimdall.vault.database import (
     validate_db_path,
 )
 from heimdall.vault.ratelimit import RateLimiter, SqliteRateLimiter
+from heimdall.vault.server_lock import VaultDbLock
 from heimdall.vault.store import (
     InMemorySecretStore,
     QuotaExceededError,
@@ -2049,12 +2051,25 @@ def create_app(
     docs_url = "/docs" if effective_settings.enable_docs else None
     openapi_url = "/openapi.json" if effective_settings.enable_docs else None
 
+    @asynccontextmanager
+    async def _vault_lifespan(vault_app: FastAPI) -> Any:
+        db_lock: VaultDbLock | None = None
+        if getattr(vault_app.state, "storage_backend", None) == "sqlite":
+            db_lock = VaultDbLock(vault_app.state.db_path, exclusive=False)
+            db_lock.acquire()
+        try:
+            yield
+        finally:
+            if db_lock is not None:
+                db_lock.release()
+
     app = FastAPI(
         title="Heimdall Vault API",
         version="1.0.0",
         docs_url=docs_url,
         redoc_url=None,
         openapi_url=openapi_url,
+        lifespan=_vault_lifespan,
     )
     # Ne jamais journaliser ni sérialiser ``app.state.settings`` : il porte la
     # clé maîtresse (durée de vie du processus) et le pepper d'authentification.

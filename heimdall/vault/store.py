@@ -75,6 +75,7 @@ from heimdall.vault.database import (
     validate_kek_version,
     validate_secret_page_bounds,
     validate_transition_list_limit,
+    write_gate,
 )
 from heimdall.vault.database import runtime_db_session as db_session
 from heimdall.vault.transitions import (
@@ -947,7 +948,7 @@ class SqliteSecretStore:
             raise ValueError("La valeur du secret ne peut pas être vide.")
         if b"\x00" in value_bytes:
             raise ValueError("Le caractère NUL est interdit dans la valeur du secret.")
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             # Verrou d'écriture inter-processus AVANT le comptage : le
             # quota et l'insertion forment une seule transaction atomique,
             # même entre workers partageant le fichier SQLite.
@@ -1246,7 +1247,7 @@ class SqliteSecretStore:
         await asyncio.to_thread(self._clear)
 
     def _clear(self) -> None:
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             delete_all_secrets(conn)
             conn.execute("DELETE FROM server_hmac_canary")
             _delete_all_secret_transitions(conn)
@@ -1256,7 +1257,7 @@ class SqliteSecretStore:
         return await asyncio.to_thread(self._delete, project, env, name)
 
     def _delete(self, project: str, env: str, name: str) -> bool:
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             return delete_secret(conn, project, env, name)
 
     async def list_page(self, project: str, limit: int, offset: int) -> list[dict[str, str]]:
@@ -1306,7 +1307,7 @@ class SqliteSecretStore:
         target_status: str,
         actor: str | None,
     ) -> dict[str, str] | None:
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             return transition_secret(
                 conn,
                 project,

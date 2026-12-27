@@ -419,7 +419,8 @@ class VaultSettingsMasterKeyTests(unittest.TestCase):
 
     def test_settings_reject_master_key_equal_to_pepper(self) -> None:
         """La validation refuse maître == pepper avant tout store injecté."""
-        shared_secret = "shared_master_key_and_pepper_" + "Q" * 8
+        # Valeur robuste : la collision doit être refusée, pas la faiblesse (#284).
+        shared_secret = "k9Qx7!vR2mZ8#pL4nW6^" + "bT1@yF5&jH3c"
         with self.assertRaises(ValidationError) as ctx:
             VaultSettings(
                 master_key=shared_secret,

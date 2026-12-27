@@ -42,6 +42,7 @@ from pathlib import Path
 from threading import Lock
 
 from heimdall.vault.database import runtime_db_session as db_session
+from heimdall.vault.database import write_gate
 
 _MAX_RETRY_AFTER_SECONDS: int = 3_600
 _MAX_TRACKED_BUCKETS: int = 100_000
@@ -480,7 +481,7 @@ class SqliteRateLimiter:
             ("anon_global", self._global_limit),
             (f"anon_peer:{peer}", self._per_peer),
         ]
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             return self._evaluate(conn, specs, self._clock())
 
@@ -542,7 +543,7 @@ class SqliteRateLimiter:
             per_project=self._per_project,
             global_limit=self._global_limit,
         )
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             return self._evaluate(conn, specs, self._clock())
 

@@ -45,7 +45,7 @@ def _generate_self_signed_cert(directory: Path) -> tuple[Path, Path]:
     """Génère un certificat autosigné avec le SAN IP 127.0.0.1 (IP, pas DNS)."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, _LOOPBACK)])
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     certificate = (
         x509.CertificateBuilder()
         .subject_name(name)

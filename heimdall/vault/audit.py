@@ -51,6 +51,7 @@ from heimdall.vault.database import (
     DatabaseUnavailableError,
     ensure_audit_state_columns,
     get_iso_timestamp,
+    write_gate,
 )
 from heimdall.vault.database import runtime_db_session as db_session
 
@@ -756,7 +757,7 @@ class SqliteAuditLog(AuditLog):
     def _prune_batched(self, stream: str) -> None:
         """Purge les excédents du flux par lots, chaque lot dans sa transaction."""
         while True:
-            with db_session(self._db_path) as conn:
+            with write_gate(self._db_path), db_session(self._db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 more = self._prune(conn, stream)
             if not more:
@@ -807,7 +808,7 @@ class SqliteAuditLog(AuditLog):
         safe_fingerprint = key_fingerprint(key_fingerprint_value)
         outcome = _outcome(status_code)
         occurred_at = get_iso_timestamp()
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             state = self._read_state(conn, stream)
             if state is None and self._hmac_key is not None and self._is_untouched(conn):
@@ -1014,7 +1015,7 @@ class SqliteAuditLog(AuditLog):
                 "'heimdall vault audit verify'."
             )
         total = 0
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             for stream in (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION):
                 invalid, last_id, last_hash, count = self._walk_stream(conn, stream)
@@ -1046,7 +1047,7 @@ class SqliteAuditLog(AuditLog):
         if not new_hmac_key:
             raise ValueError("nouvelle clé HMAC d'audit invalide.")
         resigned = 0
-        with db_session(self._db_path) as conn:
+        with write_gate(self._db_path), db_session(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             streams = (_AUDIT_STREAM_ACCESS, _AUDIT_STREAM_REJECTION)
             if not self._verdict([self._verify_stream(conn, name) for name in streams])[0]:
