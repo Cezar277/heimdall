@@ -13,7 +13,8 @@ Invariants :
 - une même valeur identique n'est produite qu'une fois par ligne, mais deux
   valeurs distinctes du même type restent deux Findings ;
 - la jointure de deux lignes pour un secret coupé est **bornée** à 4 Kio
-  (4096 octets UTF-8) et n'a lieu qu'entre lignes **contiguës** ;
+  (4096 octets UTF-8) ; seules des lignes vides ou des commentaires peuvent
+  séparer les deux lignes ;
 - les regex du registre sont linéaires et bornées (anti-ReDoS).
 """
 
@@ -46,6 +47,7 @@ from heimdall.scanner.signatures import (
     find_signature_matches,
     shift_spans,
 )
+from heimdall.scanner.tabular import MAX_SKIPPED_LINES, column_matches, next_content
 
 #: Plafond du nombre de Findings rendus en une passe (#29). Les bornes
 #: d'entrée ne suffisent pas : un dépôt adverse dense en candidats (un millier
@@ -168,6 +170,15 @@ class SignatureEngine:
         # brute n'y entre jamais : elle est hachée à la volée puis oubliée.
         seen: set[tuple[int, str, str]] = set()
         lines = cible.lignes()
+        # Un trou dans les numéros (diff) vaut une ligne vide : il ferme le tableau.
+        rows: list[str] = []
+        positions: list[int] = []
+        for index, (number, line) in enumerate(lines):
+            if index and number != lines[index - 1][0] + 1:
+                rows.append("")
+            positions.append(len(rows))
+            rows.append(line)
+        columns = column_matches(rows)
         preceding: tuple[SignatureMatch, ...] = ()
         for index, (line_number, line) in enumerate(lines):
             # Contrôle périodique intra-cible (cf. `deadline`) : sans lui, la
@@ -198,7 +209,7 @@ class SignatureEngine:
                     digest_kind=digest_kinds.get((match.start, match.start + len(match.value))),
                 )
             preceding = shift_spans(current_window, -len(line))
-            for match in current_window:
+            for match in (*current_window, *columns.get(positions[index], ())):
                 self._append(findings, seen, match, line_number, cible.path)
         return findings
 
@@ -208,22 +219,29 @@ class SignatureEngine:
         lines: tuple[tuple[int, str], ...],
         index: int,
     ) -> tuple[str, int] | None:
-        """Jointure bornée de deux lignes **contiguës**, pour un secret coupé.
+        """Jointure bornée d'une ligne et de la suivante, pour un secret coupé.
+
+        Les lignes vides et les commentaires sont sautés (:func:`next_content`).
 
         ``DiffTarget`` ne contient que les lignes *ajoutées* du diff : deux
         entrées voisines de la liste peuvent porter des numéros distants
         (12 puis 15). Les joindre fabriquerait une chaîne qui n'existe dans
         aucun fichier et attribuerait le Finding à la mauvaise ligne. La
-        jointure exige donc ``numéro_suivant == numéro_courant + 1``.
+        jointure exige donc des numéros qui se suivent sans trou.
 
         La borne est mesurée en octets UTF-8, conformément à la fenêtre de
         4 Kio documentée.
         """
-        if index + 1 >= len(lines):
-            return None
-        current_number, _current = lines[index]
-        following_number, following = lines[index + 1]
-        if following_number != current_number + 1:
+        first = lines[index][0]
+        near = [
+            text
+            for offset, (number, text) in enumerate(
+                lines[index + 1 : index + 1 + MAX_SKIPPED_LINES], start=1
+            )
+            if number == first + offset
+        ]
+        following = next_content(line, near)
+        if following is None:
             return None
         joined = line + following
         if len(joined) > MULTILINE_WINDOW:
@@ -308,7 +326,12 @@ class SignatureEngine:
             and match.source == "entropy"
         ):
             self._public_digest_warnings.append(
-                PublicDigestWarning(digest_kind, relative_path, line_number)
+                PublicDigestWarning(
+                    digest_kind,
+                    relative_path,
+                    line_number,
+                    snippet_hash=snippet_hash,
+                )
             )
 
     def _get_hasher(self) -> SnippetHasher:

@@ -70,6 +70,12 @@
       "default": 0,
       "description": "Nombre de findings ignorés par l'allowlist déterministe (#24)."
     },
+    "baseline_ignored": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 0,
+      "description": "Nombre de findings écartés par un fichier --baseline (émis uniquement lorsqu'une baseline supprime au moins un finding)."
+    },
     "traces": {
       "type": "array",
       "default": [],

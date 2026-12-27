@@ -44,17 +44,12 @@ import logging
 import os
 import re
 import stat
-import sys
+import tomllib
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
 
 from heimdall.scanner.errors import ScanError
 from heimdall.scanner.finding import MAX_TYPE_LENGTH, validate_relative_path

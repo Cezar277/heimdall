@@ -24,6 +24,15 @@ from heimdall.scanner.signatures.model import Rule, make_rule
 # Valeurs synthétiques : aucune clé émise, aucun appel fournisseur.
 _AWS_ACCESS_KEY_ID = "AKIA" + "IOSFODNN7EXAMPLE"
 _AWS_CREDENTIAL_EXAMPLE = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+_GCP_SA_EXAMPLE = (
+    '{"type": "service_account", "private_key": '
+    '"-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAA==\\n-----END PRIVATE KEY-----"}'
+)
+_AZURE_CONN_EXAMPLE = (
+    "DefaultEndpointsProtocol=https;AccountName=demoacct;AccountKey="
+    + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/=="
+    + ";EndpointSuffix=core.windows.net"
+)
 
 RULES: Final[tuple[Rule, ...]] = (
     make_rule(
@@ -64,5 +73,35 @@ RULES: Final[tuple[Rule, ...]] = (
         keywords=("aws_secret_access_key", "aws_secret_key", "secret_access_key"),
         positive=f'aws_secret_access_key = "{_AWS_CREDENTIAL_EXAMPLE}"',
         negative='aws_secret_access_key = "changeme"',
+    ),
+    make_rule(
+        id="gcp_service_account_private_key",
+        description=(
+            "Clé privée d'un JSON de compte de service GCP (champ private_key "
+            "portant un bloc PEM PRIVATE KEY, motif inspiré de Gitleaks MIT)."
+        ),
+        regex=(
+            r'"private_key"\s*:\s*"'
+            r'(?P<value>-----BEGIN[A-Z0-9 ]{0,32}PRIVATE KEY-----[^"\r\n]{16,8192})"'
+        ),
+        finding_type="pem",
+        keywords=("private_key",),
+        positive=_GCP_SA_EXAMPLE,
+        negative='{"type": "service_account", "project_id": "demo-only"}',
+    ),
+    make_rule(
+        id="azure_connection_string",
+        description=(
+            "Chaîne de connexion Azure (AccountKey / SharedAccessKey, "
+            "motif inspiré de Gitleaks MIT)."
+        ),
+        regex=(
+            r"(?i)(?:AccountKey|SharedAccessKey|SharedAccessSignature)="
+            r"(?P<value>[A-Za-z0-9+/=_%&-]{24,256})(?=[;\"'\s]|$)"
+        ),
+        finding_type="credential",
+        keywords=("accountkey=", "sharedaccesskey=", "sharedaccesssignature="),
+        positive=_AZURE_CONN_EXAMPLE,
+        negative="AccountKey=short",
     ),
 )

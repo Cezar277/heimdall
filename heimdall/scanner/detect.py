@@ -34,6 +34,7 @@ import stat
 import time
 from collections.abc import Callable, Iterable, Iterator
 from functools import partial
+from itertools import accumulate
 from pathlib import Path
 from typing import Final
 
@@ -75,6 +76,7 @@ from heimdall.scanner.signatures import (
     find_signature_matches,
     shift_spans,
 )
+from heimdall.scanner.tabular import MAX_SKIPPED_LINES, column_matches, next_content
 
 
 def _raise_walk_error(_error: OSError) -> None:
@@ -948,14 +950,19 @@ class Scanner:
         # identique, déjà émise sur la même ligne, est dédupliquée.
         seen: set[tuple[int, str, str]] = set()
         lines = text.splitlines()
+        # Analyse sur toutes les coupures, mais numéro de ligne Git : un saut de
+        # page ou un U+2028 ne doit pas décaler `fix` ni l'allowlist.
+        numbers = accumulate(
+            (piece.endswith("\n") for piece in text.splitlines(keepends=True)), initial=1
+        )
+        columns = column_matches(lines)
         preceding: tuple[SignatureMatch, ...] = ()
-        for index, line in enumerate(lines):
+        for index, (line, line_number) in enumerate(zip(lines, numbers, strict=False)):
             # Contrôle périodique **intra-fichier** : un seul fichier de
             # 1 Mio dense (beaucoup de lignes ou de matches) ne doit pas
             # ignorer la deadline globale du mode arbre.
             if index % 256 == 0 and deadline is not None and time.monotonic() > deadline:
                 raise ScanError(_SCAN_ERROR)
-            line_number = index + 1
             following = self._joined_window(line, lines, index, deadline=deadline)
             current_window = () if following is None else tuple(
                 match for match in find_signature_matches(following[0])
@@ -979,7 +986,7 @@ class Scanner:
             # Les deux fragments d'un jeton reconnu dans la fenêtre ne doivent
             # pas devenir des candidats entropie indépendants.
             preceding = shift_spans(current_window, -len(line))
-            for match in current_window:
+            for match in (*current_window, *columns.get(index, ())):
                 self._append(
                     findings,
                     seen,
@@ -998,9 +1005,9 @@ class Scanner:
         Au-delà de :data:`MULTILINE_WINDOW` octets, une affectation ou un
         jeton de longueur candidate refuse le scan au lieu d'être ignoré.
         """
-        if index + 1 >= len(lines):
+        following = next_content(line, lines[index + 1 : index + 1 + MAX_SKIPPED_LINES])
+        if following is None:
             return None
-        following = lines[index + 1]
         # Fenêtre en octets UTF-8 (doc 4 Kio), pas en caractères : l'écart
         # doc/implantation sur UTF-8 multioctets serait une borne contournable.
         if len((line + following).encode("utf-8")) > MULTILINE_WINDOW:
@@ -1066,7 +1073,12 @@ class Scanner:
             and match.source == "entropy"
         ):
             self._public_digest_warnings.append(
-                PublicDigestWarning(digest_kind, relative, line_number)
+                PublicDigestWarning(
+                    digest_kind,
+                    relative,
+                    line_number,
+                    snippet_hash=snippet_hash,
+                )
             )
 
 

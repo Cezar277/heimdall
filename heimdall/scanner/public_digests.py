@@ -22,6 +22,7 @@ _LABELS: Final[dict[PublicDigestKind, str]] = {
     "github_action": "SHA GitHub Actions",
 }
 _HEX64: Final[str] = r"[0-9a-fA-F]{64}"
+_SHA256_HEX_LEN: Final[int] = 64
 _HEX40: Final[str] = r"[0-9a-fA-F]{40}"
 _END: Final[str] = r"(?=$|[\"'\s,}])"
 
@@ -55,6 +56,7 @@ class PublicDigestWarning:
     kind: PublicDigestKind
     file: str
     line: int
+    snippet_hash: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in _LABELS:
@@ -65,6 +67,12 @@ class PublicDigestWarning:
             raise ValueError("chemin de digest public invalide") from None
         if type(self.line) is not int or self.line < 1:
             raise ValueError("numéro de ligne de digest public invalide")
+        if self.snippet_hash is not None and (
+            not isinstance(self.snippet_hash, str)
+            or len(self.snippet_hash) != _SHA256_HEX_LEN
+            or any(c not in "0123456789abcdef" for c in self.snippet_hash)
+        ):
+            raise ValueError("empreinte de digest public invalide")
 
     @property
     def label(self) -> str:

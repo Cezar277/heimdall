@@ -6,7 +6,7 @@ import math
 import re
 import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import accumulate
 
@@ -20,6 +20,28 @@ SHORT_TOKEN_MIN = 20
 SHORT_TOKEN_MAX = 22
 #: Début de fenêtre comparé à la précédente (le recouvrement est bien plus long).
 _WINDOW_PROBE = 64
+#: Reste de jeton trop court pour porter un secret à côté d'une signature.
+_AFFIX_MAX = 8
+_WORDS = re.compile(r"[_+/=-]*(?:(?:[a-z]{1,16}|[A-Z]{1,16}|[A-Z][a-z]{1,15})(?:[_+/=-]+|\Z))*")
+# Jetons de 23 à 39 caractères : `log2(24)` vaut 4,58, un tirage aléatoire reste
+# donc presque toujours sous 4,5 bits. Le seuil baisse seulement si le jeton n'a
+# pas l'aspect d'un identifiant fait de mots (`xmlSecKeyDataX509`).
+_RANDOM_MAX = 39
+_RANDOM_ADJUSTMENT = 0.5
+_RANDOM_MIN_DIGITS = 2
+_RANDOM_MAX_WORDS = 0.5
+# Préfixe d'intégrité SRI : la suite est une empreinte publique.
+_INTEGRITY = re.compile(r"sha(?:256|384|512)-")
+# Année, date ou numéro (`CVE-2021-39182`) : rarissime dans un tirage aléatoire.
+_NUMBER = re.compile(r"[0-9]{4}")
+_CAMEL_WORD = re.compile(r"[A-Z][a-z]{2,}|[a-z]{3,}|[A-Z]{4,}")
+# Clés en minuscules et chiffres (36 symboles) : même biais, plus marqué.
+_LOWER_TOKEN = re.compile(r"[a-z0-9]{24,64}")
+_LOWER_ADJUSTMENT = 0.8
+_LOWER_WORD = re.compile(r"[a-z]{5,}")
+_LOWER_DIGITS = (0.1, 0.5)
+# Une empreinte hexadécimale précédée d'une ou deux lettres reste une empreinte.
+_HEX_AFFIX = 2
 _SCAN_ERROR = "scan impossible : entrée non analysable"
 
 # Un caractère sentinelle au-delà du plafond : refus avant calcul d'entropie.
@@ -87,6 +109,17 @@ def _tokens(line: str, deadline: float | None) -> Iterator[re.Match[str]]:
         yield token
 
 
+def _only_affixes(parts: list[str]) -> bool:
+    """Vrai si aucun reste, une fois la signature retirée, ne peut être un secret.
+
+    Un reste acceptable est court, ou fait de mots séparés sans chiffre ni casse
+    mélangée (``prefixe_api_``, ``/segment/``).
+    """
+    return all(
+        len(part) < _AFFIX_MAX or _WORDS.fullmatch(part) is not None for part in parts
+    )
+
+
 class _SignatureSpans:
     """Positions des valeurs de signatures sur la ligne analysée (V-18, #289).
 
@@ -99,7 +132,7 @@ class _SignatureSpans:
     question coûte O(log n), même sur une ligne très dense.
     """
 
-    __slots__ = ("_max_ends", "_min_ends", "_spans", "_starts")
+    __slots__ = ("_max_ends", "_spans", "_starts")
 
     def __init__(self, signatures: tuple[SignatureMatch, ...]) -> None:
         spans = sorted(span for match in signatures for span in match.spans)
@@ -107,17 +140,33 @@ class _SignatureSpans:
         self._starts = [start for start, _end in spans]
         ends = [end for _start, end in spans]
         self._max_ends = list(accumulate(ends, max))
-        self._min_ends = list(accumulate(reversed(ends), min))[::-1]
 
     def cover(self, start: int, end: int) -> bool:
         """Vrai si une valeur de signature contient tout ``[start, end)``."""
         index = bisect_right(self._starts, start)
         return index > 0 and self._max_ends[index - 1] >= end
 
-    def lie_within(self, start: int, end: int) -> bool:
-        """Vrai si ``[start, end)`` contient toute une valeur de signature."""
-        index = bisect_left(self._starts, start)
-        return index < len(self._starts) and self._min_ends[index] <= end
+    def explains(self, line: str, span: tuple[int, int]) -> bool:
+        """Vrai si le jeton n'est qu'une signature entourée d'affixes anodins.
+
+        Contenir une signature ne suffit pas : un marqueur allowlisté collé à
+        une valeur aléatoire effacerait sinon tout le jeton (#289). Ce qui
+        dépasse des signatures doit être vide, un nom ou du remplissage.
+        """
+        start, end = span
+        first, last = bisect_left(self._starts, start), bisect_left(self._starts, end)
+        rest: list[str] = []
+        cursor = start
+        found = False
+        for value_start, value_end in self._spans[first:last]:
+            if value_end > end:
+                continue
+            found = True
+            if value_start > cursor:
+                rest.append(line[cursor:value_start])
+            cursor = max(cursor, value_end)
+        rest.append(line[cursor:end])
+        return found and _only_affixes(rest)
 
     def values_within(self, line: str, start: int, end: int) -> frozenset[str]:
         """Valeurs de signatures situées dans ``[start, end)``."""
@@ -155,6 +204,36 @@ def _window_copies(
             values = spans.values_within(line, start, end)
             copies.update((token.start(), values) for token in tokens[first:index])
     return copies
+
+
+def _word_share(pattern: re.Pattern[str], value: str) -> float:
+    return sum(len(word.group()) for word in pattern.finditer(value)) / len(value)
+
+
+def _random_adjustment(value: str) -> float:
+    """Baisse du seuil base64 pour un jeton court d'aspect aléatoire, sinon 0."""
+    digits = sum(char.isdigit() for char in value)
+    if digits < _RANDOM_MIN_DIGITS:
+        return 0.0
+    if _LOWER_TOKEN.fullmatch(value) is not None:
+        low, high = _LOWER_DIGITS
+        if (
+            low <= digits / len(value) <= high
+            and _HEX.fullmatch(value, _HEX_AFFIX) is None
+            and _word_share(_LOWER_WORD, value) < _RANDOM_MAX_WORDS
+        ):
+            return _LOWER_ADJUSTMENT
+        return 0.0
+    if (
+        SHORT_TOKEN_MAX < len(value) <= _RANDOM_MAX
+        and any(char.islower() for char in value)
+        and any(char.isupper() for char in value)
+        and _NUMBER.search(value) is None
+        and _INTEGRITY.match(value) is None
+        and _word_share(_CAMEL_WORD, value) < _RANDOM_MAX_WORDS
+    ):
+        return _RANDOM_ADJUSTMENT
+    return 0.0
 
 
 def _hex_matches(
@@ -234,9 +313,12 @@ def _entropy_matches(
             yield match
         if found_hex:
             continue
-        if spans.cover(*token.span()) or spans.lie_within(*token.span()):
+        if spans.cover(*token.span()) or spans.explains(line=token.string, span=token.span()):
             continue
-        if any(value in known or known in value for known in copies):
+        if any(
+            value in known or (known in value and _only_affixes(value.split(known)))
+            for known in copies
+        ):
             continue
         hexadecimal = _HEX.fullmatch(value) is not None or _UUID.fullmatch(value) is not None
         threshold = config.hex_threshold if hexadecimal else config.base64_threshold
@@ -246,6 +328,8 @@ def _entropy_matches(
             and any(char.isdigit() for char in value)
         ):
             threshold = max(0.0, threshold - config.short_token_adjustment)
+        elif not hexadecimal and config.short_token_adjustment > 0:
+            threshold = max(0.0, threshold - _random_adjustment(value))
         if shannon_entropy(value.encode("ascii")) >= threshold:
             yield SignatureMatch(
                 "high_entropy_hex" if hexadecimal else "high_entropy_base64",
@@ -254,6 +338,27 @@ def _entropy_matches(
                 token.start(),
                 source="entropy",
             )
+
+
+def entropy_spans(
+    text: str,
+    config: EntropyConfig = DEFAULT_ENTROPY_CONFIG,
+    *,
+    skip: Callable[[re.Match[str]], bool] = lambda _token: False,
+) -> Iterator[tuple[int, int]]:
+    """Bornes des jetons que le scanner signalerait par entropie seule.
+
+    Sert au masquage : ce que le scanner voit ne doit pas partir en clair. Un
+    jeton hors borne est ignoré ici, le masquage a ses propres règles pour lui.
+    """
+    tokens = [
+        token
+        for token in _TOKEN.finditer(text)
+        if config.min_length <= token.end() - token.start() <= MAX_TOKEN_LENGTH
+        and not skip(token)
+    ]
+    for match in _entropy_matches(tokens, config, (), None):
+        yield match.start, match.start + len(match.value)
 
 
 def find_entropy_matches(
