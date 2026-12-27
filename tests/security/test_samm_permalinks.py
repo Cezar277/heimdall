@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-FICHE = REPO / "docs" / "t22-samm.md"
+FICHE = REPO / "docs" / "internal" / "t22-samm.md"
 SCRIPT = REPO / "scripts" / "repin_samm.py"
 
 DEPOT_ATTENDU = ("Cezar277", "heimdall")
@@ -237,7 +237,7 @@ def test_the_repin_never_rewrites_a_permalink_to_a_symlink(tmp_path: Path) -> No
     assert f"blob/{sha}/cible.py" in reecrit
 
 
-FICHE_T84 = REPO / "docs" / "t84-t85-t86-samm.md"
+FICHE_T84 = REPO / "docs" / "internal" / "t84-t85-t86-samm.md"
 
 
 def test_t84_t85_t86_samm_permalinks_integrity_and_header_sync() -> None:
@@ -284,7 +284,7 @@ def test_t84_t85_t86_samm_permalinks_integrity_and_header_sync() -> None:
 
     # 3. Procédure de re-pin déclarée
     assert "scripts/repin_samm.py" in texte
-    assert "--fiche docs/t84-t85-t86-samm.md" in texte
+    assert "--fiche docs/internal/t84-t85-t86-samm.md" in texte
     assert "--sha" in texte
     assert "--check" in texte
 
@@ -326,9 +326,9 @@ def test_t84_t85_t86_samm_permalinks_integrity_and_header_sync() -> None:
 
 
 def test_t278_samm_permalinks_and_repin_procedure() -> None:
-    texte = (REPO / "docs" / "t278-samm.md").read_text(encoding="utf-8")
-    assert "scripts/repin_samm.py --sha <sha-final> --fiche docs/t278-samm.md" in texte
-    assert "scripts/repin_samm.py --check --fiche docs/t278-samm.md" in texte
+    texte = (REPO / "docs" / "internal" / "t278-samm.md").read_text(encoding="utf-8")
+    assert "scripts/repin_samm.py --sha <sha-final> --fiche docs/internal/t278-samm.md" in texte
+    assert "scripts/repin_samm.py --check --fiche docs/internal/t278-samm.md" in texte
     attendus = {
         "heimdall/cli/scan.py": {"_collect_diff", "_diff_blobs", "_scan_changes"},
         "heimdall/mcp/gitdiff.py": {"commits_in_range", "require_full_history"},
@@ -367,7 +367,7 @@ def test_t278_samm_permalinks_and_repin_procedure() -> None:
     assert not any(attendus.values())
 
 
-FICHE_T31 = REPO / "docs" / "t31-samm.md"
+FICHE_T31 = REPO / "docs" / "internal" / "t31-samm.md"
 
 
 def test_t31_samm_permalinks_integrity_and_header_sync() -> None:
@@ -406,7 +406,7 @@ def test_t31_samm_permalinks_integrity_and_header_sync() -> None:
 
     # 3. Procédure de re-pin déclarée
     assert "scripts/repin_samm.py" in texte
-    assert "--fiche docs/t31-samm.md" in texte
+    assert "--fiche docs/internal/t31-samm.md" in texte
     assert "--sha" in texte
     assert "--check" in texte
 
@@ -448,9 +448,9 @@ def test_t31_samm_permalinks_integrity_and_header_sync() -> None:
 
 
 def test_t276_samm_permalinks_and_repin_procedure() -> None:
-    texte = (REPO / "docs" / "t276-samm.md").read_text(encoding="utf-8")
-    assert "scripts/repin_samm.py --sha <sha-final> --fiche docs/t276-samm.md" in texte
-    assert "scripts/repin_samm.py --check --fiche docs/t276-samm.md" in texte
+    texte = (REPO / "docs" / "internal" / "t276-samm.md").read_text(encoding="utf-8")
+    assert "scripts/repin_samm.py --sha <sha-final> --fiche docs/internal/t276-samm.md" in texte
+    assert "scripts/repin_samm.py --check --fiche docs/internal/t276-samm.md" in texte
 
     attendus = {
         ("heimdall/mcp/server.py", "is_forbidden_path"),
