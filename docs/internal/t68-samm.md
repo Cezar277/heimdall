@@ -97,7 +97,7 @@ refusé : Authentification de la donnée chiffrée échouée.
 | **Information disclosure** — oracle par le message d'erreur | Message générique unique, sans cause ni valeur claire | `heimdall/vault/crypto.py:306` |
 | Fail-closed (DoD) | Aucune valeur n'est renvoyée sur altération : l'exception remonte | `tests/test_vault_falsification.py` (4 tests, `assertRaises`) |
 | Confinement crypto (#17) | Aucun import de `cryptography` dans le test ; seule la façade `VaultCipher` est exercée | `tests/test_crypto_confinement.py` (garde AST, inchangé) |
-| Nonce unique (#67) | Hors périmètre de ce ticket ; le vecteur figé reste valide car le format `nonce ‖ ciphertext ‖ tag` ne change pas | `docs/t67-samm.md` |
+| Nonce unique (#67) | Hors périmètre de ce ticket ; le vecteur figé reste valide car le format `nonce ‖ ciphertext ‖ tag` ne change pas | `docs/internal/t67-samm.md` |
 
 ## 5. Résultats locaux
 

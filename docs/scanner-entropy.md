@@ -15,11 +15,18 @@ l'entropie par caractère est identique à l'entropie par octet du contrat.
 E-02 (#230) : pour un jeton non hexadécimal de 20 à 22 caractères portant
 minuscules, majuscules et chiffres, le seuil base64 effectif est diminué de
 `short_token_adjustment` (plancher zéro). Au défaut : 3,85 bits. Cela corrige
-le biais des petits échantillons : `log2(20) < 4,5`. Les autres longueurs et
-l'hexadécimal conservent leurs seuils. La correction peut être désactivée
+le biais des petits échantillons : `log2(20) < 4,5`. Même biais
+de 23 à 39 caractères (`log2(24) = 4,58`) : le seuil y est diminué de 0,5 bit si
+le jeton mêle les trois classes, porte au moins deux chiffres et n'est pas fait
+de mots (moins de 50 % de ses caractères), ce qui écarte `xmlSecKeyDataX509`,
+et n'a pas quatre chiffres de suite (`CVE-2021-39182`).
+Une suite de 24 à 64 minuscules et chiffres, ni hexadécimale ni faite de mots,
+bénéficie de 0,8 bit. Sur des tirages uniformes, la détection sans aucun nom
+devant passe d'environ 5 % à 70 % à 24 caractères et de 70 % à 90 % à 32.
+Les autres longueurs et l'hexadécimal conservent leurs seuils. La correction peut être désactivée
 avec `short_token_adjustment=0` ; un seuil base64 de 6 reste trop élevé
 pour ces petits échantillons même avec la correction. Ce filet peut produire
-des faux positifs et manquer des jetons ; voir le [corpus E-02](t230-scanner-allowlist.md).
+des faux positifs et manquer des jetons ; voir le [corpus E-02](internal/t230-scanner-allowlist.md).
 
 Un seuil est inclusif. Les booléens, NaN et infinis sont refusés. Les valeurs
 hexadécimales sont classées avant les valeurs base64/base64url. Dans chaque
@@ -40,7 +47,7 @@ n'appelle ni les signatures ni Shannon pour une ligne de micro-jetons.
 Les deux moteurs utilisent `find_line_matches` : un même résultat de signatures
 est partagé entre la déduplication de l'entropie et les Findings regex.
 Chaque ligne courante n'est donc analysée qu'une fois par les signatures,
-même sans candidat entropie. Chaque fenêtre de deux lignes contiguës est
+même sans candidat entropie. Chaque fenêtre de deux lignes jointes est
 également analysée une fois, puis son résultat est réutilisé pour dédupliquer
 l'entropie des deux fragments concernés. La fenêtre est calculée avant la
 ligne courante afin d'éviter de signaler le premier fragment comme jeton court.
@@ -185,7 +192,7 @@ T21 ; ses quatre faux négatifs et les métriques ci-dessus restent distincts.
 Les tests sont dans `tests/test_scanner_entropy.py`,
 `tests/test_scanner_detect.py`, `tests/test_scanner_signatures.py` et
 `tests/test_cli_scan.py`. Les preuves module + ligne sont archivées dans
-`t23-samm.md`.
+`internal/t23-samm.md`.
 
 Les imports directs valident également `preceding_matches` (tuple de
 `SignatureMatch`) et `deadline` (nombre fini, hors booléens). Les deux

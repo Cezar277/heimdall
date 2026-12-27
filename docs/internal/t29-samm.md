@@ -352,7 +352,7 @@ par candidat désactivé) : chacun est attrapé par au moins un test.
 ## Correctifs de la dix-septième revue (run 40220479006, APPROVE WITH COMMENTS)
 
 Les liens de cette passe seront re-pinnés sur le SHA final du squash/merge
-avec `python scripts/repin_samm.py --sha <sha-squash> --fiche docs/t29-samm.md`,
+avec `python scripts/repin_samm.py --sha <sha-squash> --fiche docs/internal/t29-samm.md`,
 puis contrôlés par `--check` (script confiné et atomique, cf.
 `tests/security/test_samm_permalinks.py`).
 

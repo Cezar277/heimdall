@@ -52,7 +52,7 @@ Le re-scan est volontairement sans allowlist : c'est un sur-ensemble ; seuls les
 findings conservés par la première passe doivent y figurer. Les deux moteurs
 partagent la configuration d'entropie par défaut et la même clé HMAC locale.
 
-Preuves et mapping SAMM : [t38-samm.md](t38-samm.md).
+Preuves et mapping SAMM : [internal/t38-samm.md](internal/t38-samm.md).
 
 Tests : `python -m pytest tests/test_cold_start.py`.
 Sous Windows, si Git n'est pas dans `os.defpath`, le produit refuse de prendre
@@ -197,7 +197,7 @@ reste une décision humaine coordonnée avec l'équipe.
 
 Le rapport inclut `elapsed_seconds`, `commits_scanned`, `entries_scanned` et
 `bytes_scanned`. Les temps et pics mémoire mesurés sont consignés dans
-[t38-completion.md](t38-completion.md), avec les refus de sécurité rencontrés.
+[internal/t38-completion.md](internal/t38-completion.md), avec les refus de sécurité rencontrés.
 
 Tests complets de ce périmètre :
 

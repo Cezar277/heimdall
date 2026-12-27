@@ -173,5 +173,5 @@ analysées. Les exclusions Git/VCS restent celles du périmètre documenté.
 Voir [la politique utilisateur](scanner-tolerance.md).
 
 Après une fusion squash, re-pinner avec
-`python scripts/repin_samm.py --sha <SHA> --fiche docs/t229-samm.md`, puis
-vérifier avec `python scripts/repin_samm.py --check --fiche docs/t229-samm.md`.
+`python scripts/repin_samm.py --sha <SHA> --fiche docs/internal/t229-samm.md`, puis
+vérifier avec `python scripts/repin_samm.py --check --fiche docs/internal/t229-samm.md`.

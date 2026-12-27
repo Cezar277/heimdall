@@ -13,7 +13,7 @@ Code testé : tag `t41-audit` vérifié par `git rev-parse` = `49bb5ccce63a102e1
 | **#119** Dockerfile durci du Vault | [Dockerfile](https://github.com/Cezar277/heimdall/blob/49bb5ccce63a102e1f00a075f1cd6c83dfbe366e/Dockerfile#L12-L66), [.dockerignore](https://github.com/Cezar277/heimdall/blob/49bb5ccce63a102e1f00a075f1cd6c83dfbe366e/.dockerignore#L1-L40), [docker/healthcheck.py](https://github.com/Cezar277/heimdall/blob/49bb5ccce63a102e1f00a075f1cd6c83dfbe366e/docker/healthcheck.py#L21-L47), [requirements-runtime.lock](https://github.com/Cezar277/heimdall/blob/49bb5ccce63a102e1f00a075f1cd6c83dfbe366e/requirements-runtime.lock#L1-L5) | Build multi-étapes, `USER 10001:10001`, `HEALTHCHECK`, dépendances hashées, aucun secret dans l'image ; [tests/test_docker_assets.py](https://github.com/Cezar277/heimdall/blob/be3c8d2b23f555f5eecc05db109fb1bde7b6f699/tests/test_docker_assets.py#L51-L105) |
 | **#120** docker-compose | [docker-compose.yml](https://github.com/Cezar277/heimdall/blob/49bb5ccce63a102e1f00a075f1cd6c83dfbe366e/docker-compose.yml#L20-L52), [.env.example](https://github.com/Cezar277/heimdall/blob/49bb5ccce63a102e1f00a075f1cd6c83dfbe366e/.env.example#L1-L12) | `network_mode: host` (loopback), `read_only`, `cap_drop: ALL`, `no-new-privileges`, limites, volume `./data`, secrets TLS montés en lecture seule ; `docker compose config` valide ; [tests/test_docker_assets.py](https://github.com/Cezar277/heimdall/blob/be3c8d2b23f555f5eecc05db109fb1bde7b6f699/tests/test_docker_assets.py#L106-L174) |
 | **#121** Guide d'installation | [docs/install.md](https://github.com/Cezar277/heimdall/blob/be3c8d2b23f555f5eecc05db109fb1bde7b6f699/docs/install.md#L44-L395) | Procédure pas à pas testée : génération des secrets/TLS, `docker compose up`, health, clé API, secret, audit, premier scan ; [tests/test_docker_assets.py](https://github.com/Cezar277/heimdall/blob/be3c8d2b23f555f5eecc05db109fb1bde7b6f699/tests/test_docker_assets.py#L175-L226) |
-| **#122** Test à froid | [docs/t122-cold-test.md](https://github.com/Cezar277/heimdall/blob/be3c8d2b23f555f5eecc05db109fb1bde7b6f699/docs/t122-cold-test.md#L1-L78) | Protocole et résultats du test à froid ; validation par une personne externe à signer avant l'audit |
+| **#122** Test à froid | [docs/internal/t122-cold-test.md](https://github.com/Cezar277/heimdall/blob/be3c8d2b23f555f5eecc05db109fb1bde7b6f699/docs/internal/t122-cold-test.md#L1-L78) | Protocole et résultats du test à froid ; validation par une personne externe à signer avant l'audit |
 
 ## 2. Invariants de sécurité vérifiés
 
@@ -144,7 +144,7 @@ mypy heimdall tests/contracts/fastapi_contract_fixture.py scripts/regen_lock.py
 ```
 
 Les tests Docker sont **statiques** : ils ne nécessitent pas de démon Docker
-en CI. Le test à froid réel est archivé dans `docs/t122-cold-test.md`.
+en CI. Le test à froid réel est archivé dans `docs/internal/t122-cold-test.md`.
 
 ## 5. Limites connues
 
@@ -162,6 +162,6 @@ en CI. Le test à froid réel est archivé dans `docs/t122-cold-test.md`.
 
 Lors du merge de la PR #41 sur `main`, le commit mergé devient la révision auditée :
 1. Mettre à jour le SHA de checkout dans `docs/install.md` aux sections 2 et Mise à jour (`test "$(git rev-parse HEAD)" = "<SHA_MERGE>"`).
-2. Reporter ce SHA dans `docs/t41-samm.md:7` (la cohérence des pins entre `docs/install.md` et `docs/t41-samm.md` est garantie par `test_pins_coherence_between_guide_and_samm`).
+2. Reporter ce SHA dans `docs/internal/t41-samm.md:7` (la cohérence des pins entre `docs/install.md` et `docs/internal/t41-samm.md` est garantie par `test_pins_coherence_between_guide_and_samm`).
 3. Déplacer le tag `t41-audit` sur le commit de merge (`git tag -f t41-audit <SHA_MERGE>`).
-4. Consigner le SHA court (`git rev-parse --short HEAD`) dans `docs/t122-cold-test.md`.
+4. Consigner le SHA court (`git rev-parse --short HEAD`) dans `docs/internal/t122-cold-test.md`.

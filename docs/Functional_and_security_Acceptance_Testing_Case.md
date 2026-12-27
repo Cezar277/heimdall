@@ -55,7 +55,7 @@ Tous les cas ci-dessous ont été relevés le **2026-10-25**.
 
 Pour reproduire un groupe : `python -m pytest <sélecteurs> -q` depuis la racine
 avec les dépendances du projet. Les résultats archivés proviennent cependant
-de la suite complète, dans l'environnement décrit dans [t42-validation.md](t42-validation.md).
+de la suite complète, dans l'environnement décrit dans [internal/t42-validation.md](internal/t42-validation.md).
 
 | Cas | Sélecteurs pytest | Portée / limite |
 | --- | --- | --- |
@@ -90,7 +90,7 @@ dans les deux langages. Sur **all** : VP=12, FP=8, FN=4,
 précision 60 %, rappel 75 %. Les quatre positions manquées sont listées dans
 le JSON. Les 34 cas ne sont pas une mesure de qualité sur du code arbitraire.
 
-Cet échec est déjà documenté dans [T23](t23-samm.md) et figé par
+Cet échec est déjà documenté dans [T23](internal/t23-samm.md) et figé par
 `test_scanner_precision_and_recall_without_implicit_allowlist` : ce test
 **passe parce qu'il vérifie les comptes réels**, alors que le critère produit
 AC-07 **échoue**. Aucun seuil n'a été abaissé et aucune allowlist implicite
@@ -110,6 +110,6 @@ sont livrées ; l'acceptation globale du MVP reste **non acquise**.
 Chaque échec ou preuve manquante a un ticket de suivi et une action ci-dessus.
 Ne cocher ni « toutes les exigences produit passent », ni « CI distante verte »,
 ni « revue approuvée » à partir de cette validation locale.
-Le [suivi de revue et des conditions de fusion](t42-review.md) conserve AC-24
+Le [suivi de revue et des conditions de fusion](internal/t42-review.md) conserve AC-24
 ouvert tant que la CI distante, la revue D et le runner jetable ne sont pas
 tous attestés. Le lancement de `/ci` et son résultat sont consignés dans la PR.

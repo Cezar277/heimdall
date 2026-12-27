@@ -288,8 +288,7 @@ Tests complémentaires (même fichiers) : corpus d'obfuscations exigé
   pas à faire ignorer un fichier dont le contenu est majoritairement textuel
   (le refus est alors explicite) ; un secret coupé par un retour à la ligne
   est recherché dans une fenêtre multi-ligne bornée à 4 Kio, sur deux lignes
-  contiguës uniquement, les lignes vides intercalées (`\n\n`) sont hors
-  périmètre (limite documentée tickets #23/#24) ; la clé HMAC
+  au plus séparées par cinq lignes vides ou commentées ; la clé HMAC
   locale est durcie (fichier `0600`, propriétaire vérifié, parent `0700`,
   parent symlink refusé, `..` refusé) et son indisponibilité lève `ScanError`
   au lieu d'une clé éphémère.

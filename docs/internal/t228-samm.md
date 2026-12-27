@@ -53,7 +53,7 @@ python -m pytest tests/test_cli_scan.py tests/test_cli_scan_diff.py \
 # 545 passed, 750 subtests passed in 93.42s
 python -m pytest tests/security/test_samm_permalinks.py -o addopts= -q
 # 12 passed
-python scripts/repin_samm.py --check --fiche docs/t228-samm.md
+python scripts/repin_samm.py --check --fiche docs/internal/t228-samm.md
 # succès
 ```
 
@@ -81,7 +81,7 @@ humaine des exclusions en PR reste nécessaire. Les préfixes système Git ont
 été vérifiés par tests sous Linux, sans exécution native macOS ou Nix.
 Les permaliens du commit local seront accessibles sur GitHub après push.
 En cas de squash, re-pinner cette fiche sur le SHA final avec
-`scripts/repin_samm.py --sha <SHA> --fiche docs/t228-samm.md`, puis vérifier
+`scripts/repin_samm.py --sha <SHA> --fiche docs/internal/t228-samm.md`, puis vérifier
 avec `--check`.
 
 ## Durcissements après revue

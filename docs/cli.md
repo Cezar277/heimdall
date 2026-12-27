@@ -29,7 +29,7 @@ Références :
 - accès git confiné : [`heimdall/mcp/gitdiff.py`](../heimdall/mcp/gitdiff.py) ;
 - implémentation : [`heimdall/cli/scan.py`](../heimdall/cli/scan.py) (logique)
   et [`heimdall/cli/main.py`](../heimdall/cli/main.py) (codes de sortie) ;
-- preuves : [`docs/t29-samm.md`](t29-samm.md).
+- preuves : [`docs/internal/t29-samm.md`](internal/t29-samm.md).
 
 ## En une phrase
 
@@ -460,6 +460,10 @@ document si `count != len(findings)` (contrainte explicitée dans la
   l'historique déjà présent sur la cible et les autres références accessibles,
   compléter par `heimdall deep-scan --ci` (#108–#110). Le squash-merge
   évite de transférer les commits intermédiaires dans la cible.
+- **Messages de commit** : `--ci --diff` et `deep-scan` les analysent aussi. Le
+  finding porte le chemin `.git/COMMIT_EDITMSG` et le commit concerné. Une suite
+  hexadécimale seule y est ignorée (Git cite des SHA dans les reverts). `deep-scan`
+  analyse aussi les messages de tags annotés (`.git/TAG_EDITMSG`) et les `git notes`.
 - Un chemin de fichier doit être représentable dans le contrat
   [Finding v1](contracts/finding.md) : au-delà de **4096 caractères**, le
   scan est refusé (code 2), jamais un chemin tronqué. Un nom **non-UTF8**

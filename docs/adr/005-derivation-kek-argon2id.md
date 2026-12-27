@@ -171,14 +171,21 @@ en quelques essais. Une clé maîtresse doit remplir toutes ces conditions :
   bits (audit M-11) ;
 - au moins **80 bits estimés** (`MIN_MASTER_KEY_ESTIMATED_BITS`). Les suites de
   clavier AZERTY et QWERTY (dans les deux sens), les séquences alphabétiques et
-  numériques, les sous-chaînes répétées, une courte liste de mots courants et de
-  noms du produit, et les années ne coûtent que quelques bits chacun ; les
-  autres caractères coûtent `log2` de la taille de l'alphabet employé.
+  numériques, les sous-chaînes répétées, une liste de mots très courants
+  (français, anglais, noms du produit), les années et les dates complètes ne coûtent que quelques
+  bits chacun (6 pour un mot courant de 2 ou 3 lettres, 10 pour un plus long, 15 pour
+  une date), y compris avec les substitutions usuelles (`P@ssw0rd`). Un ou
+  deux séparateurs répétés entre les mots coûtent 1 bit. Un mot isolé absent de
+  la liste mais prononçable coûte au plus 21 bits. Le découpage retenu est le moins
+  coûteux. Une phrase construite (au moins deux mots grammaticaux comme « le » ou
+  « the », et un mot sur cinq) est plafonnée à 1,5 bit par caractère. Les autres caractères coûtent `log2` de la taille de l'alphabet employé.
 
 Les phrases de passe restent admises : la garde « phrase humaine » de la clé
 HMAC serveur n'est pas appliquée. Les clés de `generate_master_key()`,
-d'`openssl rand -base64 32` et les phrases de 6 mots tirés au hasard dépassent
-largement le seuil.
+d'`openssl rand -base64 32` et les phrases de 7 mots tirés au hasard dans une liste
+d'au moins 7 776 mots passent le seuil (moins de 0,1 % de refus sur 12 000 tirages). Avec 6 mots,
+soit 77,5 bits réels, environ 0,2 % des tirages sont refusés, quand presque tous les
+mots sont très courants : en tirer 7.
 
 **Alternative écartée :** `zxcvbn`, plus fin, ajouterait une dépendance et ses
 deux locks pour un contrôle exécuté sur une seule valeur.
@@ -253,4 +260,4 @@ nouvelle clé ([procédure](../install.md#clé-maîtresse-refusée-au-démarrage
   (`test_model_dump_never_contains_master_key_kek_or_pepper`) et le verrou de
   bout en bout sur `app.state.settings`
   (`test_app_state_settings_never_serializes_secrets`).
-- Fiche SAMM : [`docs/t262-samm.md`](../t262-samm.md).
+- Fiche SAMM : [`docs/internal/t262-samm.md`](../internal/t262-samm.md).

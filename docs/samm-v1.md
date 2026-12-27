@@ -13,7 +13,7 @@ Les liens épinglent le SHA **du code testé**, pas un nom de branche.
 
 La [matrice d'acceptation](Functional_and_security_Acceptance_Testing_Case.md)
 sépare les tests de régression verts du verdict produit : le seuil de précision
-reste en échec. Le [relevé d'exécution](t42-validation.md) archive commandes,
+reste en échec. Le [relevé d'exécution](internal/t42-validation.md) archive commandes,
 environnement, résultats et limites. Tous les contrôles du tableau sont datés
 **2026-10-25** ; les documents historiques gardent leur propre date.
 
@@ -68,20 +68,20 @@ sans réécrire le résultat de l'ancienne exécution.
 
 | Source historique | Périmètre et relecture actuelle |
 | --- | --- |
-| [t21-samm.md](t21-samm.md) | Oracle et tests écrits avant scanner ; xfail historique non transposable à la version courante (AC-06/07). |
-| [t22-samm.md](t22-samm.md) | Signatures et exclusions ; précision historique supersédée par T23 ; plage entropie corrigée (AC-03/07). |
-| [t23-samm.md](t23-samm.md) | Entropie et mesure honnête : 8 faux positifs connus, seuil de 90 % inchangé (AC-04/07). |
-| [t24-samm.md](t24-samm.md) | Allowlist explicite ; aucune suppression implicite des faux positifs dans la mesure (AC-05). |
-| [t255-samm.md](t255-samm.md) | Contrats et intégration TestClient ; assertions comportementales sur API réelle en mémoire (AC-13). |
-| [t29-samm.md](t29-samm.md) | Scan CI, anti-auto-attestation et codes de sortie ; pas de dialogue Y/N/E (AC-08/22). |
-| [t33-samm.md](t33-samm.md) | Journal durable et consultation ; limites du chaînage et raccordement au dialogue conservés (AC-12). |
-| [t34-samm.md](t34-samm.md) | Injection déterministe et MCP ; preuves avec modèle réel toujours ignorées (AC-11/20). |
-| [t35-samm.md](t35-samm.md) | Client, écritures atomiques et transport ; cible POSIX, pas une garantie Windows (AC-17). |
-| [t53-samm.md](t53-samm.md) | Contrat Scanner/Finding et validation des entrées (AC-03). |
-| [t54-samm.md](t54-samm.md) | Paquet de signatures et tests synthétiques (AC-03). |
-| [t64-samm.md](t64-samm.md) | Empreintes de clés API, révocation et autorisation projet (AC-14). |
-| [t67-samm.md](t67-samm.md) | AES-GCM nonce/AAD livré ; ne vaut pas gestion complète KEK/DEK par enveloppe (AC-16/25). |
-| [t68-samm.md](t68-samm.md) | Falsification de chaque octet, mauvais AAD/clé, formats invalides (AC-16). |
+| [internal/t21-samm.md](internal/t21-samm.md) | Oracle et tests écrits avant scanner ; xfail historique non transposable à la version courante (AC-06/07). |
+| [internal/t22-samm.md](internal/t22-samm.md) | Signatures et exclusions ; précision historique supersédée par T23 ; plage entropie corrigée (AC-03/07). |
+| [internal/t23-samm.md](internal/t23-samm.md) | Entropie et mesure honnête : 8 faux positifs connus, seuil de 90 % inchangé (AC-04/07). |
+| [internal/t24-samm.md](internal/t24-samm.md) | Allowlist explicite ; aucune suppression implicite des faux positifs dans la mesure (AC-05). |
+| [internal/t255-samm.md](internal/t255-samm.md) | Contrats et intégration TestClient ; assertions comportementales sur API réelle en mémoire (AC-13). |
+| [internal/t29-samm.md](internal/t29-samm.md) | Scan CI, anti-auto-attestation et codes de sortie ; pas de dialogue Y/N/E (AC-08/22). |
+| [internal/t33-samm.md](internal/t33-samm.md) | Journal durable et consultation ; limites du chaînage et raccordement au dialogue conservés (AC-12). |
+| [internal/t34-samm.md](internal/t34-samm.md) | Injection déterministe et MCP ; preuves avec modèle réel toujours ignorées (AC-11/20). |
+| [internal/t35-samm.md](internal/t35-samm.md) | Client, écritures atomiques et transport ; cible POSIX, pas une garantie Windows (AC-17). |
+| [internal/t53-samm.md](internal/t53-samm.md) | Contrat Scanner/Finding et validation des entrées (AC-03). |
+| [internal/t54-samm.md](internal/t54-samm.md) | Paquet de signatures et tests synthétiques (AC-03). |
+| [internal/t64-samm.md](internal/t64-samm.md) | Empreintes de clés API, révocation et autorisation projet (AC-14). |
+| [internal/t67-samm.md](internal/t67-samm.md) | AES-GCM nonce/AAD livré ; ne vaut pas gestion complète KEK/DEK par enveloppe (AC-16/25). |
+| [internal/t68-samm.md](internal/t68-samm.md) | Falsification de chaque octet, mauvais AAD/clé, formats invalides (AC-16). |
 
 Le [compte rendu machine](acceptance/samm-link-audit.json) conserve les comptes
 par fiche et l'empreinte de chaque source contrôlée. Vérification élémentaire
@@ -91,7 +91,7 @@ reproductible : `git show <SHA>:<module>`, puis vérifier que chaque ancre
 réutilisation comme preuve courante. Les liens relatifs et les liens PR/issues
 ne font pas partie des 744 permaliens de code.
 
-Cas T35 vérifié manuellement : `t35-samm.md` ne contient aucun lien HTTP(S),
+Cas T35 vérifié manuellement : `internal/t35-samm.md` ne contient aucun lien HTTP(S),
 seulement des références de modules, symboles et tests ; ses **0 occurrences**
 sont donc attendues. Le motif d'extraction est
 `https://github\.com/Cezar277/heimdall/blob/[^\s)<>]+`, puis la révision est

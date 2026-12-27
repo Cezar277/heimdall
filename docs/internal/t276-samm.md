@@ -13,8 +13,8 @@ Depuis la racine du dépôt sous Linux (ou WSL), remplacer `<sha-final>` par
 le SHA complet du commit issu de la fusion sur `main`.
 
 ```bash
-python scripts/repin_samm.py --sha <sha-final> --fiche docs/t276-samm.md
-python scripts/repin_samm.py --check --fiche docs/t276-samm.md
+python scripts/repin_samm.py --sha <sha-final> --fiche docs/internal/t276-samm.md
+python scripts/repin_samm.py --check --fiche docs/internal/t276-samm.md
 ```
 
 Le script conserve les ancres de ligne. Si le squash les a décalées, les

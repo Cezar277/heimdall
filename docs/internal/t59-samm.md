@@ -32,8 +32,8 @@ ci-dessous restent ceux de la révision `16d8371…`. Après une fusion par
 squash, re-pincer la fiche sur le SHA présent dans `main` :
 
 ```sh
-python scripts/repin_samm.py --fiche docs/t59-samm.md --sha <sha-final>
-python scripts/repin_samm.py --fiche docs/t59-samm.md --check
+python scripts/repin_samm.py --fiche docs/internal/t59-samm.md --sha <sha-final>
+python scripts/repin_samm.py --fiche docs/internal/t59-samm.md --check
 ```
 
 ## 1. Décision de sécurité (correctif du point HIGH #165)
@@ -187,7 +187,7 @@ texte, `--ci`, `--staged` et `--no-gitignore`.
   requises avant fusion.
 - Commentaire de ticket à publier : `Temps: 1h30` et lien de la PR.
 - Après fusion, re-pincer cette fiche sur le SHA de `main` avec
-  `scripts/repin_samm.py --fiche docs/t59-samm.md --sha <sha-final>` puis
+  `scripts/repin_samm.py --fiche docs/internal/t59-samm.md --sha <sha-final>` puis
   vérifier avec `--check`.
 - Aucun secret réel, même expiré, n'est présent dans le code ou les tests :
   les valeurs sont synthétiques (`AKIAIOSFODNN7EXAMPLE` pour AWS).

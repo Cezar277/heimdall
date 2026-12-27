@@ -16,7 +16,7 @@ Références :
   [Finding v1](contracts/finding.md) et
   [`schemas/finding.schema.json`](../schemas/finding.schema.json) ;
 - tests : [`tests/test_scanner_signatures.py`](../tests/test_scanner_signatures.py) ;
-- preuves SAMM : [t54-samm.md](t54-samm.md).
+- preuves SAMM : [internal/t54-samm.md](internal/t54-samm.md).
 
 ## En une phrase
 
@@ -49,7 +49,7 @@ Les cinq règles contextuelles couvrent les mots de passe d'URL, les en-têtes
 Authorization Basic/Bearer et les affectations sensibles à valeur doublement
 citée, simplement citée ou non citée. Les nouveaux types sont `service_token`,
 `url_credentials`, `authorization` et `credential` (Finding v1 inchangé).
-Voir [le périmètre E-02 et ses limites](t230-scanner-allowlist.md).
+Voir [le périmètre E-02 et ses limites](internal/t230-scanner-allowlist.md).
 
 **Pentest V-02 (#277)**. Les signatures d'affectation reconnaissent aussi
 `pass` et `passphrase` comme composants terminaux, notamment `DB_PASS`
@@ -174,7 +174,7 @@ reste sur le nom exact, jamais sur une sous-chaîne.
    valeurs distinctes du même type restent deux candidats. Le candidat garde
    les positions de toutes ses occurrences (`spans`), pour l'entropie.
 3. `SignatureEngine.analyser(cible)` analyse chaque ligne de la cible, puis
-   joint la ligne suivante **si elle est contiguë et si la somme fait au plus
+   joint la ligne suivante **(vides et commentaires sautés) si la somme fait au plus
    4 Kio (4096 octets UTF-8)** (voir ci-dessous).
 4. Chaque candidat devient un `Finding` #53 : `status="detecte"`,
    `source="regex"`, le type de la règle, l'entropie de Shannon du candidat et
@@ -200,6 +200,9 @@ deux lignes **dont les numéros se suivent**, dans une fenêtre **bornée à
   + 1`), aucune jointure n'est faite : une `DiffTarget` ne contient que les
   lignes *ajoutées* du diff, et joindre les lignes 12 et 15 fabriquerait une
   chaîne absente de tout fichier ;
+- les lignes vides et les commentaires (`#`, `//`) placés entre les deux sont
+  sautés, dans la limite de cinq lignes ; après une accolade ouvrante, une
+  ligne `default =` ou `value:` proche est préférée ;
 - une correspondance qui commence après la frontière appartient à la ligne
   suivante et est ignorée lors de la jointure, pour ne pas produire de doublon ;
 - le Finding est attribué à la ligne de **début** de la correspondance.
@@ -401,7 +404,10 @@ noms qu'elle reconnaît effectivement.
   détection par entropie seule (#23), documentée dans [scanner-entropy.md](scanner-entropy.md).
   `SignatureMatch.source` est typé `Literal["regex", "entropy"]` ; le nom
   d'une règle ne détermine jamais sa source.
-- Jointure limitée à deux lignes **contiguës** et 4096 octets UTF-8.
+- Jointure limitée à deux lignes et 4096 octets UTF-8 ; au plus cinq lignes
+  vides ou commentées sont sautées.
+- Tableaux (CSV, TSV, Markdown) : la colonne dont l'en-tête désigne un secret
+  est suivie jusqu'à la première ligne vide (`heimdall/scanner/tabular.py`).
 - PEM : seul l'en-tête `BEGIN … PRIVATE KEY` est reconnu ; le corps n'est pas
   parsé et un en-tête seul est signalé (c'est le signal utile).
 - Aucune validation auprès du fournisseur, aucun appel réseau, aucun checksum
@@ -437,7 +443,7 @@ noms qu'elle reconnaît effectivement.
    imbriqué ni de borne ouverte sur un contenu arbitraire.
 5. Lancer `pytest tests/test_scanner_signatures.py` : les exemples sont relus
    automatiquement, et la règle passe le test anti-ReDoS.
-6. Mettre à jour le tableau ci-dessus et la fiche [t54-samm.md](t54-samm.md).
+6. Mettre à jour le tableau ci-dessus et la fiche [internal/t54-samm.md](internal/t54-samm.md).
 
 ## Reproduire les preuves
 
@@ -454,4 +460,4 @@ Résultats locaux du 21 octobre 2026 (après les correctifs de relecture) :
 **160 passed** pour le fichier ciblé, **1271 passed, 1 xfailed** pour la suite
 complète (le `xfail` est celui de T21, qui attend le branchement réel du
 scanner #59). Les couples module + ligne et les permaliens sont dans
-[t54-samm.md](t54-samm.md).
+[internal/t54-samm.md](internal/t54-samm.md).

@@ -65,9 +65,9 @@ Lors du merge de la PR #31 sur `main`, les commits intermédiaires peuvent être
 Pour garantir la pérennité et la vérifiabilité des preuves SAMM sans aucun lien mort :
 1. Ré-épingler la fiche sur le SHA final :
    ```sh
-   python scripts/repin_samm.py --fiche docs/t31-samm.md --sha <sha-final>
+   python scripts/repin_samm.py --fiche docs/internal/t31-samm.md --sha <sha-final>
    ```
 2. Contrôler mécaniquement l'intégrité des permaliens :
    ```sh
-   python scripts/repin_samm.py --fiche docs/t31-samm.md --check
+   python scripts/repin_samm.py --fiche docs/internal/t31-samm.md --check
    ```

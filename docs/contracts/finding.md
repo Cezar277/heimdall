@@ -72,7 +72,7 @@ même si un ancien Finding indique `vaulte`, `rote` ou `faux_positif`.
 instantanés valides et invalides avec les motifs de rejet. Les empreintes sont
 des placeholders synthétiques ; aucune valeur de secret n'est incluse.
 
-Avec Python 3.10 ou supérieur, depuis la racine du dépôt :
+Avec Python 3.11 ou supérieur, depuis la racine du dépôt :
 
 ```powershell
 python -m venv .venv

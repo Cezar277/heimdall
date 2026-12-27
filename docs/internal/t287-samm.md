@@ -17,6 +17,6 @@ Si la fusion a décalé les lignes, ajuster les ancres avant de lancer les
 vérifications et de publier la fiche mise à jour.
 
 ```bash
-python scripts/repin_samm.py --sha <sha-final> --fiche docs/t287-samm.md
-python scripts/repin_samm.py --check --fiche docs/t287-samm.md
+python scripts/repin_samm.py --sha <sha-final> --fiche docs/internal/t287-samm.md
+python scripts/repin_samm.py --check --fiche docs/internal/t287-samm.md
 ```

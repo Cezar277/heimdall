@@ -82,9 +82,9 @@ Lors du merge de la PR #222 sur `main`, les commits intermédiaires peuvent êtr
 Pour garantir la pérennité et la vérifiabilité des preuves SAMM sans aucun lien mort :
 1. Ré-épingler la fiche sur le SHA final :
    ```sh
-   python scripts/repin_samm.py --fiche docs/t84-t85-t86-samm.md --sha <sha-final>
+   python scripts/repin_samm.py --fiche docs/internal/t84-t85-t86-samm.md --sha <sha-final>
    ```
 2. Contrôler mécaniquement l'intégrité des permaliens :
    ```sh
-   python scripts/repin_samm.py --fiche docs/t84-t85-t86-samm.md --check
+   python scripts/repin_samm.py --fiche docs/internal/t84-t85-t86-samm.md --check
    ```

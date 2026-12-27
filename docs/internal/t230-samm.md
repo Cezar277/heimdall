@@ -96,5 +96,5 @@ déclenchée et aucune fusion n'a été effectuée.
 Transcription : [acceptance/t230-validation.txt](acceptance/t230-validation.txt).
 
 Après une fusion squash, re-pinner avec
-`python scripts/repin_samm.py --sha <SHA> --fiche docs/t230-samm.md`, puis
-vérifier avec `python scripts/repin_samm.py --check --fiche docs/t230-samm.md`.
+`python scripts/repin_samm.py --sha <SHA> --fiche docs/internal/t230-samm.md`, puis
+vérifier avec `python scripts/repin_samm.py --check --fiche docs/internal/t230-samm.md`.

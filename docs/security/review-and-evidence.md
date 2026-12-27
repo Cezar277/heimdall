@@ -26,7 +26,7 @@ cochées automatiquement.
 
 ## Vérification documentaire reproductible
 
-Depuis la racine, Python 3.10 ou supérieur, sans dépendance ni réseau :
+Depuis la racine, Python 3.11 ou supérieur, sans dépendance ni réseau :
 
 ```sh
 python docs/security/check_model.py

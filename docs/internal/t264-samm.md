@@ -17,7 +17,7 @@ les tests qui prouvent la checklist ; elle ne remplace pas la revue de code.
 > le commit suivant : elle ne modifie que de la documentation, donc les plages
 > citées sont identiques au `HEAD` de la branche et vérifiables ligne à ligne.
 > Les permaliens épinglent la révision du code, pas le commit de documentation
-> qui archive cette fiche (convention de `docs/t262-samm.md`).
+> qui archive cette fiche (convention de `docs/internal/t262-samm.md`).
 
 | Exigence vérifiée | Implémentation (module + ligne) | Test et preuve permanente | Résultat local |
 |---|---|---|---|

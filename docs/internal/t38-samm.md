@@ -237,7 +237,7 @@ et [journaux anonymisés](https://github.com/Cezar277/heimdall/commit/c412c98c30
 
 ### Vérification du dernier retour de revue — 31 octobre 2026
 
-Les chemins de poste restants dans `docs/t38-completion.md` et ce document
+Les chemins de poste restants dans `docs/internal/t38-completion.md` et ce document
 sont anonymisés sous la forme `<venv>`.
 
 Les deux tests signalés comme manquants sont déjà présents dans le contenu

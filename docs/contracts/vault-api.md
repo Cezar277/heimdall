@@ -705,7 +705,7 @@ pas être utilisées pour contourner les codes ci-dessus.
 
 ## Vérifier le contrat
 
-Depuis la racine du dépôt, Python 3.10 ou supérieur, Node.js 22 ou 24+ (requis par Spectral 6.17.0) et npm/npx :
+Depuis la racine du dépôt, Python 3.11 ou supérieur, Node.js 22 ou 24+ (requis par Spectral 6.17.0) et npm/npx :
 
 Windows / PowerShell :
 

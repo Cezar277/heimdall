@@ -1,12 +1,19 @@
 # Audit sécurité et qualité — Heimdall
 
-> **Document de sécurité interne, versionné depuis le ticket #231.** Il liste des vulnérabilités,
-> dont certaines non corrigées : à manipuler et diffuser avec les précautions d'usage.
-> Le versionner est un choix assumé de traçabilité : il publie aussi les contournements
-> non corrigés par cette PR (notamment C-01, `git commit -a`, suivi dans
-> [#228](https://github.com/Cezar277/heimdall/issues/228)), qui restent documentés
-> ici pour être traités dans leurs tickets dédiés. La visibilité de ce document dans
-> le dépôt est assumée ; il ne contient que des valeurs manifestement synthétiques.
+> **Mise à jour de suivi (décembre 2026 — branche `feat/v1-readiness-improvements`).**
+> L'état des constats majeurs ci-dessous a évolué depuis le commit audité (`c35df09`) :
+> - **C-01 (`git commit -a` / `GIT_INDEX_FILE`)** : **CORRIGÉ** (ticket #228, `tests/test_hook_commit_index.py` et `docs/internal/t228-samm.md`).
+> - **E-01 (binaires, Latin-1, gros fichiers)** : **CORRIGÉ** (ticket #229, mode tolérant + rapport partiel `complete: false`, `docs/internal/t229-samm.md`).
+> - **E-02 (taux de détection des secrets)** : **CORRIGÉ & ÉTENDU** (ticket #230 + règles Gitleaks MIT pour OpenAI, Anthropic, SendGrid, Hugging Face, GCP SA, Azure, Slack webhooks, PyPI + benchmark CI `tests/test_secret_detection_benchmark.py` avec seuil ≥ 95 %).
+> - **E-03 (masquage avant LLM)** : **CORRIGÉ & UNIFIÉ** (`heimdall/mcp/masking.py` réutilise désormais directement `find_signature_matches` du scanner + tests de non-régression E-03).
+> - **E-05 (`opencode.json`)** : **RESTREINT** (permissions passées en lecture seule, `bash`/`edit`/`write`/`external_directory` refusés).
+> - **E-06 (`filelock 4.1.0` CVE / lock runtime)** : **CORRIGÉ** (Python ≥ 3.11 exigé, pin `filelock==4.1.0` retiré, `requirements-runtime.lock` resynchronisé).
+> - **M-08 (noms de variables stockage vs injection)** : **CORRIGÉ** (`is_dangerous_storage_env_var` découplée de `is_dangerous_exec_env_var` ; `AWS_PROFILE` et `AWS_REGION` autorisés au stockage `push`/`pull`).
+> - **M-09 (remédiation non branchée)** : **CORRIGÉ** (`heimdall fix` branché en Y/N, édition `E` non prise en charge).
+> - **F-08 (clés API sans expiration ni portée)** : **CORRIGÉ** (`--scope read|write|read_write` et `--expires-in` / `--expires-at` ajoutés).
+>
+> **Document de sécurité interne, versionné depuis le ticket #231.** Le corps ci-dessous
+> conserve la photographie initiale du commit `c35df09` pour traçabilité historique.
 
 - **Date** : 13 novembre 2026 — commit audité : `c35df09` (branche `main`)
 - **Périmètre lu** : `heimdall/` (Vault, CLI, MCP, LLM, scanner), `docker/`, `Dockerfile`, `docker-compose.yml`, `.github/workflows/`, fichiers de configuration et de verrouillage.

@@ -82,6 +82,13 @@ approuve la review. Les PR de forks ne sont pas lancées par `/ci` ;
 nouveau commit sur la branche (y compris « Update branch »), relancer `/ci`
 (ou ré-approuver) : le check doit être re-signalé.
 
+La CI scanne aussi les commits de la PR avec Heimdall (`scripts/ci_self_scan.py`).
+Un nouveau secret à format reconnu hors de `tests/`, ou un nom sensible avec sa
+valeur hors de `tests/`, `docs/` et `heimdall/`, la fait échouer ; les autres
+nouveautés sont listées en avertissement et restent à relire. Retirer la valeur
+au commit suivant ne suffit pas : il faut réécrire la branche et révoquer le secret.
+Le scanner et le script viennent de la branche de base, pas de la PR.
+
 ## 8. Règles de sécurité (non négociables)
 
 - Jamais de vrai secret dans le dépôt, même expiré. Les jeux de test utilisent des faux secrets clairement factices.

@@ -76,5 +76,5 @@ documents de preuve ont été actualisés.
 La CI n'a pas été déclenchée ; aucune fusion n'a été effectuée.
 
 Après une fusion squash, re-pinner avec
-`python scripts/repin_samm.py --sha <SHA> --fiche docs/t233-samm.md`, puis
-vérifier avec `python scripts/repin_samm.py --check --fiche docs/t233-samm.md`.
+`python scripts/repin_samm.py --sha <SHA> --fiche docs/internal/t233-samm.md`, puis
+vérifier avec `python scripts/repin_samm.py --check --fiche docs/internal/t233-samm.md`.
