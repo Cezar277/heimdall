@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -506,10 +507,10 @@ def test_github_action_composite_script_runs_with_default_empty_hmac_key(
     runner_temp = tmp_path / "runner_temp"
     venv_bin = runner_temp / "heimdall-venv" / "bin"
     venv_bin.mkdir(parents=True)
-    (venv_bin / "python").symlink_to(REPO_ROOT / ".venv/bin/python")
+    (venv_bin / "python").symlink_to(sys.executable)
     wrapper = venv_bin / "heimdall"
     wrapper.write_text(
-        f'#!/usr/bin/env bash\nexec "{REPO_ROOT / ".venv/bin/python"}" -m heimdall.cli.main "$@"\n',
+        f'#!/usr/bin/env bash\nexec "{sys.executable}" -m heimdall.cli.main "$@"\n',
         encoding="utf-8",
     )
     wrapper.chmod(0o755)

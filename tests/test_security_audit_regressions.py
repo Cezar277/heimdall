@@ -83,10 +83,10 @@ def _prepare_action_runner(tmp_path: Path) -> tuple[str, str, Path]:
     runner_temp = tmp_path / "runner_temp"
     venv_bin = runner_temp / "heimdall-venv" / "bin"
     venv_bin.mkdir(parents=True)
-    (venv_bin / "python").symlink_to(REPO_ROOT / ".venv/bin/python")
+    (venv_bin / "python").symlink_to(sys.executable)
     wrapper = venv_bin / "heimdall"
     wrapper.write_text(
-        f'#!/usr/bin/env bash\nexec "{REPO_ROOT / ".venv/bin/python"}" -m heimdall.cli.main "$@"\n',
+        f'#!/usr/bin/env bash\nexec "{sys.executable}" -m heimdall.cli.main "$@"\n',
         encoding="utf-8",
     )
     wrapper.chmod(0o755)
