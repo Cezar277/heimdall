@@ -1058,6 +1058,7 @@ RULES: Final[tuple[Rule, ...]] = (
         finding_type="credential",
         positive="julie:" + "FAKEonly42x",
         negative="branch:fix42login",
+        keywords=(":",),
     ),
     make_rule(
         id="context_account_pair",

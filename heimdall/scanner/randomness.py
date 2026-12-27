@@ -58,24 +58,26 @@ _CLASS_PAIRS: Final[tuple[tuple[float, ...], ...]] = (
 
 
 def _character_class(char: str) -> int:
-    if char.islower():
+    if "a" <= char <= "z":
         return 0
-    if char.isupper():
+    if "A" <= char <= "Z":
         return 1
-    return _DIGIT if char.isdigit() else _DIGIT + 1
+    return _DIGIT if "0" <= char <= "9" else _DIGIT + 1
 
 
 def pair_score(value: str) -> float:
-    """Score moyen par paire d'un jeton ASCII ; très négatif pour un tirage aléatoire."""
+    """Score moyen par paire ; très négatif pour un tirage aléatoire.
+
+    Un caractère hors ASCII compte comme un signe, jamais comme une lettre.
+    """
     if len(value) < _MIN_LENGTH:
         return 0.0
     classes = [_character_class(char) for char in value]
     total = 0.0
     for first, second in zip(classes, classes[1:], strict=False):
         total += _CLASS_PAIRS[first][second]
-    lowered = value.lower()
     for index in range(len(value) - 1):
         if classes[index] < _DIGIT and classes[index + 1] < _DIGIT:
-            row = _LETTER_PAIRS[ord(lowered[index]) - _FIRST]
-            total += (ord(row[ord(lowered[index + 1]) - _FIRST]) - _ZERO) / 2
+            row = _LETTER_PAIRS[ord(value[index].lower()) - _FIRST]
+            total += (ord(row[ord(value[index + 1].lower()) - _FIRST]) - _ZERO) / 2
     return total / (len(value) - 1)

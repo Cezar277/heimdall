@@ -2199,10 +2199,11 @@ def get_app() -> FastAPI:
     amont **et** qu'uvicorn reçoit ``--no-proxy-headers --no-server-header
     --no-date-header --limit-concurrency 100`` (#295).
     """
+    # Avant le cache : une application déjà construite ne dispense pas du contrôle.
+    _require_hardened_launch(_require_valid_env_mode())
     if "app" not in _APP_HOLDER:
         with _app_lock:
             if "app" not in _APP_HOLDER:
-                _require_hardened_launch(_require_valid_env_mode())
                 _APP_HOLDER["app"] = create_app()
     return _APP_HOLDER["app"]
 
@@ -2273,24 +2274,28 @@ def run_server() -> None:
             "HEIMDALL_VAULT_SSL_CERTFILE et HEIMDALL_VAULT_SSL_KEYFILE. "
             "Le HTTP en clair reste réservé au développement local."
         )
-    _launched_by_run_server.set(True)
-    uvicorn.run(
-        get_app(),
-        host=server_settings.host,
-        port=server_settings.port,
-        # Épinglé par défaut : le backend mémoire est strictement mono-processus.
-        # Le backend SQLite partage ses buckets (lot #63), mais workers>1 reste une
-        # décision d'exploitation explicite hors de ce lanceur minimal.
-        workers=1,
-        ssl_certfile=server_settings.ssl_certfile,
-        ssl_keyfile=server_settings.ssl_keyfile,
-        proxy_headers=False,
-        forwarded_allow_ips="",
-        server_header=False,
-        date_header=False,
-        limit_concurrency=_UVICORN_LIMIT_CONCURRENCY,
-        timeout_keep_alive=_UVICORN_TIMEOUT_KEEP_ALIVE,
-    )
+    # Remis à zéro même en cas d'échec : sinon la fabrique nue resterait autorisée ensuite.
+    launched = _launched_by_run_server.set(True)
+    try:
+        uvicorn.run(
+            get_app(),
+            host=server_settings.host,
+            port=server_settings.port,
+            # Épinglé par défaut : le backend mémoire est strictement mono-processus.
+            # Le backend SQLite partage ses buckets (lot #63), mais workers>1 reste une
+            # décision d'exploitation explicite hors de ce lanceur minimal.
+            workers=1,
+            ssl_certfile=server_settings.ssl_certfile,
+            ssl_keyfile=server_settings.ssl_keyfile,
+            proxy_headers=False,
+            forwarded_allow_ips="",
+            server_header=False,
+            date_header=False,
+            limit_concurrency=_UVICORN_LIMIT_CONCURRENCY,
+            timeout_keep_alive=_UVICORN_TIMEOUT_KEEP_ALIVE,
+        )
+    finally:
+        _launched_by_run_server.reset(launched)
 
 
 __all__ = [

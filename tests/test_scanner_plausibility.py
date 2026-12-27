@@ -16,6 +16,7 @@ from heimdall.scanner import FileTarget
 from heimdall.scanner.detect import find_line_matches
 from heimdall.scanner.detect import scan as scan_tree
 from heimdall.scanner.hashing import SnippetHasher
+from heimdall.scanner.randomness import pair_score
 from heimdall.scanner.signature_engine import SignatureEngine
 
 ORDINARY = Path(__file__).with_name("fixtures") / "ordinary_sensitive_lines.txt"
@@ -163,3 +164,8 @@ def test_random_tokens_are_almost_always_seen(template: str, length: int) -> Non
 )
 def test_identifiers_with_digits_are_not_random(name: str) -> None:
     assert not _found(f"voir {name} ici")
+
+
+@pytest.mark.parametrize("value", ["", "a", "éé", "Üa", "пароль42", "İstanbul", "aK2", "x²٣"])
+def test_pair_score_accepts_any_character(value: str) -> None:
+    assert isinstance(pair_score(value), float)
