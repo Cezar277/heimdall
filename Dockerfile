@@ -52,7 +52,14 @@ RUN groupadd --gid 10001 heimdall \
 
 # Uniquement le runtime Python et l'entrée CLI : pas d'outils de développement dans le PATH.
 COPY --from=builder /usr/local/lib/python3.15/site-packages /usr/local/lib/python3.15/site-packages
-RUN rm -rf /usr/local/lib/python3.15/site-packages/pip* /usr/local/lib/python3.15/site-packages/setuptools* /usr/local/lib/python3.15/site-packages/wheel* /usr/local/lib/python3.15/site-packages/_distutils_hack* /usr/local/bin/pip*
+# Bytecode précompilé (#333) : la racine est en lecture seule et l'image de base
+# n'en fournit aucun, même pour la bibliothèque standard ; Python recompilerait
+# tout à chaque démarrage et à chaque healthcheck. `unchecked-hash` : aucune date
+# dans les `.pyc` (build reproductible, `COPY` sans effet), l'image est immuable.
+# Écrit par root : le compte 10001 ne peut pas le modifier.
+RUN rm -rf /usr/local/lib/python3.15/site-packages/pip* /usr/local/lib/python3.15/site-packages/setuptools* /usr/local/lib/python3.15/site-packages/wheel* /usr/local/lib/python3.15/site-packages/_distutils_hack* /usr/local/bin/pip* \
+    && python -m compileall -q -j 0 --invalidation-mode unchecked-hash \
+        -x '/(idlelib|tkinter|turtledemo|pydoc_data|unittest|test)/' /usr/local/lib/python3.15
 COPY --from=builder /usr/local/bin/heimdall /usr/local/bin/heimdall
 COPY --chown=heimdall:heimdall docker/healthcheck.py /app/healthcheck.py
 COPY --chown=heimdall:heimdall docker/entrypoint.py /app/entrypoint.py

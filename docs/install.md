@@ -182,7 +182,8 @@ docker compose logs --tail=50 vault
 Le premier démarrage crée `data/vault.db` et applique les migrations
 additives. Le conteneur tourne en lecture seule (hors `data/` et `/tmp`),
 sans privilèges (`cap_drop: ALL`, `no-new-privileges`), avec un utilisateur
-non root.
+non root. Le bytecode Python est compilé pendant le build (#333) : modifier un
+`.py` dans un conteneur n'a donc aucun effet, il faut reconstruire l'image.
 
 ## 5. Vérifier la santé
 
