@@ -1,5 +1,11 @@
 # heimdall
 
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Heimdall : le Gjallarhorn, et les commandes heimdall init, scan et fix" width="656">
+</p>
+
+<p align="center"><sub><code>heimdall banner</code> l'anime dans votre terminal.</sub></p>
+
 Local-first DevSecOps sentry. Deterministic secret interception, local agentic remediation (MCP/Ollama), and encrypted on-premise vault synchronization.
 
 Heimdall est un outil **100 % local** (zéro trafic réseau à l'exécution) qui
@@ -89,6 +95,7 @@ utilisez exclusivement `python -m heimdall.vault.app` avec
 heimdall scan                                   # arbre de travail
 heimdall scan --staged                          # blobs indexés (hook)
 heimdall scan --ci --diff origin/main           # plage de commits en CI
+heimdall scan --jobs 2                          # limite les processus d'analyse (défaut : 4 au plus)
 heimdall scan --json                            # rapport JSON (heimdall.scan.v1)
 heimdall scan --format sarif > results.sarif    # SARIF 2.1.0 (GitHub Security)
 heimdall scan --write-baseline /chemin/externe/heimdall-baseline.json

@@ -5,6 +5,9 @@ from __future__ import annotations
 import io
 import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -156,3 +159,14 @@ def test_bridge_survives_float_rounding_at_the_end_of_the_intro() -> None:
             banner_scene.scene(stage, tick / 30, loop=True)
         for nudge in (-1e-16, 0.0, 1e-16, 1e-9):
             banner_scene._draw_bridge(stage, {}, nudge, 1.0)
+
+
+def test_readme_shows_the_current_banner() -> None:
+    """L'image du README est celle de `heimdall banner`, jamais une ancienne."""
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(root / "scripts/generate_banner_svg.py"), "--check"],
+        capture_output=True, text=True, check=False, env={"PYTHONPATH": str(root)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "docs/assets/banner.svg" in (root / "README.md").read_text(encoding="utf-8")
