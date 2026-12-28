@@ -480,6 +480,25 @@ lettres et chiffres : `context_session_cookie` (cookie de session) et
   et rend la valeur brute : c'est une surface sensible assumée, réservée au
   moteur et aux tests.
 
+## Filtre avant les regex (#327)
+
+Une ligne ordinaire ne concerne aucune règle : lancer toutes les regex dessus
+coûtait presque tout le temps d'un scan. Chaque règle a une **condition
+nécessaire**, des fragments sans lesquels sa regex ne peut pas aboutir (`akia`,
+`://`, un nom sensible et un guillemet…). Seules les règles dont la condition est
+remplie sont lancées, dans l'ordre du registre. La regex reste seule juge.
+
+- Les fragments ne sont **pas écrits à la main** : `scripts/generate_prefilter.py`
+  les déduit de l'arbre de la regex. Une partie non comprise ne donne aucune
+  condition, donc jamais un refus de trop.
+- L'empreinte de la regex accompagne sa condition. Une règle modifiée ou absente
+  de la table est **toujours lancée**, et un test demande de régénérer la table.
+- Casse et lettres trompeuses (`İ`, `ı`, `ſ`, `K` de Kelvin) sont ramenées aux
+  lettres que `(?i)` reconnaît. Un test parcourt tout Unicode.
+- Le filtre ne garde aucun texte : les mots déjà jugés d'un fichier sont oubliés
+  avec lui.
+- L'entropie n'est pas concernée : elle est calculée sur toutes les lignes.
+
 ## Ajouter ou modifier une règle
 
 1. Choisir le fichier de la famille concernée (ou en créer un et l'ajouter à
@@ -492,7 +511,9 @@ lettres et chiffres : `context_session_cookie` (cookie de session) et
    imbriqué ni de borne ouverte sur un contenu arbitraire.
 5. Lancer `pytest tests/test_scanner_signatures.py` : les exemples sont relus
    automatiquement, et la règle passe le test anti-ReDoS.
-6. Mettre à jour le tableau ci-dessus et la fiche [internal/t54-samm.md](internal/t54-samm.md).
+6. Lancer `python scripts/generate_prefilter.py` : la table des fragments
+   obligatoires est déduite de la regex (voir ci-dessous).
+7. Mettre à jour le tableau ci-dessus et la fiche [internal/t54-samm.md](internal/t54-samm.md).
 
 ## Reproduire les preuves
 

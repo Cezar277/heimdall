@@ -85,9 +85,11 @@ mais l'état Git du worktree (fichiers suivis et non suivis) est comparé avant
 et après : un fichier propre modifié entre les passes provoque `ScanError`.
 Pour un verdict opposable, figer le dépôt (checkout CI, worktree dédié) ou
 relancer le cold start.
-Les commits sont énumérés par lots de 128 ; un seul arbre et
-un seul blob sont lus à la fois. Cette variante de `rev-list` puis lecture
-des snapshots permet aussi d'associer les commits où le secret reste inchangé
+Les commits sont énumérés en un seul `rev-list`, puis un unique
+`git cat-file --batch` lit commits, arbres et blobs, un blob à la fois (#329).
+Un arbre Git est relu une seule fois, même partagé par mille commits. Un dossier
+inchangé, au même chemin et déjà parcouru sans résultat, est compté dans les
+limites sans être reparcouru (#332). Cette lecture des snapshots permet aussi d'associer les commits où le secret reste inchangé
 et de couvrir les merges, renommages et fichiers supprimés.
 
 Un même triplet type/empreinte HMAC/fichier produit un finding, avec la liste
