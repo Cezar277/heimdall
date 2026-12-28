@@ -7,6 +7,7 @@ import sys
 
 import pytest
 import typer
+from click import unstyle
 from typer.testing import CliRunner
 
 from heimdall.cli import main as main_module
@@ -66,7 +67,7 @@ def test_a_broken_late_import_is_a_tool_failure(name, monkeypatch):
 
 def test_help_lists_every_command_in_order():
     output = CliRunner().invoke(main_module.app, ["--help"], env={"COLUMNS": "120"}).output
-    lines = [line.strip("│ ").split(" ")[0] for line in output.splitlines()]
+    lines = [line.strip("│ ").split(" ")[0] for line in unstyle(output).splitlines()]
     shown = [word for word in lines if word in main_module._RootGroup.order]
     assert shown[: len(main_module._RootGroup.order)] == list(main_module._RootGroup.order)
 
