@@ -69,6 +69,7 @@ from heimdall.scanner.finding import Finding
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import FileTarget, _open_flags, _resolve_root
 from heimdall.scanner.interface import Scanner as TargetScanner
+from heimdall.scanner.parallel import MAX_JOBS, default_jobs
 from heimdall.scanner.policy import (
     ScanSkip,
     prepare_binary,
@@ -261,6 +262,7 @@ def collect(  # noqa: PLR0912, PLR0913 - explicit scan options
     skipped_files: list[str] | None = None,
     respect_gitignore: bool = True,
     strict: bool = True,
+    jobs: int | None = None,
 ) -> ScanReport:
     """Analyse ``root`` et rend ses Findings et traces d'allowlist (#24).
 
@@ -284,6 +286,9 @@ def collect(  # noqa: PLR0912, PLR0913 - explicit scan options
     (``max_file_bytes``, ``skipped_files``). La référence est validée puis
     résolue en SHA avant tout appel git ; un clone superficiel sans ancêtre
     commun est une erreur d'outillage (code 2), jamais un verdict propre.
+
+    ``jobs`` : processus d'analyse du mode arbre (#330), choisi selon la
+    machine si ``None``. Il ne change jamais le résultat.
 
     ``pushed`` est l'entrée standard d'un hook ``pre-push`` : les commits et
     tags envoyés, absents de tout distant connu, sont analysés avec
@@ -318,6 +323,8 @@ def collect(  # noqa: PLR0912, PLR0913 - explicit scan options
         raise ScanError("limite de fichier invalide")
     if not isinstance(respect_gitignore, bool):
         raise ScanError("politique d'exclusions Git invalide")
+    if jobs is not None and (type(jobs) is not int or not 1 <= jobs <= MAX_JOBS):
+        raise ScanError("nombre de processus invalide")
     try:
         if diff is not None:
             return _collect_diff(
@@ -340,6 +347,7 @@ def collect(  # noqa: PLR0912, PLR0913 - explicit scan options
             skipped_files=skipped_files,
             respect_gitignore=respect_gitignore,
             strict=strict,
+            jobs=jobs,
         )
     except ToolFailure:
         raise ScanError(_MSG_NOT_A_REPO) from None
@@ -623,6 +631,7 @@ def _collect_tree(  # noqa: PLR0913 - explicit scan options
     skipped_files: list[str] | None = None,
     respect_gitignore: bool = True,
     strict: bool = True,
+    jobs: int | None = None,
 ) -> ScanReport:
     """Scanne l'arbre de travail, en mode strict (#29) avec allowlist (#24).
 
@@ -696,6 +705,7 @@ def _collect_tree(  # noqa: PLR0913 - explicit scan options
         max_file_bytes=max_file_bytes,
         skipped_files=skipped_files,
         respect_gitignore=respect_gitignore,
+        jobs=default_jobs() if jobs is None else jobs,
     )
     skipped_before = len(skipped_files) if skipped_files is not None else 0
     findings = scanner.scan(deadline=deadline)
@@ -933,15 +943,16 @@ def _collect_staged(
     )
     skipped: list[ScanSkip] = []
     public_digest_warnings: list[PublicDigestWarning] = []
-    findings, traces, _, _ = _scan_changes(
-        access,
-        changes,
-        allowlist,
-        deadline,
-        strict=strict,
-        skipped=skipped,
-        public_digest_warnings=public_digest_warnings,
-    )
+    with access.object_reader():
+        findings, traces, _, _ = _scan_changes(
+            access,
+            changes,
+            allowlist,
+            deadline,
+            strict=strict,
+            skipped=skipped,
+            public_digest_warnings=public_digest_warnings,
+        )
     if set(access.staged_changes(timeout=_call_timeout(deadline))) != set(changes):
         # L'index a bougé pendant le scan : le snapshot analysé ne décrit
         # plus ce qui sera committé. Refus, pas de verdict périmé. La
@@ -1117,21 +1128,22 @@ def _scan_commits(  # noqa: PLR0913 - périmètre et politique explicites
 ) -> ScanReport:
     """Blobs et messages d'une liste de commits, plus les messages de tags."""
     by_change = _diff_blobs(access, commits, deadline)
-    messages = _scan_commit_messages(
-        access, tuple(commit for commit, _parents in commits), tags, allowlist, deadline
-    )
     skipped: list[ScanSkip] = []
     public_digest_warnings: list[PublicDigestWarning] = []
-    findings, traces, finding_commits, scanned = _scan_changes(
-        access,
-        tuple(by_change),
-        allowlist,
-        deadline,
-        strict=strict,
-        skipped=skipped,
-        public_digest_warnings=public_digest_warnings,
-        commit_by_change=by_change,
-    )
+    with access.object_reader():
+        messages = _scan_commit_messages(
+            access, tuple(commit for commit, _parents in commits), tags, allowlist, deadline
+        )
+        findings, traces, finding_commits, scanned = _scan_changes(
+            access,
+            tuple(by_change),
+            allowlist,
+            deadline,
+            strict=strict,
+            skipped=skipped,
+            public_digest_warnings=public_digest_warnings,
+            commit_by_change=by_change,
+        )
     findings.extend(finding for finding, _commit in messages)
     finding_commits += tuple(commit for _finding, commit in messages)
     if len(findings) > MAX_STAGED_FINDINGS:

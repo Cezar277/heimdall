@@ -22,7 +22,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal
 
-import httpx
 import typer
 
 from heimdall.cli.hook import HOOK_MARKER, HOOK_NAME, HOOK_NAMES
@@ -201,6 +200,8 @@ def _check_env_ignored(access: GitAccess) -> DoctorCheck:
 
 def _check_ollama() -> DoctorCheck:
     try:
+        import httpx  # noqa: PLC0415 - chargé pour ce seul contrôle (#328)
+
         with httpx.Client(trust_env=False, timeout=1.5) as client:
             resp = client.get(_OLLAMA_LOCAL_URL)
         if resp.status_code == _HTTP_OK:

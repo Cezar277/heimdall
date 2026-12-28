@@ -43,9 +43,8 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Annotated, Any, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
-import ollama
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, ValidationError
 
 from heimdall.mcp.prompts import (
@@ -57,6 +56,9 @@ from heimdall.mcp.prompts import (
     build_messages,
     fit_context,
 )
+
+if TYPE_CHECKING:
+    import ollama
 
 # Modèle par défaut : ADR-004 (292 Mo, seul panel à 10/10 secrets et 4/4
 # injections bloquées, 0,72 s/requête CPU). Le nom reste validé avant appel.
@@ -184,7 +186,7 @@ class Qualification:
             raise ValueError("etat incoherent : raison hors registre ferme")
 
 
-def _loopback_client() -> ollama.Client:
+def _loopback_client() -> "ollama.Client":
     """Client Ollama verrouillé sur la boucle locale.
 
     Trois verrous, pour que rien dans l'environnement ne puisse rediriger
@@ -197,6 +199,9 @@ def _loopback_client() -> ollama.Client:
 
     Le délai est borné : une panne devient une ``QualifyError`` explicite.
     """
+    # Chargé à la demande : seule une vraie qualification en a besoin (#328).
+    import ollama  # noqa: PLC0415
+
     return ollama.Client(
         host=OLLAMA_HOST,
         trust_env=False,

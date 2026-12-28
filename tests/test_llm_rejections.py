@@ -404,7 +404,7 @@ def test_scan_ci_keeps_findings_and_never_reads_rejections(
         pytest.fail("le scan CI ne doit jamais utiliser les rejets du LLM")
 
     monkeypatch.setattr(audit, "qualify_candidate", forbidden)
-    monkeypatch.setattr(cli_module, "RejectionJournal", forbidden)
+    monkeypatch.setattr(audit, "RejectionJournal", forbidden)
     result = CliRunner().invoke(app, ["scan", "--ci", "--json"])
     assert result.exit_code == 1
     assert json.loads(result.stdout)["findings"][0]["status"] == "detecte"

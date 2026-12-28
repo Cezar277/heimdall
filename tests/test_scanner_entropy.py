@@ -27,6 +27,7 @@ from heimdall.scanner.public_digests import public_digest_kinds
 from heimdall.scanner.signature_engine import SignatureEngine
 from heimdall.scanner.signatures import SignatureMatch
 from heimdall.scanner.signatures.model import ALLOWED_SECRET_TYPES
+from heimdall.scanner.signatures.prefilter import Prefilter
 
 
 def synthetic_value(alphabet: str) -> str:
@@ -434,6 +435,7 @@ def test_signature_id_entropy_does_not_control_source() -> None:
 def test_real_registry_rule_named_entropy_stays_regex(tmp_path: Path, monkeypatch) -> None:
     rule = replace(registry.RULES[0], id="entropy")
     monkeypatch.setattr(registry, "RULES", (rule,))
+    monkeypatch.setattr(registry, "_PREFILTER", Prefilter((rule,), {}))
     hasher = SnippetHasher(key=b"T" * 32)
     target = FileTarget("config.py", rule.positive_example)
     (tmp_path / target.path).write_text(target.text)
@@ -589,9 +591,9 @@ def test_signature_results_are_reused_for_lines_and_adjacent_windows(
     calls = []
     original = registry.find_signature_matches
 
-    def counted(line):
+    def counted(line, words=None):
         calls.append(line)
-        return original(line)
+        return original(line, words)
 
     for path in (
         "heimdall.scanner.entropy_detection.find_signature_matches",
@@ -611,14 +613,15 @@ def test_signature_results_are_reused_for_lines_and_adjacent_windows(
     assert [(f.line, f.type, f.source) for f in findings] == [
         (1, "aws", "regex"), (1, "credential", "regex"),
     ]
-    assert calls == [lines[0] + lines[1], lines[0], lines[1] + lines[2], lines[1], lines[2]]
+    # Aucun nom sensible dans `lines[1] + lines[2]` : le filtre évite les deux appels (#327).
+    assert calls == [lines[0] + lines[1], lines[0], lines[2]]
 
 
 def test_dense_line_checks_deadline_after_its_single_signature_scan(monkeypatch) -> None:
     now = 0.0
     signature_calls = 0
 
-    def signatures(line):
+    def signatures(line, words=None):
         nonlocal now, signature_calls
         signature_calls += 1
         now = 2.0

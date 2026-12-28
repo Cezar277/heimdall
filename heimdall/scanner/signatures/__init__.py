@@ -17,13 +17,16 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Final, Literal
 
+from heimdall.scanner.errors import ScanError
 from heimdall.scanner.lookalikes import drop_invisible, fold
 from heimdall.scanner.signatures.aws_cloud import RULES as AWS_CLOUD_RULES
 from heimdall.scanner.signatures.credentials import RULES as CREDENTIAL_RULES
 from heimdall.scanner.signatures.github_jwt import RULES as GITHUB_JWT_RULES
-from heimdall.scanner.signatures.model import Rule, RuleMatch, validate_rules
+from heimdall.scanner.signatures.model import BAD_LINE, Rule, RuleMatch, validate_rules
 from heimdall.scanner.signatures.pem import RULES as PEM_RULES
 from heimdall.scanner.signatures.plausibility import is_named_noise, is_nearby_noise
+from heimdall.scanner.signatures.prefilter import Prefilter, WordIndex, normalize
+from heimdall.scanner.signatures.prefilter_table import CONDITIONS
 from heimdall.scanner.signatures.service_tokens import RULES as SERVICE_TOKEN_RULES
 from heimdall.scanner.signatures.stripe_slack import (
     ROTATING_INNER_RULE_IDS,
@@ -45,6 +48,11 @@ FAMILIES: Final[tuple[tuple[str, tuple[Rule, ...]], ...]] = (
 #: Registre complet, validé au chargement (ids uniques, exemples conformes).
 RULES: Final[tuple[Rule, ...]] = validate_rules(
     tuple(rule for _family, rules in FAMILIES for rule in rules)
+)
+
+_PREFILTER: Final[Prefilter] = Prefilter(RULES, CONDITIONS)
+_ROTATING_INDEX: Final[int] = next(
+    index for index, rule in enumerate(RULES) if rule.id == ROTATING_RULE_ID
 )
 
 #: Alias historique du ticket #22 : une signature est une règle.
@@ -127,10 +135,7 @@ def _matches_rotatifs(line: str) -> tuple[RuleMatch, ...]:
     calculer une fois puis n'en garder que les bornes garde la neutralisation
     en O(1) par candidat.
     """
-    for rule in RULES:
-        if rule.id == ROTATING_RULE_ID:
-            return rule.matches(line)
-    return ()
+    return RULES[_ROTATING_INDEX].matches(line)
 
 
 #: Ligne qui commence par sa propre affectation (``NOM=``, ``"nom":``,
@@ -166,20 +171,34 @@ def crosses_into_own_assignment(match: SignatureMatch, boundary: int, joined: st
     return _OWN_ASSIGNMENT.match(joined, boundary) is not None
 
 
-def find_signature_matches(line: str) -> tuple[SignatureMatch, ...]:
+def may_have_signature(line: str, words: WordIndex | None = None) -> bool:
+    """Faux si aucune règle ne peut aboutir dans ``line`` ni dans un de ses morceaux.
+
+    Seule la présence de fragments est regardée (:meth:`Prefilter.possible`) : une
+    paire de lignes jointes sans candidat dispense d'analyser la première seule.
+    """
+    if not line.isascii():
+        line = fold(drop_invisible(line)[0])
+    return bool(_PREFILTER.possible(normalize(line), words))
+
+
+def find_signature_matches(
+    line: str, words: WordIndex | None = None
+) -> tuple[SignatureMatch, ...]:
     """Signatures d'une ligne, noms écrits avec des sosies compris.
 
-    Voir :func:`_find_in` ; bornes et valeurs se rapportent à ``line``.
+    Voir :func:`_find_in` ; bornes et valeurs se rapportent à ``line``. ``words`` :
+    mots déjà jugés du même fichier (:class:`Prefilter`), pour aller plus vite.
     """
     if not isinstance(line, str) or line.isascii():
-        return _find_in(line)
+        return _find_in(line, words)
     visible, positions = drop_invisible(line)
     folded = fold(visible)
     if folded == line:
-        return _find_in(line)
+        return _find_in(line, words)
     origin = positions if positions is not None else range(len(line) + 1)
     result = []
-    for match in _find_in(folded):
+    for match in _find_in(folded, words):
         spans = tuple((origin[start], origin[end - 1] + 1) for start, end in match.spans)
         result.append(
             replace(
@@ -210,7 +229,7 @@ def _is_noise(rule: Rule, match: RuleMatch, line: str) -> bool:
     return is_nearby_noise(value, line, span[0])
 
 
-def _find_in(line: str) -> tuple[SignatureMatch, ...]:
+def _find_in(line: str, words: WordIndex | None) -> tuple[SignatureMatch, ...]:
     """Signatures présentes dans une ligne, dédupliquées par (type, valeur).
 
     Une même valeur identique sur la même ligne n'est signalée qu'une fois ;
@@ -232,9 +251,14 @@ def _find_in(line: str) -> tuple[SignatureMatch, ...]:
        journaliser, les sérialiser ni les transmettre à un LLM. Le moteur les
        hache immédiatement et ne rend que des ``Finding`` sans valeur.
     """
-    rotatifs = _matches_rotatifs(line)
+    if not isinstance(line, str):
+        raise ScanError(BAD_LINE)
     if len(line.strip()) < _MIN_LINE:
         return ()
+    candidates = _PREFILTER.candidates(line, words)
+    if not candidates:
+        return ()
+    rotatifs = _matches_rotatifs(line) if _ROTATING_INDEX in candidates else ()
     # Bornes des formes rotatives **effectivement reconnues** : la
     # neutralisation ne teste pas le seul préfixe `xoxe.`, elle exige que la
     # charge complète (longueur et frontière avale) ait été reconnue.
@@ -243,7 +267,8 @@ def _find_in(line: str) -> tuple[SignatureMatch, ...]:
     # Une occurrence dédupliquée garde ses bornes : l'entropie doit savoir que
     # cette position-là est déjà couverte par une signature (#289).
     seen: dict[tuple[str, str], list[tuple[int, int]]] = {}
-    for rule in RULES:
+    for index in candidates:
+        rule = RULES[index]
         rule_matches = rotatifs if rule.id == ROTATING_RULE_ID else rule.matches(line)
         for match in rule_matches:
             if _is_noise(rule, match, line):

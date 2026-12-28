@@ -27,6 +27,7 @@ MCP_DOC = REPO / "docs" / "contracts" / "mcp-tools.md"
 FINDING_DOC = REPO / "docs" / "contracts" / "finding.md"
 MCP_SERVER = REPO / "heimdall" / "mcp" / "server.py"
 MCP_GITDIFF = REPO / "heimdall" / "mcp" / "gitdiff.py"
+MCP_GIT_OBJECTS = REPO / "heimdall" / "mcp" / "git_objects.py"
 CLI_MAIN = REPO / "heimdall" / "cli" / "main.py"
 CLI_SCAN = REPO / "heimdall" / "cli" / "scan.py"
 REQUIREMENTS = REPO / "docs" / "security" / "requirements.md"
@@ -519,6 +520,10 @@ def test_no_llm_in_ci() -> None:
     for path in (CLI_MAIN, CLI_SCAN, MCP_SERVER, MCP_GITDIFF):
         assert _os_usage_violations(path) == [], path.name
     assert _fixed_argv_violations(MCP_GITDIFF) == []
+    # #329 : seul le lecteur d'objets a une entrée, un tube dédié (jamais le
+    # canal JSON-RPC) ; argv reste une liste littérale, sans shell.
+    assert _fixed_argv_violations(MCP_GIT_OBJECTS) == ["subprocess.Popen(stdin-non-devnull)"]
+    assert "stdin=subprocess.PIPE" in MCP_GIT_OBJECTS.read_text(encoding="utf-8")
     req = REQUIREMENTS.read_text(encoding="utf-8")
     assert "REQ-SEC-02" in req
     assert "scan --ci" in req

@@ -14,11 +14,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import typer
 from typer import Exit
 from typer.testing import CliRunner
 
-from heimdall.cli.main import app
-from heimdall.cli.main import app as cli_app
+from heimdall.cli.main import _add_run, app
 from heimdall.cli.vault_client import (
     RUN_CONTEXT_SETTINGS,
     _filter_secrets,
@@ -1772,9 +1772,10 @@ class VaultRunCliTests(unittest.TestCase):
             RUN_CONTEXT_SETTINGS,
             {"allow_extra_args": True, "ignore_unknown_options": True},
         )
-        top_run = next(
-            c for c in cli_app.registered_commands if getattr(c, "name", None) == "run"
-        )
+        # `run` est déclarée à la demande (#328) : même fonction que la racine.
+        parent = typer.Typer()
+        _add_run(parent)
+        top_run = parent.registered_commands[0]
         vault_run_cmd = next(
             c for c in vault_app.registered_commands if getattr(c, "name", None) == "run"
         )

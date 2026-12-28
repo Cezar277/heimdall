@@ -45,8 +45,10 @@ from heimdall.scanner.signatures import (
     SignatureMatch,
     crosses_into_own_assignment,
     find_signature_matches,
+    may_have_signature,
     shift_spans,
 )
+from heimdall.scanner.signatures.prefilter import WordIndex
 from heimdall.scanner.tabular import MAX_SKIPPED_LINES, column_matches, next_content
 
 #: Plafond du nombre de Findings rendus en une passe (#29). Les bornes
@@ -180,6 +182,7 @@ class SignatureEngine:
             rows.append(line)
         columns = column_matches(rows, cible.path)
         preceding: tuple[SignatureMatch, ...] = ()
+        words: WordIndex = {}
         for index, (line_number, line) in enumerate(lines):
             # Contrôle périodique intra-cible (cf. `deadline`) : sans lui, la
             # deadline `--staged` n'est vue qu'après la fin du blob.
@@ -190,15 +193,21 @@ class SignatureEngine:
             ):
                 raise ScanError(_DEADLINE_ERROR)
             following = self._joined_window(line, lines, index)
-            current_window = () if following is None else tuple(
-                match for match in find_signature_matches(following[0])
+            cold = following is not None and not may_have_signature(following[0], words)
+            current_window = () if following is None or cold else tuple(
+                match for match in find_signature_matches(following[0], words)
                 if match.start < following[1]
                 and match.context_end <= following[1]
                 and not crosses_into_own_assignment(match, following[1], following[0])
             )
             digest_kinds = public_digest_kinds(line)
             for match in find_line_matches(
-                line, self._entropy_config, preceding + current_window, deadline=self._deadline
+                line,
+                self._entropy_config,
+                preceding + current_window,
+                deadline=self._deadline,
+                signature_free=cold,
+                words=words,
             ):
                 self._append(
                     findings,
