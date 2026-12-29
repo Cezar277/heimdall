@@ -18,6 +18,7 @@ vérifie ensuite avec ``coverage report``.
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 import re
 import subprocess  # nosec B404 - argv figés, jamais de shell
@@ -57,6 +58,8 @@ _SECONDS = {
     "test_hook_commit_index.py": 12.0,
 }
 _DEFAULT_SECONDS = 3.0
+_UNTIMED = "not chrono"
+_NO_TEST_SELECTED = 5
 #: Plusieurs lots par processus : un lot plus long que prévu est compensé.
 _BATCHES_PER_JOB = 3
 
@@ -88,8 +91,20 @@ def _part(value: str) -> tuple[int, int]:
 
 
 def _is_timed(path: Path) -> bool:
-    """Un fichier sans le mot ``chrono`` est lancé sans filtre : rien ne se perd."""
-    return "chrono" in path.read_text(encoding="utf-8")
+    """Vrai si un test ou une classe porte ``@pytest.mark.chrono``.
+
+    Un fichier sans ce décorateur est lancé sans filtre : rien ne se perd.
+    """
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (SyntaxError, ValueError):
+        return False  # pytest signalera l'erreur
+    return any(
+        ast.unparse(decorator) == "pytest.mark.chrono"
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for decorator in node.decorator_list
+    )
 
 
 def _run(files: Sequence[Path], data: Path, selection: str = "") -> tuple[int, str, float]:
@@ -109,7 +124,10 @@ def _run(files: Sequence[Path], data: Path, selection: str = "") -> tuple[int, s
         errors="replace",
         check=False,
     )
-    return done.returncode, done.stdout, time.monotonic() - start
+    code = done.returncode
+    if code == _NO_TEST_SELECTED and selection == _UNTIMED:
+        code = 0  # tous les tests du fichier sont chronométrés : ils passent ensuite
+    return code, done.stdout, time.monotonic() - start
 
 
 def _report(names: str, result: tuple[int, str, float]) -> bool:
@@ -136,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     timed = [path for path in parts[number - 1] if _is_timed(path)]
     plain = [path for path in parts[number - 1] if path not in timed]
     lots = [(lot, "") for lot in batches(plain, options.jobs * _BATCHES_PER_JOB)]
-    lots += [([path], "not chrono") for path in timed]
+    lots += [([path], _UNTIMED) for path in timed]
     lots.sort(key=lambda lot: -sum(map(_seconds, lot[0])))
     passed = []
     with tempfile.TemporaryDirectory(prefix="heimdall-tests-") as directory:

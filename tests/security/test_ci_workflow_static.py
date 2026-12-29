@@ -217,6 +217,10 @@ def test_la_suite_complete_est_lancee_en_parallele(tmp_path: Path) -> None:
     assert [path.name for path in ci_tests.test_files(tmp_path)] == ["b_test.py", "test_a.py"]
 
 
+_ONLY_TIMED = """import pytest
+@pytest.mark.chrono
+def test_a(): assert {timed}
+"""
 _TIMED = """import pytest
 def test_a(): assert {plain}
 @pytest.mark.chrono
@@ -234,6 +238,9 @@ def test_b(): assert {timed}
         (_TIMED.format(plain=1, timed=1), 0),
         (_TIMED.format(plain=0, timed=1), 1),
         (_TIMED.format(plain=1, timed=0), 1),
+        (_ONLY_TIMED.format(timed=1), 0),
+        (_ONLY_TIMED.format(timed=0), 1),
+        ("# ordre chronologique, @pytest.mark.chrono\ndef test_a(): pass", 0),
     ],
 )
 def test_un_lot_en_echec_fait_echouer_la_ci(tmp_path, monkeypatch, body, code) -> None:
@@ -242,6 +249,13 @@ def test_un_lot_en_echec_fait_echouer_la_ci(tmp_path, monkeypatch, body, code) -
     monkeypatch.setattr(ci_tests, "ROOT", tmp_path)
     monkeypatch.setenv("PYTHONPATH", str(REPO))
     assert ci_tests.main(["--jobs", "2"]) == code
+
+
+def test_seuls_les_vrais_tests_chronometres_sont_isoles() -> None:
+    """Un commentaire ou une chaîne qui cite le marqueur ne compte pas."""
+    timed = {path.name for path in ci_tests.test_files(REPO / "tests") if ci_tests._is_timed(path)}
+    assert "test_mcp_hardening.py" in timed
+    assert Path(__file__).name not in timed
 
 
 @pytest.mark.parametrize("part", ["0/3", "4/3", "1", "a/b", "1/0"])
