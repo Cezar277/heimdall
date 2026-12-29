@@ -12,6 +12,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
+import pytest
 from support import mcp_contract
 from support.fake_secrets import fake_pem_body, fake_token
 from support.git_repo import GitRepo
@@ -298,6 +299,7 @@ class DiffParserFuzzTests(unittest.TestCase):
                         self.assertIsInstance(number, int)
 
 
+@pytest.mark.chrono
 class MaskingPerformanceTests(unittest.TestCase):
     """Garde-fous temporels pour le masquage et la lecture de diff."""
 
@@ -469,6 +471,7 @@ class MaskingPerformanceTests(unittest.TestCase):
         self.assertIn("<REDACTED:github:", masked)
         self.assertEqual(count, 1)
 
+    @pytest.mark.chrono
     def test_many_files_parse_in_time(self) -> None:
         chunks = []
         for index in range(300):
@@ -485,6 +488,7 @@ class MaskingPerformanceTests(unittest.TestCase):
         self.assertTrue(truncated)
         self.assertLessEqual(len(entries), 200)
 
+    @pytest.mark.chrono
     def test_hostile_combined_hunk_header_is_fast_and_flagged(self) -> None:
         """Ligne `@@@ ` hostile de ~100 Ko : temps borné, `truncated`, pas de ReDoS.
 
@@ -505,6 +509,7 @@ class MaskingPerformanceTests(unittest.TestCase):
                 self.assertEqual(entries, [])
                 self.assertTrue(truncated)
 
+    @pytest.mark.chrono
     def test_sub_bound_hostile_combined_header_runs_the_regex_fast(self) -> None:
         """Sous la borne (400 car.), c'est la regex imbriquée qui tourne : rapide aussi.
 
@@ -540,6 +545,7 @@ class MaskingPerformanceTests(unittest.TestCase):
         self.assertFalse(truncated, "une valeur masquée ne doit plus être coupée")
         self.assertNotIn('SECRET = "aaa', cut)
 
+    @pytest.mark.chrono
     def test_fit_budget_with_200_files_is_bounded_in_time(self) -> None:
         """200 fichiers au plafond + max_bytes=1024 : borné en temps ET en taille.
 

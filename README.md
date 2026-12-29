@@ -130,6 +130,7 @@ paquets installés (aucun code source ni secret). Preuve :
 
 ```sh
 .venv/bin/python -m pytest
+.venv/bin/python scripts/ci_tests.py   # la même suite, un processus par cœur (CI)
 .venv/bin/python -m pytest tests/test_secret_detection_benchmark.py -q
 .venv/bin/ruff check heimdall tests scripts docker
 .venv/bin/mypy heimdall tests/contracts/fastapi_contract_fixture.py scripts docker

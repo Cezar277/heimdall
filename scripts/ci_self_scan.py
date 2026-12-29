@@ -65,7 +65,9 @@ def _findings(root: Path, env: dict[str, str], *options: str) -> list[dict[str, 
     argv = [sys.executable, "-m", "heimdall.cli.main", "scan", "--ci", "--json", *options, "."]
     done = _run(argv, root, env)
     if done.returncode not in (0, _FINDINGS):
-        raise SelfScanError(f"heimdall scan a rendu le code {done.returncode}")
+        # `cause :` est un message constant du code (voir `cli/diagnostics.py`).
+        cause = next((line for line in done.stderr.splitlines() if line.startswith("cause :")), "")
+        raise SelfScanError(f"heimdall scan a rendu le code {done.returncode} {cause}".rstrip())
     try:
         report = json.loads(done.stdout)
         findings = report["findings"]
@@ -87,6 +89,7 @@ def new_findings(root: Path, base: str) -> list[dict[str, Any]]:
         **os.environ,
         "HEIMDALL_SNIPPET_HMAC_KEY": secrets.token_hex(32),
         "PYTHONSAFEPATH": "1",
+        "HEIMDALL_DEBUG": "1",
     }
     with tempfile.TemporaryDirectory(prefix="heimdall-self-scan-") as directory:
         temporary = Path(directory).resolve()

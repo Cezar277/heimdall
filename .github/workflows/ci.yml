@@ -27,8 +27,8 @@ name: CI Security & Quality
 #
 # Séparation des privilèges (revue) : `checks: write` n'existe que dans
 # `resolve` et `report`, deux jobs courts qui n'exécutent
-# JAMAIS de code issu de la PR. Le job `test`, qui lui exécute le code de la
-# PR (checkout, install, tests), n'a que `contents: read` : un test ou un
+# JAMAIS de code issu de la PR. `checks`, `test` et `coverage`, qui eux exécutent
+# le code de la PR (checkout, install, tests), n'ont que `contents: read` : un test ou un
 # conftest malveillant ne peut ni lire un token privilégié ni forger le check
 # `CI (/ci)` qui protège `main`.
 
@@ -98,7 +98,7 @@ jobs:
               }
               // L'expression de job ne sait pas trim : ce filtre grossier ne
               // fait démarrer que ce job léger; seule la commande stricte ci-dessous
-              // peut autoriser le job `test`.
+              // peut autoriser les jobs suivants.
               const command = context.payload.comment.body.trim();
               if (!/^\/ci(?:$|\s)/.test(command)) {
                 core.notice('Commentaire ignoré : utiliser /ci seul ou suivi d’un espace/retour à la ligne.');
@@ -192,15 +192,15 @@ jobs:
             core.setOutput('check_sha', mergeSha);
             core.setOutput('check_id', String(checkId));
 
-  test:
-    name: Lint, Typecheck, Audit & Test
-    # Job « non fiable » : il exécute le code de la PR (hérite de la garde de
-    # confiance de `resolve` via needs). Aucun droit d'écriture ici, et aucun
-    # token privilégié n'est injecté dans ses steps.
+  # Les trois jobs suivants sont « non fiables » : ils exécutent le code de la PR
+  # (garde de confiance de `resolve` via needs). Aucun droit d'écriture, aucun
+  # token privilégié. Ils tournent en même temps, sur des machines séparées.
+  checks:
+    name: Secrets, lint, types et audit
     needs: resolve
     if: needs.resolve.outputs.run_tests == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read   # checkout uniquement
     steps:
@@ -208,8 +208,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Pour une PR : le commit de merge exact dont le check porte le
-          # statut. Sinon (push main, dispatch) : la ref du run.
-          ref: ${{ needs.resolve.outputs.checkout_ref || github.ref }}
+          # statut. Sinon (push main, dispatch) : le commit du run,
+          # le même pour tous les jobs.
+          ref: ${{ needs.resolve.outputs.checkout_ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -272,10 +273,129 @@ jobs:
       - name: Benchmark détection secrets (seuil >= 95 %)
         run: .venv-ci/bin/python -m pytest tests/test_secret_detection_benchmark.py -q
 
-      - name: Tests + couverture >= 85 %
-        run: >-
-          .venv-ci/bin/python -m pytest
-          --cov=heimdall --cov-branch --cov-report=term-missing --cov-fail-under=85
+      - name: Audit dépendances (pip-audit, exception réseau documentée README)
+        run: |
+          .venv-ci/bin/pip-audit --skip-editable
+          .venv-ci/bin/pip-audit --no-deps --disable-pip -r requirements-runtime.lock
+          .venv-ci/bin/pip-audit --no-deps --disable-pip -r tests/contracts/requirements.txt
+          .venv-ci/bin/pip-audit --no-deps --disable-pip -r tests/security/requirements.txt
+
+  test:
+    name: Tests ${{ matrix.part }}/3
+    needs: resolve
+    if: needs.resolve.outputs.run_tests == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read   # checkout uniquement
+    strategy:
+      fail-fast: false   # un échec n'en cache pas un autre
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Pour une PR : le commit de merge exact dont le check porte le
+          # statut. Sinon (push main, dispatch) : le commit du run,
+          # le même pour tous les jobs.
+          ref: ${{ needs.resolve.outputs.checkout_ref || github.sha }}
+          fetch-depth: 0   # des tests lisent l'historique
+          persist-credentials: false
+
+      - name: Vérifier que le code testé est bien le commit de merge du check
+        if: needs.resolve.outputs.has_pr == 'true'
+        env:
+          EXPECTED_SHA: ${{ needs.resolve.outputs.check_sha }}
+        run: |
+          tested="$(git rev-parse HEAD)"
+          if [ "$tested" != "$EXPECTED_SHA" ]; then
+            echo "::error::La PR a bougé pendant le lancement (HEAD=$tested, check=$EXPECTED_SHA). Relancez /ci."
+            exit 1
+          fi
+
+      - name: Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install (requirements.lock, hashes SHA-256)
+        run: |
+          rm -rf .venv-ci
+          python3 -m venv .venv-ci
+          .venv-ci/bin/pip install --require-hashes -r requirements.lock
+          .venv-ci/bin/pip install -e . --no-deps --no-build-isolation
+
+      # Chaque fichier de tests est dans une partie et une seule ; un processus
+      # par cœur du runner.
+      - name: Tests
+        env:
+          PART: ${{ matrix.part }}
+        run: .venv-ci/bin/python scripts/ci_tests.py --part "$PART/3"
+
+      - name: Couverture de cette partie
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: couverture-${{ matrix.part }}
+          path: .coverage
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  coverage:
+    name: Couverture
+    needs: [resolve, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read   # checkout uniquement
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Pour une PR : le commit de merge exact dont le check porte le
+          # statut. Sinon (push main, dispatch) : le commit du run,
+          # le même pour tous les jobs.
+          ref: ${{ needs.resolve.outputs.checkout_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Vérifier que le code testé est bien le commit de merge du check
+        if: needs.resolve.outputs.has_pr == 'true'
+        env:
+          EXPECTED_SHA: ${{ needs.resolve.outputs.check_sha }}
+        run: |
+          tested="$(git rev-parse HEAD)"
+          if [ "$tested" != "$EXPECTED_SHA" ]; then
+            echo "::error::La PR a bougé pendant le lancement (HEAD=$tested, check=$EXPECTED_SHA). Relancez /ci."
+            exit 1
+          fi
+
+      - name: Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install (requirements.lock, hashes SHA-256)
+        run: |
+          rm -rf .venv-ci
+          python3 -m venv .venv-ci
+          .venv-ci/bin/pip install --require-hashes -r requirements.lock
+          .venv-ci/bin/pip install -e . --no-deps --no-build-isolation
+
+      - name: Récupérer les trois couvertures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: couverture-*
+          path: couvertures
+
+      - name: Couverture >= 85 %
+        run: |
+          .venv-ci/bin/python -m coverage combine --quiet \
+            couvertures/couverture-1/.coverage \
+            couvertures/couverture-2/.coverage \
+            couvertures/couverture-3/.coverage
+          .venv-ci/bin/python -m coverage report --show-missing --fail-under=85
 
       - name: Couverture du Vault >= 70 %
         run: >-
@@ -295,18 +415,11 @@ jobs:
           --include="heimdall/mcp/*"
           --fail-under=70
 
-      - name: Audit dépendances (pip-audit, exception réseau documentée README)
-        run: |
-          .venv-ci/bin/pip-audit --skip-editable
-          .venv-ci/bin/pip-audit --no-deps --disable-pip -r requirements-runtime.lock
-          .venv-ci/bin/pip-audit --no-deps --disable-pip -r tests/contracts/requirements.txt
-          .venv-ci/bin/pip-audit --no-deps --disable-pip -r tests/security/requirements.txt
-
   report:
     name: Clôture du check « CI (/ci) »
-    # Job de confiance, après coup : clôt le check selon le verdict réel du
-    # job `test`. Aucun checkout — il ne voit jamais le code de la PR.
-    needs: [resolve, test]
+    # Job de confiance, après coup : clôt le check selon le verdict réel des
+    # jobs non fiables. Aucun checkout — il ne voit jamais le code de la PR.
+    needs: [resolve, checks, test, coverage]
     if: ${{ always() && needs.resolve.outputs.has_pr == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -316,13 +429,16 @@ jobs:
       - name: Clôture du check « CI (/ci) » (verdict du job de test)
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          JOB_RESULT: ${{ needs.test.result }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
           CHECK_ID: ${{ needs.resolve.outputs.check_id }}
         with:
           script: |
+            // Vert seulement si TOUS les jobs le sont : un job sauté est un échec.
+            const results = process.env.RESULTS.split(' ');
             const conclusion =
-              process.env.JOB_RESULT === 'success' ? 'success' :
-              process.env.JOB_RESULT === 'cancelled' ? 'cancelled' : 'failure';
+              results.every(result => result === 'success') ? 'success' :
+              results.includes('cancelled') && !results.includes('failure') ? 'cancelled' :
+              'failure';
             await github.rest.checks.update({
               ...context.repo,
               check_run_id: Number(process.env.CHECK_ID),

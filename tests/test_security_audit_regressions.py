@@ -587,6 +587,7 @@ def test_doctor_never_executes_malicious_fsmonitor_in_repo(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.chrono
 def test_masking_netrc_and_cli_no_redos_on_100k_spaces() -> None:
     for payload in (
         "password" + " " * 100_000,

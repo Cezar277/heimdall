@@ -282,6 +282,7 @@ def test_contextual_secret_blocks_all_cli_scopes(repo: GitRepo, scope: str) -> N
     assert payload["findings"]
 
 
+@pytest.mark.chrono
 def test_adversarial_regex_parsing_remains_bounded() -> None:
     start = time.monotonic()
     for depth in range(1, 30):

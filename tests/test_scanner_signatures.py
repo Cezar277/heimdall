@@ -152,6 +152,7 @@ def test_v02_file_filter_preserves_slashes_in_literals() -> None:
     assert [match.value for match in find_signature_matches(f'PRIVATE_KEY="{value}"')] == [value]
 
 
+@pytest.mark.chrono
 def test_v02_contextual_signatures_scan_long_dotted_configuration() -> None:
     statement = 'app.section.setting = "ordinary-mode"; '
     prefix = statement * (HOSTILE_LENGTH // len(statement))
@@ -501,6 +502,7 @@ def test_rule_validation_refuses_invalid_metadata(field: str, value: object, mes
 
 
 @pytest.mark.parametrize("rule", RULES, ids=lambda rule: rule.id)
+@pytest.mark.chrono
 def test_each_rule_is_linear_on_a_100k_hostile_line(rule: Rule) -> None:
     """Chaque règle reste rapide sur une ligne piégée de 100 000 caractères.
 
@@ -619,6 +621,7 @@ _ANCHORED_HOSTILE_PREFIX: dict[str, str] = {
 
 
 @pytest.mark.parametrize("rule", RULES, ids=lambda rule: rule.id)
+@pytest.mark.chrono
 def test_each_rule_is_linear_on_an_anchored_100k_line(rule: Rule) -> None:
     """La borne tient même quand le payload commence par l'ancre de la règle.
 

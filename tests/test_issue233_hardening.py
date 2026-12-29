@@ -409,6 +409,7 @@ def test_f11_parse_env_file_does_not_truncate_trailing_garbage_after_quote(
     assert parsed == {"FOO": '"a"b', "BAR": "'a'b"}
 
 
+@pytest.mark.chrono
 def test_m09_fix_linear_scanner_avoids_redos_on_20kb_backslashes(tmp_path: Path) -> None:
     evil_line = '"' + ("\\" * 20_000)
     start = time.monotonic()

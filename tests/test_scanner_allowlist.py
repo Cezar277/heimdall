@@ -1895,6 +1895,7 @@ def test_redos_nested_alternation_refused() -> None:
             _compile_safe_regex(pattern)
 
 
+@pytest.mark.chrono
 def test_redos_nested_fuzz_is_bounded_in_time() -> None:
     """Fuzz des imbrications ancrées : refus immédiat, jamais de `search` explosif."""
     start = time.monotonic()
@@ -2048,6 +2049,7 @@ def test_example_substring_myexample_remains_detected() -> None:
     )
 
 
+@pytest.mark.chrono
 def test_fuzz_patterns_and_paths() -> None:
     """Fuzzing défensif sur les motifs de chemins et regex (CWE-22, CWE-20)."""
     # Chemins hostiles, y compris formes Windows et segments ambigus

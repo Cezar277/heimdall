@@ -10,6 +10,10 @@ privilège, séparation des privilèges entre le job qui exécute le code de PR
 import re
 from pathlib import Path
 
+import pytest
+
+from scripts import ci_tests
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -29,6 +33,10 @@ JOBS = ACTIVE.split("\njobs:\n", 1)[1]
 JOB_KEY = re.compile(r"^  ([a-z][a-z0-9-]*):$", re.MULTILINE)
 
 
+#: Jobs qui exécutent le code de la PR.
+UNTRUSTED = ("checks", "test", "coverage")
+
+
 def _jobs() -> dict[str, str]:
     """Découpe `jobs:` en {nom: bloc} (clés à 2 espaces, blocs successifs)."""
     jobs: dict[str, str] = {}
@@ -45,10 +53,12 @@ def test_actions_epinglees_par_sha() -> None:
     for action in uses:
         assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", action), action
     expected = [
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        *["actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"] * 3,
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3",
         "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3",
-        "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
+        *["actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"] * 3,
+        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     ]
     assert sorted(uses) == sorted(expected)
 
@@ -106,15 +116,28 @@ def test_aucun_workflow_actif_sur_runner_self_hosted() -> None:
 
 def test_separation_des_privileges_entre_check_et_code_de_pr() -> None:
     jobs = _jobs()
-    assert {"resolve", "test", "report"} <= set(jobs)
-    # Le job qui exécute le code de la PR n'a aucun droit d'écriture.
-    assert "write" not in jobs["test"]
-    assert "contents: read" in jobs["test"]
+    assert set(jobs) == {"resolve", *UNTRUSTED, "report"}
+    # Les jobs qui exécutent le code de la PR n'ont aucun droit d'écriture, et
+    # vérifient chacun que ce code est bien celui du check.
+    for untrusted in UNTRUSTED:
+        assert not re.search(r":\s*write\b", jobs[untrusted])
+        assert "contents: read" in jobs[untrusted]
+        assert "persist-credentials: false" in jobs[untrusted]
+        assert "EXPECTED_SHA: ${{ needs.resolve.outputs.check_sha }}" in jobs[untrusted]
+        assert "checkout_ref || github.sha" in jobs[untrusted]
     # Les jobs qui écrivent le check ne checkout jamais le code de la PR.
     for trusted in ("resolve", "report"):
         assert "checks: write" in jobs[trusted]
         assert "actions/checkout" not in jobs[trusted]
         assert not re.search(r"^\s*run\s*:", jobs[trusted], re.MULTILINE)
+
+
+def test_le_verdict_exige_tous_les_jobs() -> None:
+    """Un job oublié dans `needs` pourrait échouer sans rougir le check."""
+    report = _jobs()["report"]
+    assert f"needs: [resolve, {', '.join(UNTRUSTED)}]" in report
+    assert "RESULTS: ${{ join(needs.*.result, ' ') }}" in report
+    assert "results.every(result => result === 'success') ? 'success'" in report
 
 
 def test_integrite_du_check_publie() -> None:
@@ -166,12 +189,66 @@ def test_installation_verrouillee() -> None:
 
 
 def test_seuils_de_couverture() -> None:
-    assert "--cov-fail-under=85" in ACTIVE
+    assert "coverage report --show-missing --fail-under=85" in ACTIVE
     includes = re.findall(r'--include="([^"]+)"', ACTIVE)
     assert sorted(includes) == sorted(
         ["heimdall/vault/*", "heimdall/scanner/*", "heimdall/mcp/*"]
     )
     assert ACTIVE.count("--fail-under=70") == 3
+
+
+def test_la_suite_complete_est_lancee_en_parallele(tmp_path: Path) -> None:
+    """Chaque fichier de tests est dans un lot, et un seul."""
+    jobs = _jobs()
+    assert 'ci_tests.py --part "$PART/3"' in jobs["test"]
+    assert "part: [1, 2, 3]" in jobs["test"]
+    for part in (1, 2, 3):
+        assert f"couvertures/couverture-{part}/.coverage" in jobs["coverage"]
+    files = ci_tests.test_files(REPO / "tests")
+    assert Path(__file__).resolve() in files
+    assert len(files) > 80
+    for count in (1, 5, 12, 500):
+        lots = ci_tests.batches(files, count)
+        assert sorted(path for lot in lots for path in lot) == files
+        assert len(lots) == min(count, len(files))
+    (tmp_path / "sous").mkdir()
+    for name in ("test_a.py", "sous/b_test.py", "sous/aide.py"):
+        (tmp_path / name).write_text("")
+    assert [path.name for path in ci_tests.test_files(tmp_path)] == ["b_test.py", "test_a.py"]
+
+
+_TIMED = """import pytest
+def test_a(): assert {plain}
+@pytest.mark.chrono
+def test_b(): assert {timed}
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ("def test_a(): pass", 0),
+        ("def test_a(): assert 0", 1),
+        ("import absent", 1),
+        ("", 1),
+        (_TIMED.format(plain=1, timed=1), 0),
+        (_TIMED.format(plain=0, timed=1), 1),
+        (_TIMED.format(plain=1, timed=0), 1),
+    ],
+)
+def test_un_lot_en_echec_fait_echouer_la_ci(tmp_path, monkeypatch, body, code) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_x.py").write_text(body + "\n", encoding="utf-8")
+    monkeypatch.setattr(ci_tests, "ROOT", tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    assert ci_tests.main(["--jobs", "2"]) == code
+
+
+@pytest.mark.parametrize("part", ["0/3", "4/3", "1", "a/b", "1/0"])
+def test_partie_invalide_refusee(part: str) -> None:
+    with pytest.raises(SystemExit) as caught:
+        ci_tests.main(["--part", part])
+    assert caught.value.code == 2
 
 
 def test_pins_directs_pyproject_synchronises_avec_le_lock() -> None:

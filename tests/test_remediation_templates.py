@@ -768,6 +768,7 @@ def test_javascript_refuses_reflect_evaluation_call(source: str) -> None:
     assert manual("app.js", source, line).reason is ManualReason.AMBIGUOUS_CONTEXT
 
 
+@pytest.mark.chrono
 def test_javascript_massive_delimiters_are_manual_and_fast() -> None:
     """DoS quadratique verrouillé : massif → `manual`, < 1 s (pas de timeout)."""
     for opener, closer in (("{", "}"), ("[", "]")):
