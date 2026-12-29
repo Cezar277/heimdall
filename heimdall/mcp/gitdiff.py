@@ -572,7 +572,7 @@ class GitAccess:
             return Path(top).resolve() == self._root
         except (OSError, RuntimeError, ValueError):
             # Selon la version de Python, `resolve()` lève sur une boucle de
-            # liens (RuntimeError en 3.10) : ni « pas un dépôt », ni « dépôt ».
+            # liens (RuntimeError avant 3.13) : ni « pas un dépôt », ni « dépôt ».
             raise ToolFailure("INTERNAL") from None
 
     def is_ignored(self, relative_path: str) -> bool:
