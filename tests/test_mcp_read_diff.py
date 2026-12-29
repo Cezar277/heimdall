@@ -21,7 +21,7 @@ from typing import Any
 
 from support import mcp_contract
 from support.fake_secrets import FAKE_GITHUB_TOKEN, fake_pem_body
-from support.mcp_client import call_tool, tool_payload
+from support.mcp_client import call_tool, shared_server, tool_payload
 
 from heimdall.mcp.paths import is_rel_path
 
@@ -214,20 +214,22 @@ class ReadDiffToolTests(GitRepoTestCase):
         self.assertEqual(self.call_read_diff(), {"files": [], "truncated": False})
 
     def test_max_bytes_out_of_contract_is_refused(self) -> None:
-        for value in (1023, 65537, 0, -1):
-            with self.subTest(max_bytes=value):
-                payload = self.call_read_diff({"max_bytes": value})
-                self.assertEqual(payload["error"]["code"], "INVALID_INPUT")
+        with shared_server(self.repo):
+            for value in (1023, 65537, 0, -1):
+                with self.subTest(max_bytes=value):
+                    payload = self.call_read_diff({"max_bytes": value})
+                    self.assertEqual(payload["error"]["code"], "INVALID_INPUT")
 
     def test_response_never_exceeds_max_bytes(self) -> None:
         """Le budget demandé est une borne haute réellement respectée."""
         self.write("big.py", "x = 1\n" * 400)
         self.stage("big.py")
-        for budget in (1024, 2048, 4096):
-            with self.subTest(max_bytes=budget):
-                payload = self.call_read_diff({"max_bytes": budget})
-                self.assertLessEqual(len(json.dumps(payload).encode("utf-8")), budget)
-                self.assertTrue(payload["truncated"], "un budget serré doit tronquer")
+        with shared_server(self.repo):
+            for budget in (1024, 2048, 4096):
+                with self.subTest(max_bytes=budget):
+                    payload = self.call_read_diff({"max_bytes": budget})
+                    self.assertLessEqual(len(json.dumps(payload).encode("utf-8")), budget)
+                    self.assertTrue(payload["truncated"], "un budget serré doit tronquer")
 
     def test_long_lines_are_capped_and_flagged(self) -> None:
         """2000 caractères par ligne : au-delà, ligne tronquée + truncated."""
@@ -385,11 +387,12 @@ class ReadDiffToolTests(GitRepoTestCase):
         value = "a" * 5000
         self.write("conf.py", "Z" * 400 + f'\nSECRET = "{value}"\n')
         self.stage("conf.py")
-        for budget in (1024, 2048, 4096, 32768):
-            with self.subTest(max_bytes=budget):
-                text = json.dumps(self.call_read_diff({"max_bytes": budget}))
-                self.assertNotIn(f'SECRET = "{value[:50]}', text)
-                self.assertEqual(mcp_contract.errors("ReadDiffResult", json.loads(text)), [])
+        with shared_server(self.repo):
+            for budget in (1024, 2048, 4096, 32768):
+                with self.subTest(max_bytes=budget):
+                    text = json.dumps(self.call_read_diff({"max_bytes": budget}))
+                    self.assertNotIn(f'SECRET = "{value[:50]}', text)
+                    self.assertEqual(mcp_contract.errors("ReadDiffResult", json.loads(text)), [])
 
     def test_secret_never_straddles_any_budget(self) -> None:
         """Quel que soit `max_bytes` (contrôlé par le LLM), aucun fragment
@@ -399,14 +402,15 @@ class ReadDiffToolTests(GitRepoTestCase):
         token = FAKE_GITHUB_TOKEN
         self.write("f.py", "Z" * 900 + "\n" + f'TOKEN = "{token}"\n')
         self.stage("f.py")
-        for budget in range(1000, 1120, 7):
-            with self.subTest(max_bytes=budget):
-                payload = self.call_read_diff({"max_bytes": budget})
-                text = json.dumps(payload)
-                self.assertNotIn(token, text)
-                if "TOKEN" in text:
-                    self.assertIn("<REDACTED:github:", text)
-                self.assertEqual(mcp_contract.errors("ReadDiffResult", payload), [])
+        with shared_server(self.repo):
+            for budget in range(1000, 1120, 7):
+                with self.subTest(max_bytes=budget):
+                    payload = self.call_read_diff({"max_bytes": budget})
+                    text = json.dumps(payload)
+                    self.assertNotIn(token, text)
+                    if "TOKEN" in text:
+                        self.assertIn("<REDACTED:github:", text)
+                    self.assertEqual(mcp_contract.errors("ReadDiffResult", payload), [])
 
     def test_many_files_are_capped_and_flagged(self) -> None:
         """200 fichiers : au-delà, la liste est incomplète et le dit."""

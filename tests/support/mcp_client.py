@@ -13,10 +13,12 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
+from anyio.from_thread import BlockingPortal, start_blocking_portal
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
@@ -46,6 +48,36 @@ def server_parameters(root: Path) -> StdioServerParameters:
     )
 
 
+#: Session ouverte par :func:`shared_server`, et la racine qu'elle sert.
+_shared: tuple[Path, BlockingPortal, ClientSession] | None = None
+
+
+@contextmanager
+def shared_server(root: Path) -> Iterator[None]:
+    """Un seul vrai serveur pour tous les ``call_tool`` du bloc sur ``root``.
+
+    Démarrer un serveur coûte plus d'une seconde. Un test qui essaie quarante
+    entrées sur le même dépôt n'a pas besoin de quarante démarrages : le serveur
+    relit le disque et l'index à chaque appel.
+    """
+    global _shared  # noqa: PLW0603 - rendu au même test, jamais partagé entre tests
+
+    @asynccontextmanager
+    async def opened() -> AsyncIterator[ClientSession]:
+        async with stdio_client(server_parameters(root)) as (read, write):
+            async with ClientSession(read, write) as session:
+                await asyncio.wait_for(session.initialize(), timeout=TIMEOUT_SECONDS)
+                yield session
+
+    with start_blocking_portal() as portal:
+        with portal.wrap_async_context_manager(opened()) as session:
+            _shared = (root, portal, session)
+            try:
+                yield
+            finally:
+                _shared = None
+
+
 async def with_session(root: Path, body: Callable[[ClientSession], Awaitable[Any]]) -> Any:
     """Ouvre une session MCP sur un serveur fraîchement démarré."""
     async with stdio_client(server_parameters(root)) as (read, write):
@@ -59,6 +91,14 @@ def call_tool(name: str, arguments: dict[str, Any], root: Path = REPO_ROOT) -> A
 
     async def body(session: ClientSession) -> Any:
         return await session.call_tool(name, arguments)
+
+    if _shared is not None and _shared[0] == root:
+        _root, portal, session = _shared
+
+        async def bounded() -> Any:
+            return await asyncio.wait_for(body(session), timeout=TIMEOUT_SECONDS)
+
+        return portal.call(bounded)
 
     return asyncio.run(asyncio.wait_for(with_session(root, body), timeout=TIMEOUT_SECONDS))
 

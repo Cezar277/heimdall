@@ -2124,6 +2124,7 @@ def test_local_key_rejects_symlink_parent(
 # --- Anti-ReDoS -------------------------------------------------------------
 
 
+@pytest.mark.chrono
 def test_long_lines_are_processed_linearly(tmp_path: Path) -> None:
     """Aucune regex ne doit exploser sur une ligne proche de la borne 1 Mio."""
     filler = "A" * 1_000_000

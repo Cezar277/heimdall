@@ -711,6 +711,7 @@ def test_secret_split_over_two_lines_is_reported_once(tmp_path: Path) -> None:
         assert _scan_both(tmp_path, text, _CONN) == []
 
 
+@pytest.mark.chrono
 def test_position_check_stays_fast_on_a_dense_line() -> None:
     """Une ligne dense ne rend pas la comparaison des positions quadratique."""
     line = f'pwd = "dummy"; c = "{_CONN}"; ' * 6000

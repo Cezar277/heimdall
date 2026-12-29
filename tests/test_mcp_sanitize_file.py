@@ -18,9 +18,10 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
 from support import mcp_contract
 from support.fake_secrets import FAKE_GITHUB_TOKEN, fake_pem_body
-from support.mcp_client import call_tool, tool_payload
+from support.mcp_client import call_tool, shared_server, tool_payload
 
 from heimdall.mcp.paths import confine
 
@@ -262,92 +263,95 @@ class SanitizeFileToolTests(FileRepoTestCase):
         (`startswith(".env.")`) : une sauvegarde lue, même masquée, viole
         l'interdit. Le sur-blocage (`.envelope.py`) est assumé et épinglé.
         """
-        for path in (
-            ".env",
-            ".env.example",
-            "sub/.env.local",
-            ".env-backup",
-            ".env_old",
-            ".env~",
-            ".env.bak",
-            "backups/.env-backup",
-        ):
-            with self.subTest(path=path):
-                self.write(path, "TOKEN=factice\n")
-                payload = self.read({"path": path})
-                self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
+        with shared_server(self.repo):
+            for path in (
+                ".env",
+                ".env.example",
+                "sub/.env.local",
+                ".env-backup",
+                ".env_old",
+                ".env~",
+                ".env.bak",
+                "backups/.env-backup",
+            ):
+                with self.subTest(path=path):
+                    self.write(path, "TOKEN=factice\n")
+                    payload = self.read({"path": path})
+                    self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
 
     def test_credential_files_are_forbidden(self) -> None:
         """F-09 : les fichiers de credentials ne sont jamais lus, même masqués."""
-        for path in (
-            ".netrc",
-            "netrc",
-            ".pgpass",
-            "pgpass",
-            "id_rsa",
-            "id_ed25519",
-            "id_ecdsa",
-            "id_dsa",
-            ".git-credentials",
-            ".htpasswd",
-            ".vault-token",
-            ".dockercfg",
-            "service-account.json",
-            "infra/terraform.tfstate.backup",
-            "server.pem",
-            "private.key",
-            ".npmrc",
-            ".pypirc",
-            "credentials",
-            "credential",
-            "credentials.env",
-            "credentials.db",
-            "credential.json",
-            ".docker/config.json",
-            ".kube/config",
-            ".netrc.backup",
-            ".pgpass~",
-            ".npmrc-backup",
-            "credentials.json",
-            "credentials.txt",
-            "credentials.bak.json",
-            "credentials-backup",
-            "credentials_backup",
-            "server.pem.bak",
-            "private.key.old",
-            ".docker/config.json.bak",
-            ".kube/config.old",
-        ):
-            with self.subTest(path=path):
-                self.write(path, "mot-de-passe-factice\n")
-                payload = self.read({"path": path})
-                self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
+        with shared_server(self.repo):
+            for path in (
+                ".netrc",
+                "netrc",
+                ".pgpass",
+                "pgpass",
+                "id_rsa",
+                "id_ed25519",
+                "id_ecdsa",
+                "id_dsa",
+                ".git-credentials",
+                ".htpasswd",
+                ".vault-token",
+                ".dockercfg",
+                "service-account.json",
+                "infra/terraform.tfstate.backup",
+                "server.pem",
+                "private.key",
+                ".npmrc",
+                ".pypirc",
+                "credentials",
+                "credential",
+                "credentials.env",
+                "credentials.db",
+                "credential.json",
+                ".docker/config.json",
+                ".kube/config",
+                ".netrc.backup",
+                ".pgpass~",
+                ".npmrc-backup",
+                "credentials.json",
+                "credentials.txt",
+                "credentials.bak.json",
+                "credentials-backup",
+                "credentials_backup",
+                "server.pem.bak",
+                "private.key.old",
+                ".docker/config.json.bak",
+                ".kube/config.old",
+            ):
+                with self.subTest(path=path):
+                    self.write(path, "mot-de-passe-factice\n")
+                    payload = self.read({"path": path})
+                    self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
 
     def test_private_key_header_outside_the_window_is_forbidden(self) -> None:
         body = fake_pem_body(lines=2, width=24)
-        for label in (
-            "PRIVATE KEY",
-            "ENCRYPTED PRIVATE KEY",
-            "OPENSSH PRIVATE KEY",
-            "RSA PRIVATE KEY",
-            "EC PRIVATE KEY",
-            "DSA PRIVATE KEY",
-            "PGP PRIVATE KEY BLOCK",
-            "X9.42 DH PRIVATE KEY",
-            "FOO-BAR PRIVATE KEY",
-            "EXAMPLE-PRIVATE-KEY",
-        ):
-            with self.subTest(label=label):
-                self.write("config.txt", f"exemple\n-----BEGIN {label}-----\n{body}\n")
-                for start_line in (1, 2, 3, 10):
-                    with self.subTest(start_line=start_line):
-                        payload = self.read(
-                            {"path": "config.txt", "start_line": start_line, "max_lines": 1}
-                        )
-                        self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
-                        self.assertEqual(mcp_contract.errors("SanitizeFileResult", payload), [])
-                        for line in body.splitlines():
-                            self.assertNotIn(line, str(payload))
+        with shared_server(self.repo):
+            for label in (
+                "PRIVATE KEY",
+                "ENCRYPTED PRIVATE KEY",
+                "OPENSSH PRIVATE KEY",
+                "RSA PRIVATE KEY",
+                "EC PRIVATE KEY",
+                "DSA PRIVATE KEY",
+                "PGP PRIVATE KEY BLOCK",
+                "X9.42 DH PRIVATE KEY",
+                "FOO-BAR PRIVATE KEY",
+                "EXAMPLE-PRIVATE-KEY",
+            ):
+                with self.subTest(label=label):
+                    self.write("config.txt", f"exemple\n-----BEGIN {label}-----\n{body}\n")
+                    for start_line in (1, 2, 3, 10):
+                        with self.subTest(start_line=start_line):
+                            payload = self.read(
+                                {"path": "config.txt", "start_line": start_line, "max_lines": 1}
+                            )
+                            self.assertEqual(payload["error"]["code"], "FORBIDDEN_PATH")
+                            self.assertEqual(mcp_contract.errors("SanitizeFileResult", payload), [])
+                            for line in body.splitlines():
+                                self.assertNotIn(line, str(payload))
 
     def test_public_pem_headers_are_allowed_under_an_allowed_path(self) -> None:
         for label in ("CERTIFICATE", "PUBLIC KEY", "X9.42 DH PUBLIC KEY"):
@@ -410,6 +414,7 @@ class SanitizeFileToolTests(FileRepoTestCase):
         self.assertLessEqual(len(payload["content"]), 100_000)
         self.assertTrue(payload["truncated"])
 
+    @pytest.mark.chrono
     def test_giant_line_is_bounded_to_max_line_chars_without_blocking(self) -> None:
         """Ligne géante (~900 Ko) : bornée à 2 000 caractères en temps borné."""
         (self.repo / "giant.txt").write_text("a" * 900_000, encoding="utf-8")

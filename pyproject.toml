@@ -80,7 +80,10 @@ include = ["heimdall*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-markers = ["llm: preuve manuelle avec Ollama local (HEIMDALL_RUN_LLM_TESTS=1)"]
+markers = [
+  "llm: preuve manuelle avec Ollama local (HEIMDALL_RUN_LLM_TESTS=1)",
+  "chrono: mesure un temps ; la CI le lance sans autre test à côté",
+]
 
 # --- ruff: lint + format ---
 [tool.ruff]

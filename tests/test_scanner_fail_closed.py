@@ -201,6 +201,7 @@ def test_all_4k_bounds_share_one_source() -> None:
     assert signature_engine.MULTILINE_WINDOW == limits.TEXT_WINDOW_BYTES
 
 
+@pytest.mark.chrono
 def test_megabyte_of_long_tokens_is_bounded_and_keeps_line_numbers() -> None:
     text = ("A" * 5000 + "\n") * 200
     skipped: list[ScanSkip] = []

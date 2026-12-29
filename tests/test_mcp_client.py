@@ -28,7 +28,7 @@ from typing import Any
 
 from support import mcp_contract
 from support.fake_secrets import FAKE_GITHUB_TOKEN
-from support.mcp_client import REPO_ROOT, call_tool, list_tools, tool_payload
+from support.mcp_client import REPO_ROOT, call_tool, list_tools, shared_server, tool_payload
 
 GIT = shutil.which("git")
 
@@ -158,21 +158,22 @@ class AdversarialClientTests(unittest.TestCase):
 
     def test_types_are_not_coerced(self) -> None:
         """Aucune valeur n'est convertie en silence par le SDK."""
-        for arguments in (
-            {"max_bytes": "1024"},
-            {"max_bytes": 1024.0},
-            {"path": 12},
-            {"path": None},
-            {"start_line": "1"},
-            {"max_lines": True},
-        ):
-            with self.subTest(arguments=arguments):
-                result = call_tool(
-                    "sanitize_file" if "path" in arguments else "read_diff",
-                    arguments,
-                    root=REPO_ROOT,
-                )
-                self.assertTrue(result.is_error)
+        with shared_server(REPO_ROOT):
+            for arguments in (
+                {"max_bytes": "1024"},
+                {"max_bytes": 1024.0},
+                {"path": 12},
+                {"path": None},
+                {"start_line": "1"},
+                {"max_lines": True},
+            ):
+                with self.subTest(arguments=arguments):
+                    result = call_tool(
+                        "sanitize_file" if "path" in arguments else "read_diff",
+                        arguments,
+                        root=REPO_ROOT,
+                    )
+                    self.assertTrue(result.is_error)
 
     def test_error_codes_stay_inside_their_tool_subset(self) -> None:
         """read_diff ne renvoie jamais PATH_ESCAPE ni UNKNOWN_CANDIDATE."""
