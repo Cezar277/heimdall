@@ -22,7 +22,9 @@ verrouillé :
   alors une erreur, jamais un download ;
 - **stdin fermé**. ``stdin=subprocess.DEVNULL`` sur chaque appel : le fils
   n'hérite pas du pipe JSON-RPC du serveur, donc aucune sous-commande
-  future ne peut en consommer les octets ni s'y bloquer ;
+  future ne peut en consommer les octets ni s'y bloquer. Seule exception :
+  le lecteur d'objets de ``git_objects`` (#329), dont l'entrée est un tube
+  dédié où ne sont écrits que des noms d'objets validés ;
 - **configuration locale neutralisée**. Le `.git/config` du dépôt scanné
   est toujours lu par git : `core.fsmonitor` y exécute une commande à
   chaque `diff`/`check-ignore` (prouvé par exécution). Chaque appel est
@@ -55,12 +57,14 @@ import stat
 import subprocess  # nosec B404
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
 from heimdall.mcp.errors import ToolFailure
+from heimdall.mcp.git_objects import ObjectReader
 from heimdall.mcp.paths import is_rel_path
 from heimdall.scanner.detect import MAX_FILE_BYTES
 from heimdall.scanner.errors import ScanError
@@ -367,7 +371,9 @@ class GitAccess:
     validation n'hérite d'aucune autre variable de redirection Git.
     """
 
-    __slots__ = ("_ceiling", "_git", "_index_file", "_index_id", "_root", "_root_id")
+    __slots__ = (
+        "_ceiling", "_git", "_index_file", "_index_id", "_reader", "_root", "_root_id",
+    )
 
     def __init__(self, root: Path, *, index_file: str | None = None) -> None:
         self._index_file: Path | None = None
@@ -431,6 +437,7 @@ class GitAccess:
             raise ToolFailure("INTERNAL")
         verify_git_prefix(binary)
         self._git = binary
+        self._reader: ObjectReader | None = None
         if index_file is not None:
             self._select_index(index_file)
 
@@ -899,6 +906,51 @@ class GitAccess:
         )
         return parse_staged_raw(raw)
 
+    @contextmanager
+    def object_reader(self) -> Iterator[None]:
+        """Dans ce bloc, tous les objets sont lus par un seul processus (#329).
+
+        ``blob_size``, ``blob_bytes``, ``commit_message``, ``tag_message`` et
+        ``tree_bytes`` gardent les mêmes bornes et les mêmes refus. Le processus
+        est tué à la sortie du bloc, erreur comprise.
+        """
+        if self._reader is not None:
+            yield
+            return
+        self._reader = ObjectReader(
+            self._git, GIT_CONFIG_OVERRIDES, str(self._root), self._environment()
+        )
+        try:
+            yield
+        finally:
+            reader, self._reader = self._reader, None
+            if reader is not None:
+                reader.close()
+
+    def _object(self, kind: str, value: str, max_bytes: int, timeout: float) -> bytes:
+        """Contenu brut d'un objet d'un type donné, remplacements ignorés."""
+        oid = _checked_object(value)
+        if self._reader is not None:
+            return self._reader.read(oid, kind, max_bytes, timeout=timeout)
+        return self._read_capped(
+            ("--no-replace-objects", "cat-file", kind, oid), max_bytes, timeout=timeout
+        )
+
+    def commit_tree(
+        self, commit: str, *, max_bytes: int, timeout: float = GIT_TIMEOUT_SECONDS
+    ) -> str:
+        """Identifiant de l'arbre racine d'un commit."""
+        first = self._object("commit", commit, max_bytes, timeout).partition(b"\n")[0]
+        if not first.startswith(b"tree "):
+            raise ToolFailure("INTERNAL")
+        return _checked_object(first.removeprefix(b"tree ").decode("ascii", "replace"))
+
+    def tree_bytes(
+        self, tree: str, *, max_bytes: int, timeout: float = GIT_TIMEOUT_SECONDS
+    ) -> bytes:
+        """Objet arbre **binaire**, sans ses sous-dossiers."""
+        return self._object("tree", tree, max_bytes, timeout)
+
     def commit_message(
         self,
         commit: str,
@@ -907,11 +959,7 @@ class GitAccess:
         timeout: float = GIT_TIMEOUT_SECONDS,
     ) -> str:
         """Message d'un commit, sans ses en-têtes (auteur, signature GPG)."""
-        raw = self._read_capped(
-            ("--no-replace-objects", "cat-file", "commit", _checked_object(commit)),
-            max_bytes,
-            timeout=timeout,
-        )
+        raw = self._object("commit", commit, max_bytes, timeout)
         return raw.partition(b"\n\n")[2].decode("utf-8", errors="replace")
 
     def tag_message(
@@ -922,11 +970,7 @@ class GitAccess:
         timeout: float = GIT_TIMEOUT_SECONDS,
     ) -> tuple[str, str]:
         """Message d'un tag annoté sans sa signature, et objet qu'il désigne."""
-        raw = self._read_capped(
-            ("--no-replace-objects", "cat-file", "tag", _checked_object(tag)),
-            max_bytes,
-            timeout=timeout,
-        )
+        raw = self._object("tag", tag, max_bytes, timeout)
         headers, _separator, message = raw.partition(b"\n\n")
         target = headers.partition(b"\n")[0].removeprefix(b"object ")
         text = message.decode("utf-8", errors="replace")
@@ -1014,6 +1058,7 @@ class GitAccess:
             raise ToolFailure("INTERNAL") from None
         finally:
             timer.cancel()
+            timer.join()
             if proc.stdout is not None:
                 proc.stdout.close()
 
@@ -1051,6 +1096,8 @@ class GitAccess:
         bufferisation, comme pour ``blob_bytes``. ``timeout`` est le délai
         restant d'une éventuelle deadline globale.
         """
+        if self._reader is not None:
+            return self._reader.size(_checked_object(blob), "blob", timeout=timeout)
         raw = self._read_capped(
             _cat_file_arguments("-s", blob),
             MAX_BLOB_SIZE_OUTPUT_BYTES,
@@ -1083,6 +1130,10 @@ class GitAccess:
         sous-processus est tué au-delà de la borne et c'est ``ToolFailure``.
         ``timeout`` est le délai restant d'une éventuelle deadline globale.
         """
+        if self._reader is not None:
+            return self._reader.read(
+                _checked_object(blob), "blob", MAX_FILE_BYTES, timeout=timeout
+            )
         return self._read_capped(
             _cat_file_arguments("blob", blob),
             MAX_FILE_BYTES,
@@ -1184,7 +1235,7 @@ def _cat_file_arguments(mode: str, blob: str) -> tuple[str, ...]:
     interprétée comme une option de git. La construction est centralisée
     pour que ``blob_size`` et ``blob_bytes`` ne puissent pas diverger.
     """
-    return ("cat-file", mode, "--", _checked_object(blob))
+    return ("--no-replace-objects", "cat-file", mode, "--", _checked_object(blob))
 
 
 def parse_staged_raw(raw: bytes) -> list[StagedChange]:

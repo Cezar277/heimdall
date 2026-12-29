@@ -870,23 +870,23 @@ class GitAccessDirectTests(unittest.TestCase):
         blob = "a" * 40
         self.assertEqual(
             gitdiff._cat_file_arguments("-s", blob),
-            ("cat-file", "-s", "--", blob),
+            ("--no-replace-objects", "cat-file", "-s", "--", blob),
         )
         self.assertEqual(
             gitdiff._cat_file_arguments("blob", blob),
-            ("cat-file", "blob", "--", blob),
+            ("--no-replace-objects", "cat-file", "blob", "--", blob),
         )
         with mock.patch.object(gitdiff.GitAccess, "_read_capped", return_value=b"x") as read:
             self.assertEqual(access.blob_bytes(blob), b"x")
         read.assert_called_once_with(
-            ("cat-file", "blob", "--", blob),
+            ("--no-replace-objects", "cat-file", "blob", "--", blob),
             gitdiff.MAX_FILE_BYTES,
             timeout=gitdiff.GIT_TIMEOUT_SECONDS,
         )
         with mock.patch.object(gitdiff.GitAccess, "_read_capped", return_value=b"4\n") as read:
             self.assertEqual(access.blob_size(blob), 4)
         read.assert_called_once_with(
-            ("cat-file", "-s", "--", blob),
+            ("--no-replace-objects", "cat-file", "-s", "--", blob),
             gitdiff.MAX_BLOB_SIZE_OUTPUT_BYTES,
             timeout=gitdiff.GIT_TIMEOUT_SECONDS,
         )

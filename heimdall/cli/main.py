@@ -21,20 +21,17 @@ candidat). Les messages sont statiques.
 
 import json
 import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Final
+from typing import ClassVar, Final
 
 import typer
 
 import heimdall
 from heimdall.cli import diagnostics
 from heimdall.cli.banner import banner_command
-from heimdall.cli.cold_start import collect_cold_start, render_cold_start
-from heimdall.cli.doctor import doctor_command
-from heimdall.cli.fix import fix_command
-from heimdall.cli.history import collect_history, render_history
 from heimdall.cli.hook import hook_app
-from heimdall.cli.onboarding import init_command
+from heimdall.cli.lazy import LazyGroup, deferred
 from heimdall.cli.scan import (
     EXIT_CLEAN,
     EXIT_ERROR,
@@ -48,13 +45,17 @@ from heimdall.cli.scan import (
     render_sarif,
     render_text,
 )
-from heimdall.cli.vault_client import RUN_CONTEXT_SETTINGS, vault_run
-from heimdall.cli.vault_keys import vault_app
-from heimdall.llm.rejections import RejectionJournal, rejection_summary
-from heimdall.mcp.server import run_stdio
 from heimdall.scanner.allowlist import Allowlist
 from heimdall.scanner.baseline import write_baseline
 from heimdall.scanner.errors import ScanError
+from heimdall.scanner.parallel import MAX_JOBS
+
+# Commandes lourdes, chargées à leur premier appel (#328) : voir `heimdall.cli.lazy`.
+collect_cold_start = deferred("heimdall.cli.cold_start", "collect_cold_start")
+render_cold_start = deferred("heimdall.cli.cold_start", "render_cold_start")
+collect_history = deferred("heimdall.cli.history", "collect_history")
+render_history = deferred("heimdall.cli.history", "render_history")
+run_stdio = deferred("heimdall.mcp.server", "run_stdio")
 
 #: Libellé **unique** du code 2 : une panne anticipée (`ScanError`,
 #: `ToolFailure`) et une panne inattendue ne doivent pas être distinguables
@@ -87,46 +88,87 @@ _QUICKSTART: Final[str] = (
     "En cas d'erreur, ajoutez --debug pour voir la cause."
 )
 
+
+def _add_init(parent: typer.Typer) -> None:
+    from heimdall.cli.onboarding import init_command  # noqa: PLC0415
+
+    parent.command("init")(init_command)
+
+
+def _add_doctor(parent: typer.Typer) -> None:
+    from heimdall.cli.doctor import doctor_command  # noqa: PLC0415
+
+    parent.command("doctor")(doctor_command)
+
+
+def _add_fix(parent: typer.Typer) -> None:
+    from heimdall.cli.fix import fix_command  # noqa: PLC0415
+
+    parent.command(
+        "fix",
+        help=(
+            "Propose et applique la remédiation interactive (Y/N) des secrets détectés. "
+            "L'édition (E) n'est pas prise en charge par cette commande."
+        ),
+    )(fix_command)
+
+
+def _add_run(parent: typer.Typer) -> None:
+    """Exécution avec injection en mémoire (ticket #101).
+
+    Voie canonique : `heimdall run`. L'alias `heimdall vault run`
+    (vault_keys.py) partage le même callback et les mêmes réglages
+    (RUN_CONTEXT_SETTINGS) — voir docs/t35-samm.md §5.
+    """
+    from heimdall.cli.vault_client import RUN_CONTEXT_SETTINGS, vault_run  # noqa: PLC0415
+
+    parent.command(
+        "run",
+        help=(
+            "Lance une commande avec les secrets injectés en mémoire.\n\n"
+            "Limite de sécurité : sous Linux, les variables d'environnement d'un processus sont "
+            "visibles par les processus du même utilisateur via /proc/<pid>/environ."
+        ),
+        context_settings=RUN_CONTEXT_SETTINGS,
+    )(vault_run)
+
+
+def _add_vault(parent: typer.Typer) -> None:
+    """Administration du Vault (clés API de projet, #64) et client (#35)."""
+    from heimdall.cli.vault_keys import vault_app  # noqa: PLC0415
+
+    parent.add_typer(vault_app, name="vault")
+
+
+class _RootGroup(LazyGroup):
+    lazy: ClassVar[Mapping[str, Callable[[typer.Typer], None]]] = {
+        "init": _add_init,
+        "doctor": _add_doctor,
+        "fix": _add_fix,
+        "run": _add_run,
+        "vault": _add_vault,
+    }
+    order: ClassVar[tuple[str, ...]] = (
+        "init", "doctor", "banner", "fix", "run", "scan", "cold-start", "deep-scan",
+        "rejections", "mcp", "vault", "hook",
+    )
+
+
 app = typer.Typer(
     name="heimdall",
+    cls=_RootGroup,
     help="Sentinelle DevSecOps 100 % locale : empêche les secrets de finir dans Git.",
     epilog=_QUICKSTART,
     no_args_is_help=True,
     invoke_without_command=True,  # `--version` seul ne doit pas exiger de sous-commande.
 )
-# Administration du Vault (clés API de projet, ticket #64) et client (ticket #35).
-app.add_typer(vault_app, name="vault")
 # Hook Git pre-commit (tickets #36, #103-#106).
 app.add_typer(hook_app, name="hook")
 
-app.command("init")(init_command)
-app.command("doctor")(doctor_command)
 app.command(
     "banner",
     help="Affiche et anime le Gjallarhorn, égérie ASCII de Heimdall.",
 )(banner_command)
-
-app.command(
-    "fix",
-    help=(
-        "Propose et applique la remédiation interactive (Y/N) des secrets détectés. "
-        "L'édition (E) n'est pas prise en charge par cette commande."
-    ),
-)(fix_command)
-
-# Exécution avec injection en mémoire (ticket #101). Voie canonique :
-# `heimdall run`. L'alias `heimdall vault run` (vault_keys.py) partage le
-# même callback et les mêmes réglages (RUN_CONTEXT_SETTINGS) — voir
-# docs/t35-samm.md §5.
-app.command(
-    "run",
-    help=(
-        "Lance une commande avec les secrets injectés en mémoire.\n\n"
-        "Limite de sécurité : sous Linux, les variables d'environnement d'un processus sont "
-        "visibles par les processus du même utilisateur via /proc/<pid>/environ."
-    ),
-    context_settings=RUN_CONTEXT_SETTINGS,
-)(vault_run)
 
 
 def _echo_stderr_best_effort(message: str) -> None:
@@ -235,6 +277,16 @@ def scan(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
         "--write-baseline",
         help="Enregistre les détections actuelles (empreintes HMAC seules) comme baseline.",
     ),
+    jobs: int | None = typer.Option(
+        None,
+        "--jobs",
+        min=1,
+        max=MAX_JOBS,
+        help=(
+            "Processus d'analyse de l'arbre (défaut : la moitié des cœurs, 4 au plus). "
+            "Sans effet avec --staged et --diff."
+        ),
+    ),
     debug: bool = _DEBUG_OPTION,
 ) -> None:
     """Scanne le dépôt à la recherche de secrets.
@@ -298,6 +350,7 @@ def scan(  # noqa: PLR0912, PLR0913, PLR0915, PLR0917
             ci=ci,
             respect_gitignore=not no_gitignore,
             strict=strict,
+            jobs=jobs,
         )
         baseline_ignored = 0
         if baseline is not None:
@@ -490,6 +543,11 @@ def rejections(
 ) -> None:
     """Vérifie et affiche le journal local des propositions de rejet du LLM."""
     try:
+        from heimdall.llm.rejections import (  # noqa: PLC0415 - chargé à la demande (#328)
+            RejectionJournal,
+            rejection_summary,
+        )
+
         entries = RejectionJournal().read()
         typer.echo(rejection_summary(len(entries)))
         if details:

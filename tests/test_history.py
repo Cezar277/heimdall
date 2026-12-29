@@ -16,11 +16,13 @@ from typer.testing import CliRunner
 
 from heimdall.cli import history
 from heimdall.cli.cold_start import collect_cold_start
+from heimdall.cli.history_trees import TreeWalker, parse_tree
 from heimdall.cli.main import app
 from heimdall.cli.scan import collect
 from heimdall.llm.rejections import RejectionJournal
 from heimdall.mcp import gitdiff
 from heimdall.mcp.errors import ToolFailure
+from heimdall.mcp.git_objects import ObjectReader
 from heimdall.mcp.gitdiff import GitAccess
 from heimdall.scanner.allowlist import Allowlist
 from heimdall.scanner.detect import MAX_FILE_BYTES
@@ -122,8 +124,7 @@ def test_all_branches_tags_and_detached_head(repo: GitRepo) -> None:
     assert len(report.findings) == 1
 
 
-def test_batches_merge_and_renames(repo: GitRepo, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(history, "BATCH_SIZE", 1)
+def test_merge_and_renames(repo: GitRepo, monkeypatch: pytest.MonkeyPatch) -> None:
     repo.write("first name.py", SYNTHETIC)
     repo.commit_all("root")
     base = repo.git_output("branch", "--show-current").strip()
@@ -335,24 +336,30 @@ def test_cache_eviction_preserves_commits(repo: GitRepo, monkeypatch: pytest.Mon
 @pytest.mark.parametrize(
     "raw",
     [
-        b"100644 blob " + b"a" * 40 + b"\t../escape\0",
-        b"100644 blob " + b"a" * 40 + b"\tfile",
-        b"malformed\0",
-        b"100600 blob " + b"a" * 40 + b"\tfile\0",
-        b"100644 blob " + b"a" * 40 + b"\tbad\xff.png\0",
-        b"100644 blob " + b"\xff" * 40 + b"\tfile\0",
+        b"100644 file\0" + b"a" * 19,
+        b"100644 file",
+        b"malformed\0" + b"a" * 20,
+        b"100600 file\0" + b"a" * 20,
+        b"100644 bad\xff.png\0" + b"a" * 20,
+        b"100644 a/b\0" + b"a" * 20,
+        b"100644 \0" + b"a" * 20,
     ],
 )
 def test_malformed_tree_is_refused(raw: bytes) -> None:
     with pytest.raises(ScanError, match="arbre historique non analysable"):
-        history._entries(raw)
+        parse_tree(raw, 20)
+
+
+def test_escaping_path_is_refused() -> None:
+    walker = TreeWalker(read=lambda _oid: b"100644 ..\0" + b"a" * 20, check=lambda: None)
+    with pytest.raises(ScanError, match="arbre historique non analysable"):
+        list(walker.files("a" * 40))
 
 
 def test_symlink_blob_is_included_and_submodule_is_excluded() -> None:
-    oid = b"a" * 40
-    assert history._entries(
-        b"120000 blob " + oid + b"\tlink\0" + b"160000 commit " + oid + b"\tsubmodule\0"
-    ) == [("link", "a" * 40)]
+    oid = b"\xaa" * 20
+    raw = b"120000 link\0" + oid + b"160000 submodule\0" + oid
+    assert parse_tree(raw, 20) == (("link", "aa" * 20, False),)
 
 
 def test_graft_cannot_hide_deleted_secret(repo: GitRepo) -> None:
@@ -544,18 +551,13 @@ def test_history_blob_failures_use_scan_error(
 ) -> None:
     repo.write("config.py", SYNTHETIC)
     repo.commit_all("synthetic")
-    original = GitAccess._read_capped
 
     def fail(*args: Any, **kwargs: Any) -> Any:
         raise ToolFailure("INTERNAL")
 
-    def negative(access: GitAccess, args: Any, *rest: Any, **kwargs: Any) -> bytes:
-        if "cat-file" in args and "-s" in args:
-            return b"-1\n"
-        return original(access, args, *rest, **kwargs)
-
     if method == "negative-size":
-        monkeypatch.setattr(GitAccess, "_read_capped", negative)
+        # Git annoncerait une taille négative : l'en-tête est refusé.
+        monkeypatch.setattr(ObjectReader, "_exchange", lambda *_args: b"a" * 40 + b" blob -1\n")
     else:
         monkeypatch.setattr(GitAccess, method, fail)
     with pytest.raises(ScanError, match="historique non analysable"):
@@ -622,7 +624,6 @@ def test_many_tips_argv_failure_is_static_and_cli_exits_two(
     repo.write("readme", "safe\n")
     repo.commit_all("root")
     tips = tuple(f"{number:040x}" for number in range(1, 20_001))
-    monkeypatch.setattr(history, "BATCH_SIZE", 1)
     monkeypatch.setattr(history, "_tips", lambda access, deadline: tips)
     original = gitdiff.subprocess.Popen
     attempts = 0
@@ -632,7 +633,7 @@ def test_many_tips_argv_failure_is_static_and_cli_exits_two(
         if "rev-list" in args:
             assert args[-len(tips) - 1 : -1] == list(tips)
             assert args[-1] == "--"
-            assert "--max-count=1" in args
+            assert f"--max-count={history.MAX_COMMITS + 1}" in args
             attempts += 1
             raise OSError(errno.E2BIG, SYNTHETIC)
         return original(args, **kwargs)

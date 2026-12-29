@@ -46,6 +46,7 @@ heimdall scan --ci [CHEMIN]         # mode CI headless (verdict = code de sortie
 heimdall scan --ci --diff REF [CHEMIN]  # chaque commit de REF..HEAD
 heimdall scan --json [CHEMIN]       # rapport JSON sur stdout
 heimdall scan --no-gitignore [CHEMIN]  # parcours intégral de l'arbre
+heimdall scan --jobs N [CHEMIN]     # nombre de processus d'analyse
 ```
 
 | Option | Effet |
@@ -53,6 +54,7 @@ heimdall scan --no-gitignore [CHEMIN]  # parcours intégral de l'arbre
 | `--staged` | change le **périmètre** : les blobs **ajoutés ou modifiés** de l'index git, lus blob par blob, **sans aucune exclusion de chemin** (les `.gitignore` n'ont aucun effet) |
 | `--diff REF` | scanne les blobs **ajoutés ou modifiés** par chaque commit de `REF..HEAD`. Exige `--ci`, incompatible avec `--staged` ; aucune exclusion de chemin |
 | `--no-gitignore` | désactive les **exclusions Git sûres** du mode arbre : les entrées non suivies ignorées par un `.gitignore` sont aussi scannées. Sans effet en `--staged` et `--diff` |
+| `--jobs N` | processus d'analyse du mode arbre, de 1 à 16 (défaut : la moitié des cœurs utilisables, 4 au plus ; affinité et quota de conteneur respectés). Hors bornes : code 2. Le rapport est **identique** quel que soit `N`. Un petit arbre est analysé sans processus supplémentaire. Compter environ 10 Mio de mémoire par processus. Sans effet en `--staged` et `--diff` |
 | `--ci` | mode **headless** : aucun dialogue, aucun LLM, aucun réseau ; le verdict est le code de sortie, et un résumé déterministe est écrit sur stderr (secrets ignorés par l'allowlist, bases VCS élaguées et entrées `.gitignore` écartées) |
 | `--json` | le rapport humain est remplacé par le document JSON `heimdall.scan.v1` (stdout) ; inclut les traces et décomptes d'allowlist (#24) ; les erreurs restent sur stderr |
 | `--config PATH` | spécifie un fichier de configuration alternatif (par défaut : `heimdall.toml` à la racine du dépôt) ; un chemin **hors du dépôt** est accepté : choix opérateur explicite, soumis aux mêmes gardes (`_resolve_root` + `O_NOFOLLOW`, plafond de taille, contrat fermé) |
@@ -190,9 +192,9 @@ corrompre un blob déjà lu, mais la **liste** figée au départ peut devenir
 périmée (un fichier ajouté après le snapshot serait committé sans avoir été
 scanné). L'index est donc **relu après l'analyse**, et toute divergence
 refuse le scan (code 2) : un verdict sur un snapshot périmé ne vaut ni 0
-ni 1. Les appels `cat-file` sont figés (`cat-file <mode> -- <sha>`) : le
-séparateur `--` est accepté par le git de CI et figé par un test e2e
-(`tests/test_mcp_units.py`).
+ni 1. Un seul `git cat-file --batch` lit tous les blobs (#329) : son entrée est un
+tube dédié où ne sont écrits que des SHA validés. Il ignore les remplacements
+d'objets (`git replace`) et il est tué à la moindre anomalie ou au délai.
 
 En mode `--ci --diff REF`, Git énumère les commits accessibles depuis
 `HEAD` et absents de l'historique de `REF`. Heimdall compare un commit
@@ -258,7 +260,7 @@ Le scan est **borné** dans les trois périmètres : au-delà, il est refusé
 | `staged` | 1 Mio | 1 000 ([`MAX_STAGED_FILES`](../heimdall/cli/scan.py)) | 32 Mio ([`MAX_STAGED_BYTES`](../heimdall/cli/scan.py)) | 10 000 ([`MAX_STAGED_FINDINGS`](../heimdall/cli/scan.py)) |
 | `diff` (`--ci --diff REF`) | 1 Mio | 1 000 ([`MAX_STAGED_FILES`](../heimdall/cli/scan.py)) | 32 Mio ([`MAX_STAGED_BYTES`](../heimdall/cli/scan.py)) | 10 000 ([`MAX_STAGED_FINDINGS`](../heimdall/cli/scan.py)) |
 
-En `--staged` et `--diff`, la taille annoncée par `git cat-file -s` est un oracle
+En `--staged` et `--diff`, la taille annoncée par `git cat-file --batch` est un oracle
 **re-vérifié après lecture** : le contenu relu doit faire exactement cette
 taille (et rester sous 1 Mio). Un écart — store incohérent, objet échangé —
 est refusé (code 2) avant tout décodage, jamais scanné partiellement. Une
@@ -280,8 +282,7 @@ fichier, périodiquement à l'intérieur d'un fichier dense, et avant le rendu),
 blobs **et** à l'intérieur d'un blob, toutes les 256 lignes et 256 candidats,
 comme en arbre : un blob d'1 Mio de lignes vides coûte ~10 s de moteur). En
 arbre, les plafonds de volume ne bornent pas le temps de
-regex + HMAC ; en `--staged` et `--diff`, chaque blob coûte deux appels `git cat-file`
-séquentiels, et 1 000 blobs représenteraient 2 000 processus. Au-delà de la
+regex + HMAC ; en `--staged` et `--diff`, un seul processus Git sert tous les blobs. Au-delà de la
 deadline, refus (code 2), jamais un job CI qui s'éternise sans verdict. En
 `--staged` et `--diff`, le restant de deadline est propagé comme timeout à chaque appel
 git (borné au timeout unitaire de 30 s), y compris la seconde énumération de

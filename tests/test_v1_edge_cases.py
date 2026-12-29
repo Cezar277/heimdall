@@ -211,7 +211,7 @@ def test_doctor_ollama_status_branches() -> None:
         return httpx.Client(transport=transport)
 
     with patch.object(
-        doctor.httpx,
+        httpx,
         "Client",
         return_value=_mock_client(200, {"models": [{"name": "qwen2.5-coder:7b"}]}),
     ):
@@ -220,7 +220,7 @@ def test_doctor_ollama_status_branches() -> None:
     assert "1 modèle" in res_ok.detail
 
     with patch.object(
-        doctor.httpx,
+        httpx,
         "Client",
         return_value=_mock_client(503, {"error": "down"}),
     ):

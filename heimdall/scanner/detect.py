@@ -33,6 +33,7 @@ import os
 import stat
 import time
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import accumulate
 from pathlib import Path
@@ -63,6 +64,13 @@ from heimdall.scanner.gitignore import GitExclusions, _PinnedRoot, collect_git_e
 from heimdall.scanner.hashing import SnippetHasher
 from heimdall.scanner.interface import _open_flags, _resolve_root
 from heimdall.scanner.limits import MULTILINE_WINDOW
+from heimdall.scanner.parallel import (
+    FORK_THRESHOLD,
+    SPAWN_THRESHOLD,
+    checked_jobs,
+    ordered_pool,
+    start_method,
+)
 from heimdall.scanner.policy import (
     ScanSkip,
     SkipReason,
@@ -81,8 +89,10 @@ from heimdall.scanner.signatures import (
     SignatureMatch,
     crosses_into_own_assignment,
     find_signature_matches,
+    may_have_signature,
     shift_spans,
 )
+from heimdall.scanner.signatures.prefilter import WordIndex
 from heimdall.scanner.tabular import MAX_SKIPPED_LINES, column_matches, next_content
 
 
@@ -182,6 +192,38 @@ def _validate_relative_path(relative: str) -> str:
         raise ScanError(_SCAN_ERROR) from None
 
 
+@dataclass(frozen=True, slots=True)
+class _FileText:
+    """Texte prêt à analyser, et ce que le parent doit retenir du fichier."""
+
+    relative: str
+    text: str
+    complete: bool
+    binary: bool = False
+
+
+_Analysis = tuple[list[Finding], list[AllowlistTrace], list[PublicDigestWarning]]
+
+
+def _worker(
+    hasher: SnippetHasher,
+    entropy_config: EntropyConfig,
+    strict: bool,
+    allowlist: Allowlist,
+    max_findings: int,
+) -> Callable[[str, str, float | None], _Analysis]:
+    """Analyseur de texte d'un processus de travail : aucune racine, aucun fichier."""
+    scanner = Scanner.__new__(Scanner)
+    scanner._hasher = hasher
+    scanner._entropy_config = entropy_config
+    scanner._strict = strict
+    scanner._allowlist = allowlist
+    scanner._max_findings = max_findings
+    scanner._traces = []
+    scanner._public_digest_warnings = []
+    return scanner._analyse
+
+
 class Scanner:
     """Scanner déterministe d'une racine confinée (couche système #22/#59).
 
@@ -213,12 +255,16 @@ class Scanner:
     cacher un secret qui peut partir dans un commit. Une panne de Git
     (binaire absent, dépôt invalide) désactive ces exclusions et parcourt tout
     l'arbre — le scanner lit plus, jamais moins.
+
+    ``jobs`` : processus d'analyse (:mod:`heimdall.scanner.parallel`). Le
+    résultat ne dépend pas de ce nombre ; la lecture reste dans ce processus.
     """
 
     __slots__ = (
         "_allowlist",
         "_binary",
         "_hasher",
+        "_jobs",
         "_entropy_config",
         "_files_scanned",
         "_git_exclusions",
@@ -253,6 +299,7 @@ class Scanner:
         max_file_bytes: int | None = None,
         skipped_files: list[str] | None = None,
         respect_gitignore: bool = True,
+        jobs: int = 1,
     ) -> None:
         # Un booléen strict : une chaîne ou un entier ne doit jamais activer
         # ou désactiver les exclusions par accident.
@@ -260,6 +307,7 @@ class Scanner:
             raise ValueError("politique d'exclusions Git invalide")
         # Les bornes sont validées avant tout accès disque : une surcharge
         # explicite ne peut ni annuler ni relever les plafonds par défaut.
+        self._jobs = checked_jobs(jobs)
         self._max_files = _checked_bound(max_files, MAX_FILES)
         self._max_bytes = _checked_bound(max_bytes, MAX_TOTAL_BYTES)
         self._max_findings = _checked_bound(max_findings, MAX_FINDINGS)
@@ -587,43 +635,34 @@ class Scanner:
     ) -> list[Finding]:
         """Lit et analyse des entrées ``(chemin relatif, lecteur confiné)``."""
         findings: list[Finding] = []
-        count = 0
-        total = 0
+        method = start_method() if self._jobs > 1 else ""
+        threshold = FORK_THRESHOLD if method == "fork" else SPAWN_THRESHOLD
+        texts = self._texts(entries, deadline=deadline)
         try:
-            for relative, reader in entries:
-                if deadline is not None and time.monotonic() > deadline:
-                    raise ScanError(_SCAN_ERROR)
-                count += 1
-                if count > self._max_files:
-                    raise ScanError(_SCAN_ERROR)
-                text, size = reader()
-                total += size
-                if total > self._max_bytes:
-                    raise ScanError(_SCAN_ERROR)
-                if text is None:
-                    findings.extend(self._scan_binary(relative, deadline))
-                    continue
-                before_skips = len(self._skipped)
-                text = prepare_text(text, relative, strict=self._strict, skipped=self._skipped)
-                added_skips = len(self._skipped) - before_skips
-                if added_skips:
-                    if len(self._skipped) > self._max_files:
-                        # Annule les traces du fichier courant avant le refus :
-                        # `skipped_files` n'est alimenté qu'après ce contrôle,
-                        # donc les deux collecteurs restent cohérents.
-                        del self._skipped[before_skips:]
-                        raise ScanError(_SCAN_ERROR)
-                    if self._skipped_files is not None:
-                        self._skipped_files.append(relative)
-                # Le plafond Findings est vérifié à deux granularités : par
-                # candidat dans `_append` (un seul fichier dense ne fait jamais
-                # gonfler la liste), et ici entre fichiers (l'accumulation sur
-                # tout le périmètre reste bornée).
-                findings.extend(self._scan_text(text, relative, deadline=deadline))
-                if len(findings) > self._max_findings:
-                    raise ScanError(_SCAN_ERROR)
-                if len(self._skipped) == before_skips:
-                    self._files_scanned += 1
+            # Les premiers fichiers sont analysés ici : un petit dépôt ne lance
+            # aucun processus.
+            alone = 0
+            for item in texts:
+                self._keep(findings, item, self._analyse(item.text, item.relative, deadline))
+                alone += len(item.text)
+                if method and alone >= threshold:
+                    break
+            else:
+                method = ""
+            if method:
+                settings = (
+                    self._hasher, self._entropy_config, self._strict, self._allowlist,
+                    self._max_findings,
+                )
+                with ordered_pool(
+                    self._jobs, method, _worker, *settings, deadline=deadline
+                ) as pool:
+                    for item in texts:
+                        label = replace(item, text="")
+                        for done, result in pool.submit(label, item.text, item.relative, deadline):
+                            self._keep(findings, done, result)
+                    for done, result in pool.drain():
+                        self._keep(findings, done, result)
         except RecursionError:
             # Parcours ancré récursif : un arbre d'une profondeur extrême ne
             # doit pas produire une exception brute (contrat ``ScanError``,
@@ -640,6 +679,66 @@ class Scanner:
             )
         )
         return findings
+
+    def _texts(
+        self, entries: Iterable[tuple[str, _FileReader]], *, deadline: float | None
+    ) -> Iterator[_FileText]:
+        """Lit et prépare chaque fichier, avec les bornes globales de fichiers et d'octets."""
+        count = 0
+        total = 0
+        for relative, reader in entries:
+            if deadline is not None and time.monotonic() > deadline:
+                raise ScanError(_SCAN_ERROR)
+            count += 1
+            if count > self._max_files:
+                raise ScanError(_SCAN_ERROR)
+            text, size = reader()
+            total += size
+            if total > self._max_bytes:
+                raise ScanError(_SCAN_ERROR)
+            if text is None:
+                binary = self._binary_text(relative)
+                if binary is not None:
+                    yield binary
+                continue
+            before_skips = len(self._skipped)
+            text = prepare_text(text, relative, strict=self._strict, skipped=self._skipped)
+            complete = len(self._skipped) == before_skips
+            if not complete:
+                if len(self._skipped) > self._max_files:
+                    # Annule les traces du fichier courant avant le refus :
+                    # `skipped_files` n'est alimenté qu'après ce contrôle,
+                    # donc les deux collecteurs restent cohérents.
+                    del self._skipped[before_skips:]
+                    raise ScanError(_SCAN_ERROR)
+                if self._skipped_files is not None:
+                    self._skipped_files.append(relative)
+            yield _FileText(relative, text, complete=complete)
+
+    def _analyse(self, text: str, relative: str, deadline: float | None) -> _Analysis:
+        """Findings d'un texte, avec les traces et avertissements qu'il a produits."""
+        traces, warnings = self._traces, self._public_digest_warnings
+        self._traces, self._public_digest_warnings = [], []
+        try:
+            found = self._scan_text(text, relative, deadline=deadline)
+            return found, self._traces, self._public_digest_warnings
+        finally:
+            self._traces, self._public_digest_warnings = traces, warnings
+
+    def _keep(self, findings: list[Finding], item: _FileText, result: _Analysis) -> None:
+        """Range le résultat d'un fichier, dans l'ordre du parcours."""
+        found, traces, warnings = result
+        self._traces.extend(traces)
+        self._public_digest_warnings.extend(warnings)
+        # Le plafond Findings est vérifié à deux granularités : par candidat
+        # dans `_append` (un seul fichier dense ne fait jamais gonfler la
+        # liste), et ici entre fichiers (l'accumulation sur tout le périmètre
+        # reste bornée).
+        findings.extend(signatures_only(found) if item.binary else found)
+        if len(findings) > self._max_findings:
+            raise ScanError(_SCAN_ERROR)
+        if item.complete:
+            self._files_scanned += 1
 
     def _open_root_dir(self) -> int:
         """Ouvre la racine en ``O_NOFOLLOW|O_DIRECTORY`` et vérifie son identité.
@@ -945,20 +1044,19 @@ class Scanner:
             self._binary = data
         return text, len(data)
 
-    def _scan_binary(self, relative: str, deadline: float | None) -> list[Finding]:
-        """Signatures des chaînes imprimables du binaire qui vient d'être lu (#294)."""
+    def _binary_text(self, relative: str) -> _FileText | None:
+        """Chaînes imprimables du binaire qui vient d'être lu (#294)."""
         data, self._binary = self._binary, None
         if data is None:
-            return []
+            return None
         if len(self._skipped) >= self._max_files:
             raise ScanError(_SCAN_ERROR)
         before = len(self._skipped)
         text = prepare_binary(data, relative, strict=self._strict, skipped=self._skipped)
-        if len(self._skipped) == before:
-            self._files_scanned += 1
-        elif self._skipped_files is not None:
+        complete = len(self._skipped) == before
+        if not complete and self._skipped_files is not None:
             self._skipped_files.append(relative)
-        return signatures_only(self._scan_text(text, relative, deadline=deadline))
+        return _FileText(relative, text, complete=complete, binary=True)
 
     def _scan_text(
         self,
@@ -982,6 +1080,7 @@ class Scanner:
         )
         columns = column_matches(lines, relative)
         preceding: tuple[SignatureMatch, ...] = ()
+        words: WordIndex = {}
         for index, (line, line_number) in enumerate(zip(lines, numbers, strict=False)):
             # Contrôle périodique **intra-fichier** : un seul fichier de
             # 1 Mio dense (beaucoup de lignes ou de matches) ne doit pas
@@ -989,15 +1088,21 @@ class Scanner:
             if index % 256 == 0 and deadline is not None and time.monotonic() > deadline:
                 raise ScanError(_SCAN_ERROR)
             following = self._joined_window(line, lines, index, deadline=deadline)
-            current_window = () if following is None else tuple(
-                match for match in find_signature_matches(following[0])
+            cold = following is not None and not may_have_signature(following[0], words)
+            current_window = () if following is None or cold else tuple(
+                match for match in find_signature_matches(following[0], words)
                 if match.start < following[1]
                 and match.context_end <= following[1]
                 and not crosses_into_own_assignment(match, following[1], following[0])
             )
             digest_kinds = public_digest_kinds(line)
             for match in find_line_matches(
-                line, self._entropy_config, preceding + current_window, deadline=deadline
+                line,
+                self._entropy_config,
+                preceding + current_window,
+                deadline=deadline,
+                signature_free=cold,
+                words=words,
             ):
                 self._append(
                     findings,

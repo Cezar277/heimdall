@@ -711,6 +711,18 @@ class LockfileAndCiHardeningTests(unittest.TestCase):
         self.assertIn("/usr/local/lib/python3.15/site-packages/_distutils_hack*", runtime_stage)
         self.assertIn("/usr/local/bin/pip*", runtime_stage)
 
+    def test_bytecode_is_compiled_once_after_the_cleanup(self) -> None:
+        """#333 : bytecode compilé par root, sans date, après le retrait de pip."""
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        runtime_stage = text.split("AS runtime", maxsplit=1)[1]
+        command = runtime_stage.index("python -m compileall")
+        self.assertIn("--invalidation-mode unchecked-hash", runtime_stage[command:])
+        # Toute la bibliothèque : l'image de base n'a aucun `.pyc`.
+        self.assertRegex(runtime_stage[command:], r"/usr/local/lib/python3\.15\n")
+        self.assertLess(runtime_stage.index("site-packages/pip*"), command)
+        self.assertLess(command, runtime_stage.index("USER 10001:10001"))
+        self.assertIn("ENV PYTHONDONTWRITEBYTECODE=1", runtime_stage)
+
     def test_dockerignore_excludes_venv_ci_and_compose_limits_cpu(self) -> None:
         """M-10/F-13 : .venv-ci ignoré au build et CPU borné dans docker-compose.yml."""
         ignore_lines = {

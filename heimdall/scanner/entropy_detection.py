@@ -16,6 +16,7 @@ from heimdall.scanner.letter_pairs import common_pair_share
 from heimdall.scanner.limits import MAX_TOKEN_LENGTH
 from heimdall.scanner.randomness import pair_score
 from heimdall.scanner.signatures import SignatureMatch, find_signature_matches
+from heimdall.scanner.signatures.prefilter import WordIndex
 
 MIN_TOKEN_LENGTH = 16
 SHORT_TOKEN_MIN = 20
@@ -389,11 +390,14 @@ def _hex_matches(
             )
 
 
-def _prepare_line(
+def _prepare_line(  # noqa: PLR0913 - options internes nommées
     line: str,
     config: EntropyConfig,
     preceding_matches: tuple[SignatureMatch, ...],
     deadline: float | None,
+    *,
+    signature_free: bool = False,
+    words: WordIndex | None = None,
 ) -> tuple[list[re.Match[str]], tuple[SignatureMatch, ...]]:
     """Valide et borne les jetons avant un unique appel aux signatures."""
     _validate_input(line, config, deadline)
@@ -411,9 +415,9 @@ def _prepare_line(
         for token in _tokens(line, deadline)
         if token.end() - token.start() >= config.min_length
     ]
-    if not tokens:
+    if not tokens or signature_free:
         return tokens, ()
-    return tokens, find_signature_matches(line)
+    return tokens, find_signature_matches(line, words)
 
 
 def _entropy_matches(
@@ -510,24 +514,31 @@ def find_entropy_matches(
     yield from _entropy_matches(tokens, config, signatures + preceding_matches, deadline)
 
 
-def find_line_matches(
+def find_line_matches(  # noqa: PLR0913 - options internes nommées
     line: str,
     config: EntropyConfig = DEFAULT_ENTROPY_CONFIG,
     preceding_matches: tuple[SignatureMatch, ...] = (),
     *,
     deadline: float | None = None,
+    signature_free: bool = False,
+    words: WordIndex | None = None,
 ) -> Iterator[SignatureMatch]:
     """Entropie puis signatures, calculées une seule fois pour cette ligne.
 
     ``preceding_matches`` porte les signatures des fenêtres jointes ; leurs
     ``spans`` doivent être exprimés dans les coordonnées de ``line``.
     Surface interne sensible : les moteurs hachent les valeurs immédiatement.
+    ``signature_free`` : l'appelant sait déjà qu'aucune signature n'est possible
+    ici (:func:`may_have_signature`) ; l'entropie, elle, est toujours calculée.
+    ``words`` : mots déjà jugés du même fichier.
     Le préflight borné précède toujours les signatures, même sans candidat
     entropie ; la deadline est revérifiée après les signatures.
     """
-    tokens, signatures = _prepare_line(line, config, preceding_matches, deadline)
-    if not tokens:
-        signatures = find_signature_matches(line)
+    tokens, signatures = _prepare_line(
+        line, config, preceding_matches, deadline, signature_free=signature_free, words=words
+    )
+    if not tokens and not signature_free:
+        signatures = find_signature_matches(line, words)
         if deadline is not None and time.monotonic() > deadline:
             raise ScanError(_SCAN_ERROR)
     yield from _entropy_matches(tokens, config, signatures + preceding_matches, deadline)

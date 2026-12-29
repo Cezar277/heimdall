@@ -39,7 +39,7 @@ ALLOWED_SECRET_TYPES: Final[frozenset[str]] = frozenset(
 )
 #: Message statique : une ligne non textuelle est une violation de contrat
 #: (invariant 8 : ni l'entrée ni sa valeur ne sont jamais reflétées).
-_MSG_BAD_LINE: Final[str] = "ligne d'analyse non conforme au contrat"
+BAD_LINE: Final[str] = "ligne d'analyse non conforme au contrat"
 
 
 class RuleMatch:
@@ -214,7 +214,7 @@ class Rule:
         passer une ligne jamais analysée pour une ligne propre.
         """
         if not isinstance(line, str):
-            raise ScanError(_MSG_BAD_LINE)
+            raise ScanError(BAD_LINE)
         if self.keywords:
             lowered = line.casefold()
             if not any(keyword in lowered for keyword in self.keywords):
