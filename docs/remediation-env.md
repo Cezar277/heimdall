@@ -69,6 +69,8 @@ locaux nécessaires suite au remplacement d'un secret par une variable d'environ
   (`is_git_tracked`), un avertissement fort est émis sur `stderr` et consigné dans le reçu.
 - **Recommandation de remédiation** : proposition immédiate de la commande
   `git rm --cached .env` pour retirer le fichier de l'index sans détruire sa version sur disque.
+- **`heimdall init`** : un `.env` déjà suivi est signalé par `✗` et un code 2, jamais par « déjà
+  ignoré » ; une règle `.gitignore` est sans effet sur un fichier suivi (#290).
 - **Critère d'acceptation validé** : `git status` ne montre jamais `.env`.
 
 ### 1.5. Grammaire stricte des chemins d'environnement et rejet des faux positifs

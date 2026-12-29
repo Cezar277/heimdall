@@ -27,12 +27,12 @@ from heimdall.cli.hook import (
     TrackedHooksError,
     install_hook,
 )
-from heimdall.cli.scan import _visible, collect
+from heimdall.cli.scan import collect, visible_text
 from heimdall.mcp.errors import ToolFailure
 from heimdall.mcp.gitdiff import GitAccess
 from heimdall.remediation.env import EnvRemediationError, ensure_gitignore_ignores_env
 from heimdall.scanner.errors import ScanError
-from heimdall.vault.atomic import git_ignore_verdict
+from heimdall.vault.atomic import git_ignore_verdict, is_git_tracked
 
 _MAX_LISTED_FINDINGS = 10
 _SCAN_FAILURE = "premier scan impossible (erreur d'outillage)."
@@ -96,6 +96,13 @@ def _step_gitignore(root: Path) -> bool:
             "(`git check-ignore --no-index -v .env` la montre)."
         )
         return False
+    if is_git_tracked(root / ".env"):
+        # Une règle d'exclusion est sans effet sur un fichier déjà suivi.
+        typer.echo(
+            "✗ .env est suivi par Git : il partira au prochain commit malgré .gitignore. "
+            "Lancez `git rm --cached .env`, et révoquez ses secrets s'ils ont été poussés."
+        )
+        return False
     if changed:
         typer.echo("✓ .env ajouté à .gitignore.")
     elif verdict is None:
@@ -124,7 +131,7 @@ def _step_scan(root: Path) -> bool:
         f"! premier scan : {len(findings)} secret(s) détecté(s) (valeurs jamais affichées) :"
     )
     for finding in findings[:_MAX_LISTED_FINDINGS]:
-        typer.echo(f"    {_visible(finding.file)}:{finding.line}  {_visible(finding.type)}")
+        typer.echo(f"    {visible_text(finding.file)}:{finding.line}  {visible_text(finding.type)}")
     if len(findings) > _MAX_LISTED_FINDINGS:
         typer.echo(f"    … et {len(findings) - _MAX_LISTED_FINDINGS} autre(s) : `heimdall scan`.")
     typer.echo("  → lancez `heimdall fix` pour les déplacer vers .env (validation Y/N).")

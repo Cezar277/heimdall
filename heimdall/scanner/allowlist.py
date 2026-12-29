@@ -101,7 +101,7 @@ MAX_MATCH_PATH_LENGTH: Final[int] = 1024
 
 #: Catégories Unicode jamais acceptées dans un mot-clé ou un motif
 #: (contrôles, formats invisibles, séparateurs de ligne/paragraphe) : les
-#: mêmes que `_visible` échappe à l'affichage (`scan.py`). Un `\n` littéral
+#: mêmes que `visible_text` échappe à l'affichage (`scan.py`). Un `\n` littéral
 #: ou un RLO ne matcherait jamais une valeur monoligne (règle morte
 #: silencieuse) : refusé en `ScanError`, jamais ignoré. Les échappements
 #: regex (`\\n`, `\\t`) restent deux caractères ordinaires et acceptés.
