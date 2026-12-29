@@ -12,13 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10 : backport explicite (dépendance runtime).
-    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 

@@ -8,16 +8,12 @@ privilège, séparation des privilèges entre le job qui exécute le code de PR
 """
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
 
 from scripts import ci_tests
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
 
 REPO = Path(__file__).resolve().parents[2]
 CI = REPO / ".github" / "workflows" / "ci.yml"
@@ -325,6 +321,20 @@ def test_forks_et_dispatch_ne_lancent_pas_de_code_non_revu() -> None:
     assert "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'" in ACTIVE
     assert "core.setOutput('run_tests', 'true')" in ACTIVE
     assert "core.setOutput('has_pr', 'false')" in ACTIVE
+
+
+def test_aucun_workflow_ne_parle_encore_de_python_310() -> None:
+    """Python 3.10 n'est plus pris en charge : ni version installée ni commentaire (#297)."""
+    project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["requires-python"] == ">=3.11"
+    workflows = sorted((REPO / ".github" / "workflows").glob("*.yml"))
+    assert workflows
+    outdated = [
+        path.name
+        for path in workflows
+        if re.search(r"(?<![\d.])3\.10(?![\d.]*\d)", path.read_text(encoding="utf-8"))
+    ]
+    assert outdated == []
 
 
 def test_lock_filelock_requires_python_311_safe_version() -> None:

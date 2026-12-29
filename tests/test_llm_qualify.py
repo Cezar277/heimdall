@@ -20,16 +20,12 @@ import importlib.resources
 import json
 import logging
 import re
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args, get_type_hints
 
 import pytest
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10 : backport explicite (extra [dev]).
-    import tomli as tomllib
 
 from heimdall.llm import qualify as qualify_module
 from heimdall.llm.qualify import (
