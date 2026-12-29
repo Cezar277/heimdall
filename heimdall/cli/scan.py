@@ -1550,7 +1550,7 @@ def render_sarif(report: ScanReport, *, version: str = "0.1.0") -> str:
     return json.dumps(sarif_doc, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
 
 
-def _visible(chemin: str) -> str:
+def visible_text(chemin: str) -> str:
     """Chemin tel qu'il s'affiche : caractères invisibles ou directionnels échappés.
 
     Un nom de fichier peut porter U+202E (RLO), qui inverse l'ordre visuel de
@@ -1571,7 +1571,7 @@ def _visible(chemin: str) -> str:
 def render_public_digest_warnings(report: ScanReport) -> str:
     """Rend les WARN #298 sans valeur candidate ni champ JSON supplémentaire."""
     lines = [
-        f"WARN {warning.label} : {_visible(warning.file)}:{warning.line} — "
+        f"WARN {warning.label} : {visible_text(warning.file)}:{warning.line} — "
         "digest public probable, toujours bloquant par sécurité (exit 1)."
         for warning in sorted(
             report.public_digest_warnings,
@@ -1595,7 +1595,7 @@ def render_text(report: ScanReport) -> str:
     Jamais la valeur d'un secret : ni le contenu analysé, ni un extrait de
     ligne — seulement le chemin, le numéro de ligne, le type, l'entropie et
     un début d'empreinte (qui permet de rapprocher deux scans du même
-    candidat sans le révéler). Le chemin est affiché échappé (:func:`_visible`).
+    candidat sans le révéler). Le chemin est affiché échappé (:func:`visible_text`).
     Affiche toujours le nombre de findings ignorés par l'allowlist (#24).
     """
     lines = [f"heimdall scan : périmètre {_SCOPE_LABELS[report.scope]}"]
@@ -1603,7 +1603,7 @@ def render_text(report: ScanReport) -> str:
         lines.append("Analyse partielle : certains contenus ont été écartés.")
         for item in report.skipped:
             location = f":{item.line}" if item.line is not None else ""
-            lines.append(f"  {_visible(item.file)}{location}  ignoré={item.reason}")
+            lines.append(f"  {visible_text(item.file)}{location}  ignoré={item.reason}")
     if not report.findings:
         lines.append(
             "ANALYSE PARTIELLE : aucun secret détecté dans le contenu analysé ; "
@@ -1615,7 +1615,7 @@ def render_text(report: ScanReport) -> str:
         for index, finding in enumerate(report.findings):
             commit = f"  commit={report.finding_commits[index]}" if report.finding_commits else ""
             lines.append(
-                f"  {_visible(finding.file)}:{finding.line}  type={finding.type}  "
+                f"  {visible_text(finding.file)}:{finding.line}  type={finding.type}  "
                 f"entropie={finding.entropy}  "
                 f"empreinte={finding.snippet_hash[:_HASH_PREFIX]}…  "
                 f"source={finding.source}{commit}"
@@ -1628,7 +1628,7 @@ def render_text(report: ScanReport) -> str:
     else:
         lines.append(f"Allowlist : {report.ignored_count} finding(s) ignoré(s) :")
         for trace in report.traces:
-            lines.append(f"  {_visible(trace.file)}:{trace.line}  règle={trace.rule}")
+            lines.append(f"  {visible_text(trace.file)}:{trace.line}  règle={trace.rule}")
     # L'élagage VCS est une politique, pas un résultat : l'afficher évite de
     # lire un « aucun secret » comme une couverture de l'historique.
     if report.scope != SCOPE_DIFF:
@@ -1672,4 +1672,5 @@ __all__ = [
     "render_public_digest_warnings",
     "render_sarif",
     "render_text",
+    "visible_text",
 ]

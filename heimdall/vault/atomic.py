@@ -856,7 +856,7 @@ def is_git_tracked(path: Path) -> bool:
     try:
         access = GitAccess(top)
         res = access.execute(
-            ("ls-files", "--error-unmatch", str(rel)),
+            ("ls-files", "--error-unmatch", "--", str(rel)),
             timeout=_GIT_TIMEOUT_SECONDS,
         )
         return res.returncode == 0
@@ -875,7 +875,7 @@ def is_git_ignored(path: Path) -> bool:
     try:
         access = GitAccess(top)
         res = access.execute(
-            ("check-ignore", "-q", str(rel)),
+            ("check-ignore", "-q", "--", str(rel)),
             timeout=_GIT_TIMEOUT_SECONDS,
         )
         return res.returncode == 0
