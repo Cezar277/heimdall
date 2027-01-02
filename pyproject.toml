@@ -39,7 +39,7 @@ dependencies = [
   "cryptography==51.0.1",   # Chiffrement au repos du Vault — import confiné à heimdall/vault/crypto.py
   "argon2-cffi==25.1.0",    # Dérivation/hachage côté Vault — import confiné à heimdall/vault/crypto.py
   "httpx==0.29.0",          # Client HTTP (tests ASGI + futur client Vault avec verify obligatoire)
-  "typer==0.29.1",          # CLI `heimdall` (Typer au-dessus de Click)
+  "typer==0.31.1",          # CLI `heimdall` (Typer au-dessus de Click)
   "tomli==2.5.0",            # conservé pour compatibilité lock/tests (tomllib stdlib utilisé sur Python >= 3.11)
 ]
 
